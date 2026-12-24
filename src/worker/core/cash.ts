@@ -9,7 +9,7 @@ import type { CashBalances, QuoteCurrency } from '../exchange/types';
 
 /**
  * Free paper cash: start + realized PnL of closed trades and banked parts of open trades,
- * minus the cost of coins still held or reserved by pending limit orders.
+ * minus the cost of coins still held or reserved by old pending orders (entries are market-only now).
  * This mirrors a cash account: one trade uses the cash, so a second trade waits for free cash.
  */
 export async function paperCash(env: Env, settings: Settings): Promise<number> {

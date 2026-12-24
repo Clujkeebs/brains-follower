@@ -36,7 +36,7 @@ export function PositionCard(props: {
         <div className="pos-id">
           <span className="pos-pair">{pos.pair}</span>
           <span className={`pill dir ${pos.direction}`}>{pos.direction.toUpperCase()}</span>
-          <span className={`pill status ${pos.status}`}>{pos.status === 'pending' ? 'PENDING LIMIT' : 'OPEN'}</span>
+          <span className={`pill status ${pos.status}`}>{pos.status === 'pending' ? 'PENDING ORDER' : 'OPEN'}</span>
           <span className="pill-mode">{pos.mode}</span>
           <span className="pill chan" title="Telegram channel of the source signal">@{channel}</span>
           <span className="pos-hash">#{pos.id}</span>
@@ -51,8 +51,8 @@ export function PositionCard(props: {
             </>
           ) : (
             <>
-              <span className="pnl-main muted">waiting for fill</span>
-              <span className="pnl-sub">limit at {fmtPrice(pos.planned_entry)} · mark {fmtPrice(pos.current_price)}</span>
+              <span className="pnl-main muted">unfilled · AI fill rescue</span>
+              <span className="pnl-sub">old limit {fmtPrice(pos.planned_entry)} · mark {fmtPrice(pos.current_price)}</span>
             </>
           )}
         </div>
@@ -61,7 +61,7 @@ export function PositionCard(props: {
       <div className="pos-grid">
         <div>
           <span className="k">Entry</span>
-          <span className="v num">{pos.entry_price !== null ? fmtPrice(pos.entry_price) : `limit ${fmtPrice(pos.planned_entry)}`}</span>
+          <span className="v num">{pos.entry_price !== null ? fmtPrice(pos.entry_price) : `old limit ${fmtPrice(pos.planned_entry)}`}</span>
         </div>
         <div>
           <span className="k">Mark</span>

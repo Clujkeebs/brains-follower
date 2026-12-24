@@ -47,7 +47,7 @@ export function ChangesPanel({
       </div>
       <div className="watch-body">
         <p className="fine watch-note">
-          Watches each channel for posts the owner edits or deletes. A delete is confirmed with Telegram before it is flagged. Open positions are never changed automatically; pending orders still follow an edited signal as before.
+          Watches each channel for posts the owner edits or deletes. A delete is confirmed with Telegram before it is flagged. Open positions are never changed automatically; old pending orders still follow an edited signal as before.
         </p>
         {changes.length === 0 ? (
           <div className="empty">No edits or deleted messages seen yet.</div>
