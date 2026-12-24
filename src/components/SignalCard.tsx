@@ -15,7 +15,8 @@ const STATUS_LABEL: Record<string, string> = {
   skipped_no_price: 'NO PRICE FEED',
   skipped_invalid: 'SKIPPED',
   not_followed: 'NOT FOLLOWED',
-  ai_skipped: 'AI SAID SKIP',
+  ai_skipped: 'AI CALLED SKIP',
+  ai_unavailable: 'AI UNAVAILABLE',
   live_failed: 'LIVE FAILED',
   reset: 'RESET',
   new: 'NEW',
@@ -40,8 +41,9 @@ export function SignalCard({
   onApply: (action: 'close_partial' | 'break_even' | 'close_all', percent?: number) => void;
   onAskAi: () => void;
 }) {
-  const canApprove = sig.kind === 'signal' && ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped'].includes(sig.follow_status);
-  const canIgnore = sig.follow_status === 'needs_review' || sig.follow_status === 'ai_skipped';
+  const canApprove =
+    sig.kind === 'signal' && ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped', 'ai_unavailable'].includes(sig.follow_status);
+  const canIgnore = ['needs_review', 'ai_skipped', 'ai_unavailable'].includes(sig.follow_status);
   const statusClass = sig.follow_status;
   const conf = Math.round((sig.confidence ?? 0) * 100);
   const raw = sig.post?.text ?? '';
@@ -54,14 +56,16 @@ export function SignalCard({
   const postImages = sig.post?.images?.length ?? 0;
   const channel = sig.channel || 'brainssignals';
   const aiBadge = !ai
-    ? 'AI verdict: none yet'
+    ? 'AI research: none yet'
     : ai.verdict === 'take'
-      ? 'AI verdict: TAKE'
+      ? 'AI research: TAKE'
       : ai.verdict === 'skip'
-        ? 'AI verdict: SKIP'
-        : 'AI verdict: unavailable';
+        ? 'AI research: SKIP'
+        : 'AI research: unavailable';
   const gateState: 'pass' = 'pass';
-  const gateText = `${live ? 'Cash order rule' : 'Cash order rule (when live)'}: every clean LONG signal buys with the free Kraken cash (all free cash by default, max 1x, no borrowing), whatever the AI verdict. Shorts are skipped.`;
+  const gateText =
+    'The AI trader makes the call on every clean LONG signal: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. EXECUTE buys at market with free cash (all free cash by default, max 1x, no borrowing); SKIP opens nothing. Approve is your manual override.';
+  const call = sig.ai_call ?? null;
   return (
     <article className={`sig ${sig.needs_review ? 'review' : ''} ${sig.post?.deleted ? 'deleted' : ''} kind-${sig.kind}`}>
       <div className="sig-parsed">
@@ -132,11 +136,56 @@ export function SignalCard({
                 ))}
               </ul>
             )}
+            {call && (
+              <div className={`ai-box ai-call ${call.final === 'execute' ? 'take' : call.lock === null ? 'unavailable' : 'skip'}`}>
+                <div className="ai-head">
+                  <span className="ai-badge">AI CALL: {call.final === 'execute' ? 'EXECUTE' : 'SKIP'}</span>
+                  {call.reversed && (
+                    <span className="ai-conf">
+                      <b>reversed</b> by the re-check
+                    </span>
+                  )}
+                  {call.lock === null && <span className="ai-prov">no model answered · no trade</span>}
+                  {call.lock !== null && call.recheck !== null && !call.reversed && (
+                    <span className="ai-conf">
+                      <b>{Math.round(call.recheck.confidence * 100)}%</b> re-check confidence
+                    </span>
+                  )}
+                  <span className="ai-prov">
+                    {call.mode === 'live' ? 'live' : 'paper'} · {fmtTime(call.at)}
+                  </span>
+                </div>
+                <ul className="ai-reasons ai-call-steps">
+                  {call.lock && (
+                    <li>
+                      <b>1 · Lock:</b> {call.lock.call.toUpperCase()} · {Math.round(call.lock.confidence * 100)}% · {providerLabel(call.lock.provider)}
+                      {call.lock.model ? ` · ${call.lock.model}` : ''} — {call.lock.reason}
+                    </li>
+                  )}
+                  {call.recheck ? (
+                    <li>
+                      <b>2 · Re-check:</b> {call.recheck.call.toUpperCase()} · {Math.round(call.recheck.confidence * 100)}% · {providerLabel(call.recheck.provider)}
+                      {call.recheck.model ? ` · ${call.recheck.model}` : ''} — {call.recheck.reason}
+                    </li>
+                  ) : (
+                    <li>
+                      <b>2 · Re-check:</b> {call.lock ? 'no answer' : 'not reached'}
+                      {call.error ? ` (${call.error})` : ''} · no trade
+                    </li>
+                  )}
+                </ul>
+                {(call.price !== null || call.recheck_price !== null) && (
+                  <div className="ai-image-read">
+                    Kraken price at lock {fmtPrice(call.price)} · at re-check {fmtPrice(call.recheck_price)}
+                  </div>
+                )}
+              </div>
+            )}
             <div className={`ai-box ${ai ? ai.verdict : 'none'}`}>
               <div className="ai-head">
                 <span className="ai-badge">{aiBadge}</span>
                 {ai && ai.verdict !== 'unavailable' && (
-                  <span className="ai-conf" title={`AI confidence ${aiConf}% (information only; it never blocks a trade)`}>
+                  <span className="ai-conf" title={`AI research confidence ${aiConf}% (research only; the AI call above is what the desk applies)`}>
                     <span className="ai-conf-bar" aria-hidden>
                       <i className={ai.verdict === 'take' ? 'ok' : 'low'} style={{ width: `${Math.max(4, aiConf)}%` }} />
                     </span>
@@ -164,7 +213,7 @@ export function SignalCard({
               <div className={`ai-gate ${gateState}`}>{gateText}</div>
               {ai ? (
                 ai.verdict === 'unavailable' ? (
-                  <div className="ai-summary">AI is unavailable: {ai.error || 'try again later'}. Press Ask AI again to retry.</div>
+                  <div className="ai-summary">AI research is unavailable: {ai.error || 'try again later'}. Press Ask AI again to retry.</div>
                 ) : (
                   <>
                     <div className="ai-summary">{ai.summary}</div>
@@ -184,7 +233,7 @@ export function SignalCard({
                   </>
                 )
               ) : (
-                <div className="ai-summary">No AI verdict yet. Press Ask AI to review this signal. Trades do not wait for it.</div>
+                <div className="ai-summary">No AI research yet. Press Ask AI to review this signal. The trade call needs a research pass first.</div>
               )}
             </div>
           </>

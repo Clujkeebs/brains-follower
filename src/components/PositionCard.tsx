@@ -127,7 +127,7 @@ export function PositionCard(props: {
           Channel <b>@{channel}</b>
         </span>
         <span title={pos.ai_model ?? undefined}>
-          AI reviewer <b>{pos.ai_model ? `${providerLabel(pos.ai_provider)} · ${pos.ai_model}` : 'no AI model'}</b>
+          AI call <b title={pos.ai_model ? 'AI model of the execution call that opened this position' : 'Manually approved without an AI call'}>{pos.ai_model ? `${providerLabel(pos.ai_provider)} · ${pos.ai_model}` : 'manual / no AI model'}</b>
         </span>
       </div>
 
