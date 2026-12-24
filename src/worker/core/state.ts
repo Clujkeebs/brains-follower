@@ -15,6 +15,7 @@ import {
   mapLog,
   mapPosition,
   mapPost,
+  mapPostChange,
   mapSignal,
   safeJson,
   saveSettings,
@@ -135,7 +136,7 @@ export async function buildState(env: Env): Promise<AppState> {
 
   const signalRows = (
     await env.DB.prepare(
-      `SELECT s.*, p.channel AS post_channel, p.text AS post_text, p.posted_at AS post_posted_at, p.url AS post_url, p.revision AS post_revision, p.edited_at AS post_edited_at, p.first_seen_at AS post_first_seen_at, p.last_seen_at AS post_last_seen_at, p.reply_to_message_id AS post_reply_to, p.images AS post_images
+      `SELECT s.*, p.channel AS post_channel, p.text AS post_text, p.posted_at AS post_posted_at, p.url AS post_url, p.revision AS post_revision, p.edited_at AS post_edited_at, p.deleted_at AS post_deleted_at, p.first_seen_at AS post_first_seen_at, p.last_seen_at AS post_last_seen_at, p.reply_to_message_id AS post_reply_to, p.images AS post_images
        FROM signals s JOIN posts p ON p.uid = s.uid ORDER BY p.posted_at DESC, s.id DESC LIMIT 80`,
     ).all<Record<string, unknown>>()
   ).results;
@@ -147,6 +148,7 @@ export async function buildState(env: Env): Promise<AppState> {
       text: r.post_text,
       posted_at: r.post_posted_at,
       edited_at: r.post_edited_at,
+      deleted_at: r.post_deleted_at ?? null,
       revision: r.post_revision,
       first_seen_at: r.post_first_seen_at,
       last_seen_at: r.post_last_seen_at,
@@ -157,6 +159,9 @@ export async function buildState(env: Env): Promise<AppState> {
     sig.post = post;
     return sig;
   });
+
+  // Message watch: newest edits, deletions and restores of channel posts.
+  const changes = (await env.DB.prepare(`SELECT * FROM post_changes ORDER BY id DESC LIMIT 40`).all<Record<string, unknown>>()).results.map(mapPostChange);
 
   const allModePositions = (await env.DB.prepare(`SELECT * FROM positions WHERE mode = ? ORDER BY id DESC`).bind(mode).all<Record<string, unknown>>()).results.map(mapPosition);
   const openPositions = allModePositions.filter((p) => p.status === 'open' || p.status === 'pending');
@@ -208,9 +213,18 @@ export async function buildState(env: Env): Promise<AppState> {
   // Channels: config list + env channels, with saved on/off overrides and last poll status.
   const configured = effectiveChannels(env.CHANNEL, settings.channels);
   const signalCounts = (await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM signals GROUP BY channel`).all<{ channel: string; n: number }>()).results;
+  const watchCounts = (
+    await env.DB.prepare(
+      `SELECT channel,
+              SUM(CASE WHEN kind = 'deleted' THEN 1 ELSE 0 END) AS deleted,
+              SUM(CASE WHEN kind = 'edited' THEN 1 ELSE 0 END) AS edited
+       FROM post_changes GROUP BY channel`,
+    ).all<{ channel: string; deleted: number; edited: number }>()
+  ).results;
   const channels: ChannelStatus[] = [];
   for (const ch of configured) {
-    const poll = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number }>(env, `channel_poll:${ch.handle}`);
+    const poll = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number; deleted?: number; watchError?: string }>(env, `channel_poll:${ch.handle}`);
+    const counts = watchCounts.find((r) => r.channel === ch.handle);
     channels.push({
       handle: ch.handle,
       name: ch.name,
@@ -219,8 +233,12 @@ export async function buildState(env: Env): Promise<AppState> {
       last_poll_ok: poll ? !!poll.ok : null,
       last_poll_error: poll?.error || null,
       last_poll_new_posts: poll ? Number(poll.newPosts ?? 0) : null,
+      last_poll_deleted: poll ? Number(poll.deleted ?? 0) : null,
+      last_watch_error: poll?.watchError || null,
       bootstrapped_at: await getMeta(env, `bootstrapped_at:${ch.handle}`),
       signal_count: Number(signalCounts.find((r) => r.channel === ch.handle)?.n ?? 0),
+      deleted_count: Number(counts?.deleted ?? 0),
+      edited_count: Number(counts?.edited ?? 0),
     });
   }
   const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? 'brainssignals';
@@ -278,6 +296,7 @@ export async function buildState(env: Env): Promise<AppState> {
     ai: getAiStatus(env, await keylessAiProblems(env)),
     sync,
     channels,
+    changes,
     liveLog: logRows,
   };
 }
@@ -286,7 +305,7 @@ const REGION_FLAG_TTL_MS = 6 * 60 * 60 * 1000;
 
 /** A region block is remembered for 6 hours, then the provider is retried once in case it changed. */
 export function regionFlagActive(flag: { at?: number } | null, now = Date.now()): boolean {
-  return !!flag && typeof flag.at === 'number' && Number.isFinite(flag.at) && now - flag.at > 0 && now - flag.at < REGION_FLAG_TTL_MS;
+  return !!flag && typeof flag.at === 'number' && Number.isFinite(flag.at) && now - flag.at < REGION_FLAG_TTL_MS;
 }
 
 /** Why each keyless provider is unusable right now, from the last failures stored in meta. */
