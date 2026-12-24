@@ -285,6 +285,68 @@ describe('AI fill rescue for old pending orders', () => {
     expect(pos.status).toBe('pending');
     expect(pos.entry_price).toBeNull();
   });
+
+  it('keeps the order for 15 minutes when the AI picks wait, and does not ask again before then', async () => {
+    const sigId = seedSignal({ message_id: 71 });
+    const posId = seedPending(sigId, 71);
+    const calls = stubFetch((url) => {
+      if (isKilo(url)) return kiloReply('wait', 78, 'Price may come back toward the old limit.');
+      return krakenPublic(url, 105);
+    });
+    const settings = await loadSettings(env);
+    const before = Date.now();
+
+    await checkPositions(env, settings);
+
+    let pos = raw.prepare(`SELECT * FROM positions WHERE id = ?`).get(posId) as Record<string, unknown>;
+    expect(pos.status).toBe('pending');
+    expect(pos.entry_price).toBeNull();
+    expect(String(pos.note)).toContain('WAIT (78% · kilo');
+    expect(String(pos.note)).toContain('Order kept');
+    const state = JSON.parse(String((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`fill_rescue:${posId}`) as { value: string }).value)) as { waits: number; nextAt: number };
+    expect(state.waits).toBe(1);
+    expect(state.nextAt).toBeGreaterThanOrEqual(before + 15 * 60 * 1000);
+    const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(posId) as Array<{ type: string; message: string }>;
+    expect(evs.map((e) => e.type)).toEqual(['ai_fill_rescue']);
+    expect(evs[0].message).toContain('WAIT (78% · kilo');
+    const sig = raw.prepare(`SELECT follow_note FROM signals WHERE id = ?`).get(sigId) as { follow_note: string };
+    expect(sig.follow_note).toContain('Order kept');
+
+    const aiCalls = () => calls.filter((c) => c.url.includes('ai-gateway.kilo.ai')).length;
+    expect(aiCalls()).toBe(1);
+    // A check before the retry time leaves the order alone and does not call the AI again.
+    await checkPositions(env, settings);
+    expect(aiCalls()).toBe(1);
+    pos = raw.prepare(`SELECT * FROM positions WHERE id = ?`).get(posId) as Record<string, unknown>;
+    expect(pos.status).toBe('pending');
+  });
+
+  it('fills at market when all waits are used and the AI is unavailable, if the order is fillable', async () => {
+    const sigId = seedSignal({ message_id: 81 });
+    const posId = seedPending(sigId, 81);
+    await setMeta(env, `fill_rescue:${posId}`, JSON.stringify({ waits: 3, nextAt: 1, lastAction: 'wait', lastAt: 0 }));
+    const calls = stubFetch((url) => {
+      if (isKilo(url) || isPoll(url)) return jsonRes({ error: { message: 'not available' } }, 400);
+      return krakenPublic(url, 105);
+    });
+
+    await checkPositions(env, await loadSettings(env));
+
+    const pos = raw.prepare(`SELECT * FROM positions WHERE id = ?`).get(posId) as Record<string, unknown>;
+    expect(pos.status).toBe('open');
+    expect(pos.entry_type).toBe('market');
+    expect(pos.entry_price).toBe(105);
+    expect(pos.planned_entry).toBeNull();
+    const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(posId) as Array<{ type: string; message: string }>;
+    expect(evs.map((e) => e.type)).toEqual(['ai_fill_rescue', 'filled']);
+    expect(evs[0].message).toContain('wait limit reached, market fill applied');
+    expect(evs[0].message).toContain('Old pending order filled at market 105');
+    const kiloCall = calls.find((c) => c.url.includes('ai-gateway.kilo.ai'));
+    expect(kiloCall?.body).toContain('The action must be one of: market, cancel.');
+    expect(kiloCall?.body).not.toContain('"wait": leave the order pending');
+    const state = JSON.parse(String((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`fill_rescue:${posId}`) as { value: string }).value)) as { lastAction: string };
+    expect(state.lastAction).toBe('market');
+  });
 });
 
 describe('AI fill rescue for failed live market buys', () => {
@@ -342,6 +404,7 @@ describe('AI fill rescue for failed live market buys', () => {
 
     const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(Number(pos.id)) as Array<{ type: string; message: string }>;
     expect(evs.map((e) => e.type)).toEqual(['opened', 'live_order', 'ai_fill_rescue']);
+    expect(evs[0].message).toContain('on the AI fill rescue retry');
     expect(evs[2].message).toContain('Kraken market buy went through at 105 on the retry');
 
     const logs = raw.prepare(`SELECT action, ok FROM live_log ORDER BY id`).all() as Array<{ action: string; ok: number }>;
@@ -397,6 +460,44 @@ describe('AI fill rescue for failed live market buys', () => {
     const logs = raw.prepare(`SELECT action, ok FROM live_log ORDER BY id`).all() as Array<{ action: string; ok: number }>;
     expect(logs).toEqual([{ action: 'entry BTC', ok: 0 }]);
   });
+
+  it('does not retry a live market buy when the Kraken answer is unclear (order state unknown)', async () => {
+    const lenv = liveEnv();
+    await setMeta(lenv, 'settings', JSON.stringify({ mode: 'live', live_confirmed_trade_only: true, live_enabled_at: nowIso() }));
+    const sigId = seedSignal({ message_id: 91, entry_type: 'market', entry: null });
+    let addCalls = 0;
+    const calls = stubFetch((url) => {
+      if (url.hostname === 'api.kraken.com') {
+        if (url.pathname === '/0/private/BalanceEx') return jsonRes({ error: [], result: { ZUSD: { balance: '100', hold_trade: '0' } } });
+        if (url.pathname === '/0/private/AddOrder') {
+          addCalls++;
+          return new Response('<html>bad gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } });
+        }
+        return krakenPublic(url, 105);
+      }
+      if (isKilo(url)) return kiloReply('retry', 90, 'Try again.');
+      return undefined;
+    });
+    const settings = await loadSettings(lenv);
+    const row = raw.prepare(`SELECT * FROM signals WHERE id = ?`).get(sigId) as Record<string, unknown>;
+
+    await followSignal(lenv, settings, mapSignal(row), makePriceContext(lenv));
+
+    expect(addCalls).toBe(1);
+    expect(calls.some((c) => isKilo(new URL(c.url)))).toBe(false);
+    const pos = raw.prepare(`SELECT * FROM positions WHERE signal_id = ?`).get(sigId) as Record<string, unknown>;
+    expect(pos.status).toBe('rejected');
+    expect(pos.close_reason).toBe('live_rejected');
+    expect(String(pos.note)).toContain('state is unknown');
+    expect(String(pos.note)).toContain('no second buy was sent');
+    const sig = raw.prepare(`SELECT follow_status FROM signals WHERE id = ?`).get(sigId) as { follow_status: string };
+    expect(sig.follow_status).toBe('live_failed');
+    const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(Number(pos.id)) as Array<{ type: string; message: string }>;
+    expect(evs.map((e) => e.type)).toEqual(['opened', 'ai_fill_rescue', 'live_error']);
+    expect(evs[1].message).toContain('AI fill rescue skipped');
+    const logs = raw.prepare(`SELECT action, ok FROM live_log ORDER BY id`).all() as Array<{ action: string; ok: number }>;
+    expect(logs).toEqual([{ action: 'entry BTC', ok: 0 }]);
+  });
 });
 
 describe('fill rescue prompt and reply parsing', () => {
@@ -438,6 +539,7 @@ describe('fill rescue prompt and reply parsing', () => {
     const live = buildFillPrompt({ ...base, trigger: 'live_buy_failed', mode: 'live', limitPrice: null, problem: 'Kraken rejected the market buy: EOrder:Insufficient funds' }, LIVE_FILL_ACTIONS);
     expect(live).toContain('LIVE MARKET BUY FAILED');
     expect(live).toContain('"retry": send the Kraken market buy again now');
+    expect(live).toContain('Kraken clearly rejected the first buy, so no order exists');
     expect(live).toContain('The action must be one of: retry, cancel.');
     expect(live).not.toContain('"market": fill the old pending order');
     expect(live).not.toContain('"wait": leave the order pending');
