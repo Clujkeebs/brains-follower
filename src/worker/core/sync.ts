@@ -6,7 +6,7 @@ import { parseSignal, plannedEntry } from '../../lib/parser';
 import type { Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { reviewSignalPost } from '../ai';
-import { activeChannels, effectiveChannels, sanitizeHandle } from '../../config/channels';
+import { sanitizeHandle } from '../../config/channels';
 import {
   addEvent,
   ensureSchema,
@@ -20,6 +20,7 @@ import {
 } from '../db';
 import { makePriceContext } from '../prices';
 import { fetchPreview, type PreviewPost } from '../telegram';
+import { loadChannels } from './channels';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
 import { followSignal } from './follow';
 import { checkPositions } from './positions';
@@ -72,7 +73,7 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
     const due = opts.force ? !lastPoll || now - lastPoll.at >= 8_000 : !lastPoll || now - lastPoll.at >= interval;
     if (due) {
       polled = true;
-      const channels = activeChannels(env.CHANNEL, settings.channels);
+      const channels = (await loadChannels(env, settings)).filter((c) => c.enabled);
       const perChannel: Record<string, PollResult> = {};
       const channelErrors: string[] = [];
       let totalNew = 0;
@@ -105,9 +106,10 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
       }
       newPosts = totalNew;
       deletedPosts = totalDeleted;
-      const ok = channelErrors.length === 0;
-      const error = channels.length === 0 ? 'No Telegram channels are switched on' : channelErrors.join(' | ');
+      const ok = channelErrors.length === 0 && channels.length > 0;
+      const error = channels.length === 0 ? 'No Telegram channels are switched on. Add a channel in Settings → Channels.' : channelErrors.join(' | ');
       for (const ce of channelErrors) errors.push(`Telegram poll: ${ce}`);
+      if (channels.length === 0) errors.push(`Telegram poll: ${error}`);
       // Remember the attempt (success or failure) so the poll interval is honoured and a failing page is not hammered.
       await setMeta(env, 'last_poll', JSON.stringify({ at: now }));
       await setMeta(env, 'last_poll_result', JSON.stringify({ at: now, ok, error: ok ? '' : error, newPosts }));
@@ -184,7 +186,7 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
   let bootAt = await getMeta(env, `bootstrapped_at:${channel}`);
   if (!bootAt) {
     const legacyBoot = await getMeta(env, 'bootstrapped_at');
-    const configured = effectiveChannels(env.CHANNEL, settings.channels);
+    const configured = await loadChannels(env, settings);
     if (legacyBoot && (configured.length === 0 || configured[0].handle.toLowerCase() === channel.toLowerCase())) {
       bootAt = legacyBoot;
       await setMeta(env, `bootstrapped_at:${channel}`, bootAt);
@@ -330,7 +332,7 @@ export async function ingestSimulatedPosts(
 ): Promise<{ newPosts: number; changed: number[] }> {
   await ensureSchema(env.DB);
   const settings = await loadSettings(env);
-  const configured = effectiveChannels(env.CHANNEL, settings.channels);
+  const configured = await loadChannels(env, settings);
   const fallback = configured.find((c) => c.enabled)?.handle ?? configured[0]?.handle ?? 'brainssignals';
   const groups = new Map<string, PreviewPost[]>();
   for (const p of posts) {

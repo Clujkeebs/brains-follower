@@ -4,8 +4,8 @@ import { buildEquityCurve, computeStats, feeFor, pnlForQty, round } from '../../
 import type { AiReview, AppState, ChannelStatus, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
 import type { Env } from '../env';
 import { SETTING_LIMITS } from '../../config/settings';
-import { effectiveChannels, sanitizeHandle } from '../../config/channels';
-import { getAiStatus, reviewSignalPost, type KeylessAiProblems } from '../ai';
+import { sanitizeHandle } from '../../config/channels';
+import { getAiStatus, loadCustomModels, reviewSignalPost, type KeylessAiProblems } from '../ai';
 import {
   ensureSchema,
   getJsonMeta,
@@ -22,6 +22,7 @@ import {
 } from '../db';
 import { getExchangeInfo } from '../exchange/registry';
 import { loadKrakenCash, paperCash, totalCash } from './cash';
+import { applyChannelToggleMap, loadChannels } from './channels';
 import { ActionError } from './common';
 import { pollIntervalMs } from './sync';
 
@@ -44,7 +45,8 @@ export async function runAiReviewForSignal(env: Env, signalId: number): Promise<
 
 /**
  * Save bot settings. Accepts tp_weights, starting_equity, fee_pct, follow_new,
- * poll_interval_sec, position_size_pct, risk_cap_pct, max_leverage and channels.
+ * poll_interval_sec, position_size_pct, risk_cap_pct, max_leverage, channels and the desk rules
+ * (min_ai_confidence_pct, min_reward_risk, max_open_positions, max_trades_per_day, custom_rules).
  * `mode` and the live fields never change here (live has its own confirm endpoint).
  */
 export async function updateSettings(env: Env, patch: Record<string, unknown>): Promise<Settings> {
@@ -94,18 +96,51 @@ export async function updateSettings(env: Env, patch: Record<string, unknown>): 
     if (Number(patch.max_leverage) !== 1) throw new ActionError('Max leverage is fixed at 1x: a Kraken spot cash account cannot borrow');
     next.max_leverage = 1;
   }
+  if (patch.min_ai_confidence_pct !== undefined) {
+    const v = Number(patch.min_ai_confidence_pct);
+    if (!Number.isFinite(v) || v < SETTING_LIMITS.min_ai_confidence_pct.min || v > SETTING_LIMITS.min_ai_confidence_pct.max) {
+      throw new ActionError('Minimum AI confidence must be between 0% and 100%');
+    }
+    next.min_ai_confidence_pct = round(v, 2);
+  }
+  if (patch.min_reward_risk !== undefined) {
+    const v = Number(patch.min_reward_risk);
+    if (!Number.isFinite(v) || v < SETTING_LIMITS.min_reward_risk.min || v > SETTING_LIMITS.min_reward_risk.max) {
+      throw new ActionError('Minimum reward:risk must be between 0 and 100');
+    }
+    next.min_reward_risk = round(v, 2);
+  }
+  if (patch.max_open_positions !== undefined) {
+    const v = Number(patch.max_open_positions);
+    if (!Number.isFinite(v) || v < SETTING_LIMITS.max_open_positions.min || v > SETTING_LIMITS.max_open_positions.max) {
+      throw new ActionError('Max open positions must be between 0 and 50');
+    }
+    next.max_open_positions = Math.round(v);
+  }
+  if (patch.max_trades_per_day !== undefined) {
+    const v = Number(patch.max_trades_per_day);
+    if (!Number.isFinite(v) || v < SETTING_LIMITS.max_trades_per_day.min || v > SETTING_LIMITS.max_trades_per_day.max) {
+      throw new ActionError('Max new trades per day must be between 0 and 100');
+    }
+    next.max_trades_per_day = Math.round(v);
+  }
+  if (patch.custom_rules !== undefined) {
+    if (typeof patch.custom_rules !== 'string') throw new ActionError('Custom rules must be text');
+    const text = patch.custom_rules.trim();
+    if (text.length > SETTING_LIMITS.custom_rules.maxLen) throw new ActionError(`Custom rules must be ${SETTING_LIMITS.custom_rules.maxLen} characters or less`);
+    next.custom_rules = text;
+  }
   if (patch.channels !== undefined) {
     if (!patch.channels || typeof patch.channels !== 'object' || Array.isArray(patch.channels)) {
-      throw new ActionError('channels must be an object like {"brainssignals": true}');
+      throw new ActionError('channels must be an object like {"mychannel": true}');
     }
-    const known = effectiveChannels(env.CHANNEL, current.channels);
+    // Validate against the stored channel list (Settings → Channels) and save the new on/off state.
+    const updated = await applyChannelToggleMap(env, patch.channels as Record<string, unknown>);
     const merged: Record<string, boolean> = { ...current.channels };
     for (const [rawHandle, on] of Object.entries(patch.channels as Record<string, unknown>)) {
       const handle = sanitizeHandle(rawHandle);
-      const match = known.find((c) => c.handle.toLowerCase() === handle.toLowerCase());
-      if (!match) throw new ActionError(`Unknown channel: ${rawHandle}. Add it in src/config/channels.ts first.`);
-      if (typeof on !== 'boolean') throw new ActionError(`Channel ${match.handle} needs true or false`);
-      merged[match.handle] = on;
+      const match = updated.find((c) => c.handle.toLowerCase() === handle.toLowerCase());
+      if (match && typeof on === 'boolean') merged[match.handle] = on;
     }
     next.channels = merged;
   }
@@ -210,8 +245,8 @@ export async function buildState(env: Env): Promise<AppState> {
 
   const logRows = (await env.DB.prepare(`SELECT * FROM live_log ORDER BY id DESC LIMIT 12`).all<Record<string, unknown>>()).results.map(mapLog);
 
-  // Channels: config list + env channels, with saved on/off overrides and last poll status.
-  const configured = effectiveChannels(env.CHANNEL, settings.channels);
+  // Channels: the stored list (Settings → Channels, seeded on first use) with last poll status.
+  const configured = await loadChannels(env, settings);
   const signalCounts = (await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM signals GROUP BY channel`).all<{ channel: string; n: number }>()).results;
   // Deleted = stored posts currently flagged deleted (a restored post drops out); edited = edit events (all time).
   const deletedCounts = (
@@ -241,7 +276,7 @@ export async function buildState(env: Env): Promise<AppState> {
       edited_count: Number(editedEver?.n ?? 0),
     });
   }
-  const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? 'brainssignals';
+  const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? '';
 
   // New single-row poll result first; fall back to the older separate keys on a database that has not polled since the upgrade.
   const pollResult = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number }>(env, 'last_poll_result');
@@ -293,7 +328,7 @@ export async function buildState(env: Env): Promise<AppState> {
     trades,
     events,
     exchange,
-    ai: getAiStatus(env, await keylessAiProblems(env)),
+    ai: getAiStatus(env, await keylessAiProblems(env), await loadCustomModels(env)),
     sync,
     channels,
     changes,
