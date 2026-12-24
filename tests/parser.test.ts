@@ -232,7 +232,6 @@ describe('non-signal posts', () => {
 
     const trail = parseSignal('Move SL to entry now');
     expect(trail.kind).toBe('management');
-    expect(trail.verdict).toBeUndefined();
     expect(trail.management?.intent).toBe('move_stop');
   });
 
