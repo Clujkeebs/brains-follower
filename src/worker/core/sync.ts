@@ -23,6 +23,7 @@ import { fetchPreview, type PreviewPost } from '../telegram';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
 import { followSignal } from './follow';
 import { checkPositions } from './positions';
+import { recordPostChange, watchDeletedPosts } from './watch';
 
 export interface SyncOptions {
   force?: boolean;
@@ -31,11 +32,13 @@ export interface SyncOptions {
 export interface SyncResult {
   polled: boolean;
   newPosts: number;
+  /** Messages flagged as deleted from Telegram by the message watch during this sync. */
+  deletedPosts: number;
   positionsChecked: number;
   errors: string[];
 }
 
-type PollResult = { at: number; ok: boolean; error: string; newPosts: number };
+type PollResult = { at: number; ok: boolean; error: string; newPosts: number; deleted: number; watchError: string };
 
 /** Seconds between Telegram polls, from the saved setting (or the env default). Clamped 30-3600. */
 export function pollIntervalMs(env: Env, settings?: Pick<Settings, 'poll_interval_sec'>): number {
@@ -53,12 +56,13 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
   const now = Date.now();
   const lock = Number((await getMeta(env, 'sync_lock')) || 0);
   if (lock && now - lock < SYNC_LOCK_MS) {
-    return { polled: false, newPosts: 0, positionsChecked: 0, errors: [SYNC_BUSY_ERROR] };
+    return { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [SYNC_BUSY_ERROR] };
   }
   await setMeta(env, 'sync_lock', String(now));
   const errors: string[] = [];
   let polled = false;
   let newPosts = 0;
+  let deletedPosts = 0;
   let positionsChecked = 0;
   try {
     const settings = await loadSettings(env);
@@ -72,16 +76,27 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
       const perChannel: Record<string, PollResult> = {};
       const channelErrors: string[] = [];
       let totalNew = 0;
+      let totalDeleted = 0;
       for (const ch of channels) {
         try {
           const posts = await fetchPreview(ch.handle);
           const res = await ingestPosts(env, posts, settings, ch.handle);
           totalNew += res.newPosts;
-          perChannel[ch.handle] = { at: Date.now(), ok: true, error: '', newPosts: res.newPosts };
+          let deleted = 0;
+          let watchError = '';
+          try {
+            const watch = await watchDeletedPosts(env, ch.handle, posts, now);
+            deleted = watch.deleted;
+            watchError = watch.errors.join(' | ').slice(0, 300);
+          } catch (e) {
+            watchError = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+          }
+          totalDeleted += deleted;
+          perChannel[ch.handle] = { at: Date.now(), ok: true, error: '', newPosts: res.newPosts, deleted, watchError };
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           channelErrors.push(`@${ch.handle}: ${msg}`);
-          perChannel[ch.handle] = { at: Date.now(), ok: false, error: msg, newPosts: 0 };
+          perChannel[ch.handle] = { at: Date.now(), ok: false, error: msg, newPosts: 0, deleted: 0, watchError: '' };
         }
       }
       // One meta row per channel poll, plus the overall result, keeps background syncing cheap on D1 writes.
@@ -89,6 +104,7 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
         await setMeta(env, `channel_poll:${handle}`, JSON.stringify(result));
       }
       newPosts = totalNew;
+      deletedPosts = totalDeleted;
       const ok = channelErrors.length === 0;
       const error = channels.length === 0 ? 'No Telegram channels are switched on' : channelErrors.join(' | ');
       for (const ce of channelErrors) errors.push(`Telegram poll: ${ce}`);
@@ -109,7 +125,7 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
   } finally {
     await setMeta(env, 'sync_lock', '0');
   }
-  return { polled, newPosts, positionsChecked, errors };
+  return { polled, newPosts, deletedPosts, positionsChecked, errors };
 }
 
 async function insertParsedSignal(env: Env, channel: string, messageId: number, text: string, followStatus: string, followNote: string | null): Promise<void> {
@@ -182,7 +198,7 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
     const uid = `${channel}:${post.messageId}`;
     const imagesJson = JSON.stringify(post.images ?? []);
     const existing = await env.DB.prepare(
-      `SELECT p.text AS text, p.revision AS revision, p.reply_to_message_id AS reply_to_message_id, p.images AS images, s.follow_status AS follow_status
+      `SELECT p.text AS text, p.revision AS revision, p.reply_to_message_id AS reply_to_message_id, p.images AS images, p.deleted_at AS deleted_at, s.follow_status AS follow_status
        FROM posts p LEFT JOIN signals s ON s.uid = p.uid WHERE p.uid = ?`,
     )
       .bind(uid)
@@ -198,33 +214,45 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
       await insertParsedSignal(env, channel, post.messageId, post.text, init.status, init.note);
       changed.push({ messageId: post.messageId, channel });
       newPosts++;
-    } else if (
-      existing.text !== post.text ||
-      Number(existing.reply_to_message_id ?? 0) !== Number(post.replyToMessageId ?? 0) ||
-      String(existing.images ?? '[]') !== imagesJson
-    ) {
-      const revision = Number(existing.revision ?? 1) + 1;
-      await env.DB.prepare(`UPDATE posts SET text = ?, revision = ?, edited_at = ?, last_seen_at = ?, reply_to_message_id = ?, images = ? WHERE uid = ?`)
-        .bind(post.text, revision, now, now, post.replyToMessageId, imagesJson, uid)
-        .run();
-      await env.DB.prepare(`INSERT INTO post_revisions (uid, message_id, revision, text, seen_at) VALUES (?, ?, ?, ?, ?)`).bind(uid, post.messageId, revision, post.text, now).run();
-      const prevFollow = String(existing.follow_status ?? 'new');
-      const reparsed = parseSignal(post.text);
-      // Keep a followed/backfilled status; refresh review notes for un-followed parses.
-      let status = prevFollow;
-      let note: string | null = null;
-      if (['new', 'needs_review', 'ignored', 'notice'].includes(prevFollow)) {
-        const init = initialFollowStatus(post.text);
-        status = init.status;
-        note = init.note;
-      } else if (reparsed.kind === 'signal') {
-        note = null;
+    } else {
+      const oldText = String(existing.text ?? '');
+      const oldImages = String(existing.images ?? '[]');
+      const fields: string[] = [];
+      if (oldText !== post.text) fields.push('text');
+      if (Number(existing.reply_to_message_id ?? 0) !== Number(post.replyToMessageId ?? 0)) fields.push('reply');
+      if (oldImages !== imagesJson) fields.push('images');
+      const wasDeleted = existing.deleted_at !== null && existing.deleted_at !== undefined;
+      if (wasDeleted) {
+        // The post is back after a confirmed delete (rare). Clear the flag and log the restore.
+        await env.DB.prepare(`UPDATE posts SET deleted_at = NULL, last_seen_at = ? WHERE uid = ?`).bind(now, uid).run();
+        await recordPostChange(env, channel, post.messageId, 'restored', fields, oldText, post.text, oldImages, imagesJson, now);
       }
-      await insertParsedSignal(env, channel, post.messageId, post.text, status, note);
-      if (status !== prevFollow) {
-        await env.DB.prepare(`UPDATE signals SET follow_status = ?, follow_note = ? WHERE uid = ?`).bind(status, note, uid).run();
+      if (fields.length > 0) {
+        const revision = Number(existing.revision ?? 1) + 1;
+        await env.DB.prepare(`UPDATE posts SET text = ?, revision = ?, edited_at = ?, last_seen_at = ?, reply_to_message_id = ?, images = ?, deleted_at = NULL WHERE uid = ?`)
+          .bind(post.text, revision, now, now, post.replyToMessageId, imagesJson, uid)
+          .run();
+        await env.DB.prepare(`INSERT INTO post_revisions (uid, message_id, revision, text, seen_at) VALUES (?, ?, ?, ?, ?)`).bind(uid, post.messageId, revision, post.text, now).run();
+        // A post that came back after a delete already got a 'restored' entry with these fields.
+        if (!wasDeleted) await recordPostChange(env, channel, post.messageId, 'edited', fields, oldText, post.text, oldImages, imagesJson, now);
+        const prevFollow = String(existing.follow_status ?? 'new');
+        const reparsed = parseSignal(post.text);
+        // Keep a followed/backfilled status; refresh review notes for un-followed parses.
+        let status = prevFollow;
+        let note: string | null = null;
+        if (['new', 'needs_review', 'ignored', 'notice'].includes(prevFollow)) {
+          const init = initialFollowStatus(post.text);
+          status = init.status;
+          note = init.note;
+        } else if (reparsed.kind === 'signal') {
+          note = null;
+        }
+        await insertParsedSignal(env, channel, post.messageId, post.text, status, note);
+        if (status !== prevFollow) {
+          await env.DB.prepare(`UPDATE signals SET follow_status = ?, follow_note = ? WHERE uid = ?`).bind(status, note, uid).run();
+        }
+        changed.push({ messageId: post.messageId, channel });
       }
-      changed.push({ messageId: post.messageId, channel });
     }
     // Unchanged posts are not rewritten on every poll: at one poll a minute that
     // would spend thousands of D1 row writes a day for a column nothing reads.
@@ -336,17 +364,17 @@ export async function runBackgroundSync(env: Env): Promise<SyncResult> {
   try {
     result = await runSync(env);
   } catch (e) {
-    result = { polled: false, newPosts: 0, positionsChecked: 0, errors: [e instanceof Error ? e.message : String(e)] };
+    result = { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [e instanceof Error ? e.message : String(e)] };
   }
   // A page-triggered sync holds the lock for a few seconds. When a cron ping lands in that
   // window the work is already running, so it is not a background failure: keep the status green.
   if (result.errors.length === 1 && result.errors[0] === SYNC_BUSY_ERROR) {
-    result = { polled: false, newPosts: 0, positionsChecked: 0, errors: [] };
+    result = { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [] };
   }
   await setMeta(
     env,
     'last_cron',
-    JSON.stringify({ at, ok: result.errors.length === 0, polled: result.polled, newPosts: result.newPosts, positionsChecked: result.positionsChecked, errors: result.errors.slice(0, 3) }),
+    JSON.stringify({ at, ok: result.errors.length === 0, polled: result.polled, newPosts: result.newPosts, deletedPosts: result.deletedPosts, positionsChecked: result.positionsChecked, errors: result.errors.slice(0, 3) }),
   );
   return result;
 }
