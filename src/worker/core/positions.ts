@@ -1,0 +1,381 @@
+// Position tracking (pending fills, stop / target hits) and manual actions on positions and signals.
+
+import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type PositionLike } from '../../lib/engine';
+import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
+import type { Env } from '../env';
+import { addEvent, addLiveLog, ensureSchema, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
+import { getExchange } from '../exchange/registry';
+import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
+import { ActionError, PENDING_TTL_MS } from './common';
+import { followSignal } from './follow';
+import { processLiveExitQueue, queueLiveExit } from './live';
+
+/** Check every open and pending position once, then flush the live sell queue. */
+export async function checkPositions(env: Env, settings: Settings): Promise<number> {
+  const now = Date.now();
+  const ctx = makePriceContext(env);
+  const rows = (await env.DB.prepare(`SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id`).all<Record<string, unknown>>()).results.map(mapPosition);
+  if (rows.length === 0) {
+    await processLiveExitQueue(env);
+    return 0;
+  }
+  let checked = 0;
+  const errors: string[] = [];
+  for (const pos of rows) {
+    try {
+      if (pos.status === 'pending') await checkPending(env, pos, ctx, now);
+      else await checkOpen(env, pos, ctx, settings, now);
+      checked++;
+    } catch (e) {
+      errors.push(`#${pos.id} ${pos.pair}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  await processLiveExitQueue(env);
+  await setMeta(env, 'last_position_check_at', new Date(now).toISOString());
+  await setMeta(env, 'last_position_check_error', errors.join(' | '));
+  return checked;
+}
+
+async function refForPosition(env: Env, pos: PositionRow, ctx: PriceContext): Promise<MarketRef | null> {
+  if (pos.symbol && pos.price_source === 'kraken') {
+    const known = await ctx.bySymbol(pos.symbol);
+    if (known) return { ...known, pair: pos.pair };
+  }
+  // Unknown or legacy symbol: resolve the pair on Kraken again and store it.
+  const ref = await ctx.resolve(pos.pair);
+  if (ref) {
+    await env.DB.prepare(`UPDATE positions SET symbol = ?, price_source = ? WHERE id = ?`).bind(ref.symbol, ref.source, pos.id).run();
+  }
+  return ref;
+}
+
+async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: number): Promise<void> {
+  const nowIso = new Date(now).toISOString();
+  const created = Date.parse(pos.created_at);
+  if (Number.isFinite(created) && now - created > PENDING_TTL_MS) {
+    await env.DB.prepare(`UPDATE positions SET status = 'cancelled', closed_at = ?, close_reason = 'expired', updated_at = ? WHERE id = ?`)
+      .bind(nowIso, nowIso, pos.id)
+      .run();
+    await addEvent(env, pos.id, 'cancelled', { ts: nowIso, message: 'Limit entry was not reached within 24 hours. Order cancelled.' });
+    return;
+  }
+  const ref = await refForPosition(env, pos, ctx);
+  if (!ref) return;
+  const price = await ctx.price(ref);
+  if (price === null) return;
+  const plan = pos.planned_entry;
+  if (plan === null) return;
+  const marketable = pos.direction === 'long' ? price <= plan : price >= plan;
+  if (!marketable) {
+    await env.DB.prepare(`UPDATE positions SET current_price = ?, updated_at = ? WHERE id = ?`).bind(price, nowIso, pos.id).run();
+    return;
+  }
+  // Fill at the current market price (equal or better than the limit).
+  const notional = pos.qty * price;
+  const entryFee = feeFor(notional, (await loadSettings(env)).fee_pct);
+  await env.DB.prepare(
+    `UPDATE positions SET status = 'open', entry_price = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, filled_at = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
+  )
+    .bind(price, notional, notional / Math.max(pos.leverage_used || pos.leverage, 0.0001), round(pos.qty * Math.abs(price - pos.stop_loss), 8), round(-entryFee, 8), entryFee, price, nowIso, nowIso, nowIso, pos.id)
+    .run();
+  await addEvent(env, pos.id, 'filled', { ts: nowIso, price, qty: pos.qty, pnl: round(-entryFee, 8), message: `Limit ${pos.direction} ${pos.pair} filled at ${price}.` });
+}
+
+async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number): Promise<void> {
+  if (pos.entry_price === null || pos.qty <= 0) return;
+  const ref = await refForPosition(env, pos, ctx);
+  if (!ref) throw new Error('price feed not found');
+  const nowIso = new Date(now).toISOString();
+  const filledMs = Date.parse(pos.filled_at ?? pos.created_at);
+  const lastMs = pos.last_checked_at ? Date.parse(pos.last_checked_at) : NaN;
+  // Overlap by 90s so a candle that started before the last check is not missed.
+  const sinceMs = Math.max(filledMs, Number.isFinite(lastMs) ? lastMs - 90_000 : 0);
+  let candles = await ctx.klines(ref, 200);
+  if (candles.length === 0) {
+    const price = await ctx.price(ref);
+    if (price === null) throw new Error('price unavailable');
+    candles = [{ time: now, open: price, high: price, low: price, close: price }];
+  }
+  const state: PositionLike = {
+    direction: pos.direction,
+    entryPrice: pos.entry_price,
+    stopLoss: pos.stop_loss,
+    qty: pos.qty,
+    initialQty: pos.initial_qty,
+    takeProfits: pos.take_profits.map((t) => ({ ...t })),
+    realizedPnl: pos.realized_pnl,
+    fees: pos.fees,
+    initialRisk: pos.risk_amount,
+  };
+  let closedAt: string | null = null;
+  let closeReason: string | null = null;
+  let slHit = false;
+  let tpHit = false;
+  const liveExits: Array<{ qty: number; reason: string }> = [];
+  for (const candle of candles) {
+    if (candle.time + 60_000 <= sinceMs) continue;
+    const events = evaluateCandle(state, candle, settings.fee_pct);
+    for (const ev of events) {
+      const ts = new Date(Math.min(ev.ts, now)).toISOString();
+      if (ev.type === 'sl') {
+        slHit = true;
+        liveExits.push({ qty: ev.qty, reason: 'stop_loss' });
+        await addEvent(env, pos.id, 'sl_hit', {
+          ts,
+          price: ev.price,
+          qty: ev.qty,
+          pnl: round(ev.pnl, 6),
+          message: `Stop loss hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} for ${round(ev.pnl, 4)}.`,
+        });
+      } else {
+        tpHit = true;
+        liveExits.push({ qty: ev.qty, reason: `tp${(ev.tpIndex ?? 0) + 1}` });
+        await addEvent(env, pos.id, 'tp_hit', {
+          ts,
+          price: ev.price,
+          qty: ev.qty,
+          pnl: round(ev.pnl, 6),
+          message: `TP${(ev.tpIndex ?? 0) + 1} hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} (${state.takeProfits[ev.tpIndex ?? 0]?.allocation ?? 0}%) for ${round(ev.pnl, 4)}.`,
+        });
+      }
+    }
+  }
+  const last = candles[candles.length - 1];
+  const currentPrice = last ? last.close : pos.current_price;
+  const closed = state.qty <= Math.max(1e-12, pos.initial_qty * 1e-9);
+  if (closed) {
+    state.qty = 0;
+    closedAt = nowIso;
+    closeReason = slHit ? (tpHit ? 'stop_after_partial' : 'stop_loss') : tpHit ? 'take_profit' : 'closed';
+    await addEvent(env, pos.id, 'closed', {
+      ts: nowIso,
+      price: currentPrice ?? null,
+      pnl: round(state.realizedPnl, 6),
+      message: `Position closed (${closeReason.replace(/_/g, ' ')}). Total PnL ${round(state.realizedPnl, 4)}.`,
+    });
+  }
+  await env.DB.prepare(
+    `UPDATE positions SET stop_loss = ?, take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ? WHERE id = ?`,
+  )
+    .bind(
+      state.stopLoss,
+      JSON.stringify(state.takeProfits),
+      state.qty,
+      round(state.realizedPnl, 8),
+      round(state.fees, 8),
+      currentPrice,
+      nowIso,
+      nowIso,
+      closed ? 'closed' : 'open',
+      closedAt,
+      closeReason,
+      pos.id,
+    )
+    .run();
+  if (pos.mode === 'live') {
+    // The desk owns the exits on a cash account: sell the tracked quantity on Kraken at market.
+    // The adapter caps every sell at the free balance, so other coins in the account are never sold.
+    for (const x of liveExits) {
+      await queueLiveExit(env, {
+        posId: pos.id,
+        pair: pos.pair,
+        symbol: ref.symbol,
+        base: ref.base,
+        baseAsset: ref.baseAsset,
+        qty: x.qty,
+        lotDecimals: ref.lotDecimals,
+        reason: x.reason,
+        at: nowIso,
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Manual actions
+// ---------------------------------------------------------------------------
+
+async function getPosition(env: Env, id: number): Promise<PositionRow> {
+  const raw = await env.DB.prepare(`SELECT * FROM positions WHERE id = ?`).bind(id).first<Record<string, unknown>>();
+  if (!raw) throw new ActionError(`Position #${id} not found`, 404);
+  return mapPosition(raw);
+}
+
+export async function closePositionManual(env: Env, id: number, percent = 100, reason = 'manual'): Promise<PositionRow> {
+  const pos = await getPosition(env, id);
+  if (pos.status !== 'open' || pos.entry_price === null) throw new ActionError('Only open positions can be closed');
+  const pct = Math.min(100, Math.max(1, Number(percent) || 100));
+  const now = new Date().toISOString();
+  const ctx = makePriceContext(env);
+  const settings = await loadSettings(env);
+  if (pos.mode === 'live') {
+    const ex = getExchange(env);
+    if (!ex) throw new ActionError('Kraken API keys are missing');
+    const liveRef = await refForPosition(env, pos, ctx);
+    if (!liveRef) throw new ActionError('No Kraken market is known for this position');
+    const sellQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
+    const r = await ex.closePosition({ symbol: liveRef.symbol, base: liveRef.base, baseAsset: liveRef.baseAsset, qty: sellQty, side: 'SELL', lotDecimals: liveRef.lotDecimals });
+    await addLiveLog(
+      env,
+      `manual close ${pos.pair}`,
+      r.ok,
+      r.ok ? `Kraken market SELL sent for ${pct}% of position #${pos.id}. Order ${r.data?.orderId || '(no id)'}` : r.error || 'failed',
+    );
+    if (!r.ok) throw new ActionError(`Kraken sell failed: ${r.error}`, 502);
+  }
+  const ref = await refForPosition(env, pos, ctx);
+  const price = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
+  const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
+  const pnl = round(pnlForQty(pos.direction, pos.entry_price, price, closeQty) - feeFor(price * closeQty, settings.fee_pct), 8);
+  const fee = feeFor(price * closeQty, settings.fee_pct);
+  const remaining = round(pos.qty - closeQty, 12);
+  const fully = remaining <= Math.max(1e-12, pos.initial_qty * 1e-9) || pct >= 100;
+  await env.DB.prepare(
+    `UPDATE positions SET qty = ?, realized_pnl = ?, fees = ?, current_price = ?, status = ?, closed_at = ?, close_reason = ?, updated_at = ? WHERE id = ?`,
+  )
+    .bind(
+      fully ? 0 : remaining,
+      round(pos.realized_pnl + pnl, 8),
+      round(pos.fees + fee, 8),
+      price,
+      fully ? 'closed' : 'open',
+      fully ? now : null,
+      fully ? reason : null,
+      now,
+      pos.id,
+    )
+    .run();
+  await addEvent(env, pos.id, fully ? 'manual_close' : 'partial_close', {
+    ts: now,
+    price,
+    qty: closeQty,
+    pnl,
+    message: `${fully ? 'Closed' : `Closed ${pct}%`} at ${price} (${reason.replace(/_/g, ' ')}). PnL ${round(pnl, 4)}.`,
+  });
+  return getPosition(env, id);
+}
+
+export async function editPositionManual(env: Env, id: number, patch: { stopLoss?: unknown; takeProfits?: unknown }): Promise<PositionRow> {
+  const pos = await getPosition(env, id);
+  // Live exits are market sells sent by the desk, so editing a live position's levels works the same way.
+  if (pos.status !== 'open' || pos.entry_price === null) throw new ActionError('Only open positions can be edited');
+  const now = new Date().toISOString();
+  const long = pos.direction === 'long';
+  const entry = pos.entry_price;
+  let newSl = pos.stop_loss;
+  if (patch.stopLoss !== undefined && patch.stopLoss !== null) {
+    const v = Number(patch.stopLoss);
+    if (!Number.isFinite(v) || v <= 0) throw new ActionError('Stop loss must be a positive number');
+    // Break-even (stop at entry) is allowed.
+    if (long ? v > entry : v < entry) throw new ActionError(long ? 'Stop loss must be at or below the long entry' : 'Stop loss must be at or above the short entry');
+    newSl = v;
+  }
+  let tps = pos.take_profits;
+  if (patch.takeProfits !== undefined && patch.takeProfits !== null) {
+    const prices = (Array.isArray(patch.takeProfits) ? patch.takeProfits : []).map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0);
+    if (prices.length === 0) throw new ActionError('Give at least one take profit price');
+    const valid = prices.filter((p) => (long ? p > entry && p > newSl : p < entry && p < newSl)).filter((p) => (long ? p > newSl : p < newSl));
+    if (valid.length !== prices.length) throw new ActionError('Each take profit must be on the correct side of entry and stop');
+    const sorted = [...new Set(valid)].sort((a, b) => (long ? a - b : b - a));
+    const settings = await loadSettings(env);
+    const alloc = allocateTakeProfits(sorted.length, settings.tp_weights);
+    tps = sorted.map((price, i) => {
+      const old = pos.take_profits.find((t) => t.price === price);
+      return old ? { ...old, allocation: old.hitAt ? old.allocation : alloc[i] } : { price, allocation: alloc[i], hitAt: null, hitPrice: null };
+    });
+    // Keep allocations consistent if some targets were already hit.
+    const openTps = tps.filter((t) => !t.hitAt);
+    if (openTps.length > 0) {
+      const openAlloc = allocateTakeProfits(openTps.length, settings.tp_weights);
+      let k = 0;
+      tps = tps.map((t) => (t.hitAt ? t : { ...t, allocation: openAlloc[k++] }));
+    }
+  }
+  if (newSl === pos.stop_loss && JSON.stringify(tps) === JSON.stringify(pos.take_profits)) {
+    throw new ActionError('Nothing changed');
+  }
+  await env.DB.prepare(`UPDATE positions SET stop_loss = ?, take_profits = ?, updated_at = ? WHERE id = ?`).bind(newSl, JSON.stringify(tps), now, pos.id).run();
+  await addEvent(env, pos.id, 'edited', {
+    ts: now,
+    message: `Manual edit. SL ${pos.stop_loss} -> ${newSl}. Targets: ${tps.map((t) => `${t.price} (${t.allocation}%${t.hitAt ? ', hit' : ''})`).join(', ')}.`,
+  });
+  return getPosition(env, id);
+}
+
+export async function cancelPositionManual(env: Env, id: number): Promise<PositionRow> {
+  const pos = await getPosition(env, id);
+  if (pos.status !== 'pending') throw new ActionError('Only pending limit orders can be cancelled');
+  const now = new Date().toISOString();
+  await env.DB.prepare(`UPDATE positions SET status = 'cancelled', closed_at = ?, close_reason = 'cancelled_manual', updated_at = ? WHERE id = ?`).bind(now, now, pos.id).run();
+  await addEvent(env, pos.id, 'cancelled', { ts: now, message: 'Pending order cancelled manually.' });
+  if (pos.signal_id) {
+    await env.DB.prepare(`UPDATE signals SET follow_note = ? WHERE id = ?`).bind(`Pending position #${pos.id} was cancelled manually`, pos.signal_id).run();
+  }
+  return getPosition(env, id);
+}
+
+export async function approveSignal(env: Env, signalId: number): Promise<void> {
+  await ensureSchema(env.DB);
+  const raw = await env.DB.prepare(`SELECT s.* FROM signals s WHERE s.id = ?`).bind(signalId).first<Record<string, unknown>>();
+  if (!raw) throw new ActionError('Signal not found', 404);
+  const sig = mapSignal(raw);
+  const existing = await env.DB.prepare(`SELECT id, status FROM positions WHERE signal_id = ? AND status IN ('open', 'pending')`).bind(sig.id).first();
+  if (existing) throw new ActionError('This signal already has an active position');
+  const settings = await loadSettings(env);
+  const ctx = makePriceContext(env);
+  await followSignal(env, settings, sig, ctx, true);
+  const updated = await env.DB.prepare(`SELECT follow_status, follow_note FROM signals WHERE id = ?`).bind(sig.id).first<{ follow_status: string; follow_note: string | null }>();
+  if (updated && updated.follow_status !== 'followed') {
+    throw new ActionError(updated.follow_note || 'Could not follow this signal');
+  }
+}
+
+/**
+ * Apply a management notice (a reply like "Close 50% profits" or "Break even") to the open
+ * position of the signal it replies to. Never automatic: the owner presses the button.
+ */
+export async function applyManagementSignal(env: Env, signalId: number, action: string, percent: unknown): Promise<void> {
+  await ensureSchema(env.DB);
+  const raw = await env.DB.prepare(
+    `SELECT s.*, p.reply_to_message_id AS reply_to, p.channel AS post_channel FROM signals s JOIN posts p ON p.uid = s.uid WHERE s.id = ?`,
+  )
+    .bind(signalId)
+    .first<Record<string, unknown>>();
+  if (!raw) throw new ActionError('Notice not found', 404);
+  const replyTo = raw.reply_to === null || raw.reply_to === undefined ? null : Number(raw.reply_to);
+  if (!replyTo) throw new ActionError('This post is not a reply to a signal, so there is no position to update');
+  const channel = String(raw.post_channel ?? 'brainssignals');
+  let posRaw = await env.DB.prepare(`SELECT * FROM positions WHERE message_id = ? AND channel = ? AND status = 'open' ORDER BY id DESC LIMIT 1`)
+    .bind(replyTo, channel)
+    .first<Record<string, unknown>>();
+  if (!posRaw) {
+    // Positions created before multi-channel support have no channel yet: fall back to message id only.
+    posRaw = await env.DB.prepare(`SELECT * FROM positions WHERE message_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1`)
+      .bind(replyTo)
+      .first<Record<string, unknown>>();
+  }
+  if (!posRaw) throw new ActionError(`No open position for post #${replyTo}`, 404);
+  const pos = mapPosition(posRaw);
+  if (action === 'close_all') {
+    await closePositionManual(env, pos.id, 100, 'management_notice');
+  } else if (action === 'close_partial') {
+    const pct = Math.min(99, Math.max(1, Number(percent) || 50));
+    await closePositionManual(env, pos.id, pct, 'management_notice');
+  } else if (action === 'break_even') {
+    if (pos.entry_price === null) throw new ActionError('Position has no entry price yet');
+    await editPositionManual(env, pos.id, { stopLoss: pos.entry_price });
+  } else {
+    throw new ActionError('Unknown management action');
+  }
+  await env.DB.prepare(`UPDATE signals SET follow_note = ? WHERE id = ?`)
+    .bind(`Applied manually to position #${pos.id} (${action.replace(/_/g, ' ')})`, signalId)
+    .run();
+}
+
+export async function ignoreSignal(env: Env, signalId: number): Promise<void> {
+  const raw = await env.DB.prepare(`SELECT * FROM signals WHERE id = ?`).bind(signalId).first<Record<string, unknown>>();
+  if (!raw) throw new ActionError('Signal not found', 404);
+  const pos = await env.DB.prepare(`SELECT id FROM positions WHERE signal_id = ? AND status IN ('open', 'pending')`).bind(signalId).first();
+  if (pos) throw new ActionError('This signal already has an active position');
+  await env.DB.prepare(`UPDATE signals SET follow_status = 'ignored_manual', follow_note = 'Ignored manually' WHERE id = ?`).bind(signalId).run();
+}
