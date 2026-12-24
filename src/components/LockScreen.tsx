@@ -9,7 +9,7 @@ export function LockScreen({ onSubmit }: { onSubmit: (password: string, remember
   return (
     <div className="boot">
       <BrandMark />
-      <div className="boot-title">BRAINS FOLLOWER</div>
+      <div className="boot-title">SIGNALDESK</div>
       <div className="boot-sub">This desk is private. Enter the password to unlock it.</div>
       <form
         className="lock-form"
