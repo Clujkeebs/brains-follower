@@ -92,7 +92,7 @@ export class KrakenAdapter implements ExchangeAdapter {
   }
 
   private async privateRequest<T>(path: string, params: Record<string, string> = {}): Promise<ExchangeResult<T>> {
-    if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set' };
+    if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set', rejected: true };
     const nonce = nextNonce();
     const postData = new URLSearchParams({ ...params, nonce }).toString();
     try {
@@ -116,7 +116,8 @@ export class KrakenAdapter implements ExchangeAdapter {
         return { ok: false, error: `Kraken returned HTTP ${res.status} with a non-JSON body` };
       }
       const errors = Array.isArray(json?.error) ? json.error.filter((e) => typeof e === 'string' && e.length > 0) : [];
-      if (errors.length > 0) return { ok: false, error: `Kraken: ${errors.join('; ')}` };
+      // Kraken answered with an error list: the request was refused and no order exists.
+      if (errors.length > 0) return { ok: false, error: `Kraken: ${errors.join('; ')}`, rejected: true };
       if (!res.ok) return { ok: false, error: `Kraken returned HTTP ${res.status}` };
       return { ok: true, data: json?.result as T };
     } catch (e) {
@@ -157,7 +158,7 @@ export class KrakenAdapter implements ExchangeAdapter {
   }
 
   async placeMarketOrder(req: MarketOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>> {
-    if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set' };
+    if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set', rejected: true };
     const params: Record<string, string> = {
       ordertype: 'market',
       type: req.side === 'BUY' ? 'buy' : 'sell',
@@ -166,18 +167,18 @@ export class KrakenAdapter implements ExchangeAdapter {
     if (req.side === 'BUY') {
       // viqc: market buy volume is in the quote currency (e.g. spend 49.87 USD).
       const quote = floorTo(req.quoteAmount ?? 0, 2);
-      if (!(quote > 0)) return { ok: false, error: 'Buy amount is zero' };
+      if (!(quote > 0)) return { ok: false, error: 'Buy amount is zero', rejected: true };
       params.volume = fmtDecimal(quote, 2);
       params.oflags = 'viqc';
     } else {
       const dp = Math.max(0, Math.min(8, Math.floor(req.lotDecimals ?? 8)));
       const qty = floorTo(req.qty, dp);
-      if (!(qty > 0)) return { ok: false, error: 'Sell quantity is zero' };
+      if (!(qty > 0)) return { ok: false, error: 'Sell quantity is zero', rejected: true };
       params.volume = fmtDecimal(qty, dp);
     }
     if (req.clientOrderId) params.cl_ord_id = req.clientOrderId;
     const r = await this.privateRequest<{ txid?: string[]; descr?: { order?: string } }>('/0/private/AddOrder', params);
-    if (!r.ok) return { ok: false, error: r.error };
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
     return { ok: true, data: { orderId: String(r.data?.txid?.[0] ?? ''), description: r.data?.descr?.order } };
   }
 
@@ -211,7 +212,7 @@ export class KrakenAdapter implements ExchangeAdapter {
     const qty = floorTo(wanted, dp);
     if (!(qty > 0)) return { ok: false, error: `No free ${base} coins on Kraken to sell` };
     const order = await this.placeMarketOrder({ symbol: req.symbol, side: 'SELL', qty, lotDecimals: dp, base });
-    if (!order.ok) return { ok: false, error: order.error };
+    if (!order.ok) return { ok: false, error: order.error, rejected: order.rejected === true };
     return { ok: true, data: { orderId: order.data?.orderId } };
   }
 }

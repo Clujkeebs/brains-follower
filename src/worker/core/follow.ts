@@ -195,7 +195,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     if (raw) {
       const pos = mapPosition(raw) as PositionRow;
       const res = await executeLiveEntry(env, pos, ref);
-      if (!res.ok) await rescueLiveBuyFailure(env, settings, pos, ref, ctx, res.error, new Date().toISOString());
+      if (!res.ok) await rescueLiveBuyFailure(env, settings, pos, ref, ctx, res.error, new Date().toISOString(), res.rejected);
     }
   }
 }
