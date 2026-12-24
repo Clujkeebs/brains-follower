@@ -168,7 +168,7 @@ describe('parseSignal — flags instead of guessing', () => {
   it('flags a stop equal to entry', () => {
     const s = parseSignal('#BTC long Entry 60000 SL 60000 TP 65000');
     expect(s.needsReview).toBe(true);
-    expect(s.issues.join(' | ')).toMatch(/SL equals entry/);
+    expect(s.issues.join(' | ')).toMatch(/Stop loss equals entry/);
   });
 
   it('flags posts that mention both LONG and SHORT', () => {
@@ -232,6 +232,7 @@ describe('non-signal posts', () => {
 
     const trail = parseSignal('Move SL to entry now');
     expect(trail.kind).toBe('management');
+    expect(trail.verdict).toBeUndefined();
     expect(trail.management?.intent).toBe('move_stop');
   });
 
