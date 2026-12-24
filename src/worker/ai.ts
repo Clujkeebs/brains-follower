@@ -1,14 +1,15 @@
-// AI reviewer. Information only: it never blocks or triggers a trade and it never changes
-// parsed prices, size or stops.
+// AI models: research review, the trade call (AI executes every entry), and the fill rescue.
+// The AI never changes parsed prices, size, stops or targets; the desk applies its call.
 //
 // The models come from the list in src/config/models.ts (one line per model, in priority order).
 // Add a better model there; when its key env var is missing it is skipped cleanly and the next
 // model is tried. Supported providers: gemini, kilo, pollinations, openai-compatible.
 //
 // This file is the entry point. The provider code lives in src/worker/ai/:
-//   prompt.ts       prompt text + deterministic pre-checks
+//   prompt.ts       research review prompt text + deterministic pre-checks
 //   parse.ts        review parsing, inline image loading, shared reply helpers
-//   fill.ts         AI fill rescue prompt + reply parser (when an entry order does not fill)
+//   exec.ts         trade call prompts (lock in + re-check) + reply parser
+//   fill.ts         AI fill rescue prompts (lock in + re-check) + reply parser
 //   models.ts       model list helpers + getAiStatus (what is active / waiting for a key / cooling down)
 //   gemini.ts       Google Gemini (text + images)
 //   kilo.ts         Kilo AI Gateway free models (vision + text, rate-limit and region handling)
@@ -40,8 +41,12 @@ export { kiloErrorDetail, parseAiReview, unavailableReview } from './ai/parse';
 export type { AiPostInput, AiReviewMeta } from './ai/parse';
 
 // AI fill rescue prompt and parser (used only when an entry order does not fill).
-export { buildFillPrompt, parseFillDecision, LIVE_FILL_ACTIONS, PENDING_FILL_ACTIONS } from './ai/fill';
+export { buildFillPrompt, buildFillRecheckPrompt, parseFillDecision, LIVE_FILL_ACTIONS, PENDING_FILL_ACTIONS } from './ai/fill';
 export type { FillAction, FillContext, FillDecision, FillTrigger } from './ai/fill';
+
+// Trade call (AI executes the entry: lock in, then re-check with fresh market facts).
+export { buildExecPrompt, buildRecheckPrompt, parseTradeCall } from './ai/exec';
+export type { ExecBrief, ExecMarket, ExecReview, TradeCall, TradeCallDecision } from './ai/exec';
 
 // Provider status and helpers.
 export { getAiStatus, isGeminiConfigured, kiloModel, kiloVisionModel, modelIdFor, modelKey, modelUsable } from './ai/models';
@@ -149,7 +154,7 @@ export interface AiTextResult {
 
 /**
  * Plain text completion with the same model list as the reviewer (no images).
- * Used by the AI fill rescue when an entry order does not fill. Never throws.
+ * Used by the AI trade call (lock in + re-check) and by the AI fill rescue. Never throws.
  */
 export async function completeWithAi(env: Env, prompt: string): Promise<AiTextResult> {
   const errors: string[] = [];

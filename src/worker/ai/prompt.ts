@@ -1,4 +1,4 @@
-// Prompt builder and deterministic pre-checks for the AI reviewer.
+// Prompt builder and deterministic pre-checks for the AI research review (input for the trade call).
 // The AI only gives an opinion (take / skip); it never changes levels, size or stops.
 
 import type { Direction, EntryType } from '../../lib/types';
@@ -115,7 +115,7 @@ export function buildAiPrompt(input: AiPromptInput): string {
   const tpLine = `- targetsSide: ${c.targetsSide} (take profits: ${input.parsed.takeProfits.length > 0 ? input.parsed.takeProfits.join(', ') : 'missing'}; valid means every target is above the entry for a long, below the entry for a short)`;
   const rrLine = `- rewardRisk: ${c.rewardRisk !== null ? c.rewardRisk : 'null'} (distance from entry to first take profit divided by distance from entry to stop loss; null means not computable)`;
   return [
-    'You are the risk reviewer of an automated crypto copy-trading bot. Decide whether this Telegram signal is a good trade for the owner. Your verdict is information only: it never blocks or starts a trade. You cannot change the order size or the levels; you only answer take or skip.',
+    'You are the research reviewer of an automated crypto signal desk. Study this Telegram signal and give your verdict: is it a good trade at the planned levels? Your verdict is research input for the trader AI, which makes the separate execute or skip call. You cannot change the order size or the levels; you only answer take or skip.',
     '',
     'How to read the parser output:',
     '- entryType "market" means the entry is the first market price at execution (CMP). A market entry is complete without a numeric entry price; this is the normal format of this channel.',
