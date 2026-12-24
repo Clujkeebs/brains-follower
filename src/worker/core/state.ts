@@ -23,6 +23,7 @@ import {
 import { getExchangeInfo } from '../exchange/registry';
 import { loadKrakenCash, paperCash, totalCash } from './cash';
 import { applyChannelToggleMap, loadChannels } from './channels';
+import { cronKeyConfigured } from '../auth';
 import { ActionError } from './common';
 import { pollIntervalMs } from './sync';
 
@@ -297,7 +298,7 @@ export async function buildState(env: Env): Promise<AppState> {
     channel: primaryHandle,
     bootstrapped_at: (channels.find((c) => c.handle === primaryHandle)?.bootstrapped_at ?? null) || (await getMeta(env, 'bootstrapped_at')),
     background: {
-      configured: !!(env.CRON_KEY && env.CRON_KEY.trim()),
+      configured: cronKeyConfigured([env.CRON_KEY, env.CRON_KEY_2]),
       last_ping_at: cronResult?.at ? new Date(cronResult.at).toISOString() : null,
       last_ok: cronResult ? !!cronResult.ok : null,
       last_new_posts: cronResult && typeof cronResult.newPosts === 'number' ? cronResult.newPosts : null,

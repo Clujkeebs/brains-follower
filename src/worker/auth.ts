@@ -20,6 +20,22 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** True when at least one scheduler key (CRON_KEY or CRON_KEY_2) is configured. */
+export function cronKeyConfigured(keys: Array<string | undefined>): boolean {
+  return keys.some((k) => !!(k || '').trim());
+}
+
+/** Check a scheduler key against every configured key without leaking which one matched. */
+export function cronKeyMatches(candidate: string, keys: Array<string | undefined>): boolean {
+  if (!candidate) return false;
+  let ok = false;
+  for (const key of keys) {
+    const trimmed = (key || '').trim();
+    if (trimmed && timingSafeEqual(candidate, trimmed)) ok = true;
+  }
+  return ok;
+}
+
 async function hmacHex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', enc.encode(`bf-session-key:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));

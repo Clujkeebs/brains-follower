@@ -50,6 +50,8 @@ export interface Env {
   KILO_VISION_MODEL?: string;
   /** Secret for the protected /api/cron endpoint that external schedulers call. */
   CRON_KEY?: string;
+  /** Optional second scheduler key, so a backup scheduler keeps working when the first one is late. */
+  CRON_KEY_2?: string;
   /** Local testing only: enables POST /api/dev/ingest. Never set this in production. */
   DEV_SIMULATE?: string;
 }

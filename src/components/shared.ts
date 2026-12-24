@@ -57,11 +57,11 @@ export function bgStatus(
       state: 'slow',
       dot: 'warn',
       main: `Background: last ping ${ago}`,
-      sub: 'late — pings should arrive every minute',
-      text: `late — last ping ${ago} (${at}); pings should arrive about every minute`,
+      sub: 'late — scheduler has not pinged',
+      text: `last ping ${ago} (${at}) — waiting for the next scheduler ping`,
     };
   }
   return { state: 'ok', dot: '', main: `Background: last ping ${ago}`, sub: 'works with this tab closed', text: `on · last ping ${ago} (${at})` };
 }
 
-const BG_STALE_MS = 3 * 60_000;
+const BG_STALE_MS = 5 * 60_000;
