@@ -161,7 +161,7 @@ export default function App() {
     return (
       <div className="boot">
         <BrandMark />
-        <div className="boot-title">BRAINS FOLLOWER</div>
+        <div className="boot-title">SIGNALDESK</div>
         {bootError ? <div className="boot-error">{bootError}</div> : <div className="boot-sub">Loading the desk…</div>}
       </div>
     );
@@ -194,7 +194,7 @@ export default function App() {
         <div className="brand">
           <BrandMark />
           <div className="brand-text">
-            <div className="brand-title">BRAINS FOLLOWER</div>
+            <div className="brand-title">SIGNALDESK</div>
             <div className="brand-sub">
               {enabledChannels.length > 0 ? (
                 enabledChannels.map((c, i) => (
@@ -208,7 +208,7 @@ export default function App() {
               ) : (
                 <span>no channel on</span>
               )}{' '}
-              · public signal follower · Kraken cash desk
+              · self-hosted signal desk · Kraken cash account
             </div>
           </div>
         </div>
@@ -257,6 +257,12 @@ export default function App() {
         </div>
       )}
 
+      {channels.length === 0 && (
+        <div className="mini-banner" role="status">
+          No Telegram channels yet. Open Settings → Channels and add any public channel, for example @channelname.
+        </div>
+      )}
+
       {(state.exchange.configured || state.liveLog.length > 0) && !isLive && (
         <div className="mini-banner">
           Kraken keys detected. Live mode is OFF. Paper mode stays on until you enable live in Settings.
@@ -271,12 +277,12 @@ export default function App() {
       )}
       {(bg.state === 'slow' || bg.state === 'error') && (
         <div className="mini-banner" role="status">
-          Background sync problem: {bg.text}. Signals are checked only while this tab is open until pings resume. Check the background scheduler (GitHub Actions workflow in Clujkeebs/brains-follower-sync).
+          Background sync problem: {bg.text}. Signals are checked only while this tab is open until pings resume. Check the background scheduler (for example a GitHub Actions workflow or a cron-job.org ping to /api/cron with CRON_KEY).
         </div>
       )}
 
       <main className="wrap">
-        <h1 className="sr-only">Brains Follower — Signal Desk</h1>
+        <h1 className="sr-only">SignalDesk — Signal Desk</h1>
         <div className="rule-strip" aria-label="Desk rules">
           <span className="rule-pill strong">Kraken cash account</span>
           <span className="rule-pill">Buys only</span>
