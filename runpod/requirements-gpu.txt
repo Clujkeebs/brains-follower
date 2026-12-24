@@ -1,0 +1,4 @@
+# GPU model runtime for handler.py (used by the Runpod worker image, not the dashboard).
+torch
+transformers>=4.52
+accelerate
