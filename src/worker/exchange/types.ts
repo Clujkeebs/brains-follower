@@ -32,6 +32,12 @@ export interface ExchangeResult<T = unknown> {
   ok: boolean;
   data?: T;
   error?: string;
+  /**
+   * Only on failures: true = the exchange definitely refused the request (it answered with an
+   * error, or the request was refused before sending), so no order exists. False or undefined =
+   * the outcome is unknown (timeout, network error, non-JSON or HTTP error reply): an order may exist.
+   */
+  rejected?: boolean;
 }
 
 export interface ExchangeAdapter {

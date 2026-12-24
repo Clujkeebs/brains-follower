@@ -42,7 +42,7 @@ export interface FillDecision {
 
 const ACTION_HELP: Record<FillAction, string> = {
   retry:
-    '"retry": send the Kraken market buy again now, after the bot reads the cash balance and the price again. Use it only when the buy failed for a temporary reason (network error, balance read) and the setup is still valid at the current price.',
+    '"retry": send the Kraken market buy again now, after the bot reads the cash balance and the price again. Kraken clearly rejected the first buy, so no order exists. Use it only when the rejection looks temporary (for example funds on hold or a rate limit) and the setup is still valid at the current price.',
   market:
     '"market": fill the old pending order now at the current Kraken market price. Use it only when the setup is still valid at the current price (market price above the stop loss and at least one take profit above the market price).',
   wait: '"wait": leave the order pending and let the bot check again in 15 minutes. Use it when the setup is still valid and the price may become better.',

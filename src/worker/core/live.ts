@@ -24,7 +24,8 @@ export async function rejectLivePosition(env: Env, pos: PositionRow, reason: str
   await addLiveLog(env, `entry ${pos.pair}`, false, reason);
 }
 
-export type LiveEntryResult = { ok: true; orderId: string | null } | { ok: false; error: string };
+/** `rejected` = Kraken definitely refused the buy (no order exists). False = outcome unknown. */
+export type LiveEntryResult = { ok: true; orderId: string | null } | { ok: false; error: string; rejected: boolean };
 
 /**
  * Send the real Kraken market buy for one new live position (all free cash by default, no leverage).
@@ -32,7 +33,7 @@ export type LiveEntryResult = { ok: true; orderId: string | null } | { ok: false
  */
 export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRef): Promise<LiveEntryResult> {
   const ex = getExchange(env);
-  if (!ex) return { ok: false, error: 'Live mode is on but Kraken keys are missing' };
+  if (!ex) return { ok: false, error: 'Live mode is on but Kraken keys are missing', rejected: true };
   const spend = pos.notional ?? 0;
   // Market buy paid from the cash balance: viqc spends `spend` in the quote currency.
   const order = await ex.placeMarketOrder({
@@ -43,7 +44,7 @@ export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRe
     base: ref.base,
     lotDecimals: ref.lotDecimals,
   });
-  if (!order.ok) return { ok: false, error: order.error || 'Kraken rejected the order' };
+  if (!order.ok) return { ok: false, error: order.error || 'Kraken rejected the order', rejected: order.rejected === true };
   const now = new Date().toISOString();
   const settings = await loadSettings(env);
   const cashLabel = settings.position_size_pct >= 100 ? 'all free cash' : `${settings.position_size_pct}% of free cash`;
