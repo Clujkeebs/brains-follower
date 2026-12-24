@@ -8,7 +8,11 @@
 //   execute -> open the position at market; skip -> no trade (signal status ai_skipped).
 //   No AI answer on either pass -> no trade (signal status ai_unavailable).
 // Manual approval by the owner (Approve & follow, manual = true) is the owner's own call and
-// skips the AI trade call.
+// skips the AI trade call and the desk rules.
+// Desk rules (Settings → Desk rules, all optional): max open positions, max new trades per UTC
+// day and minimum reward:risk are checked before the AI call (status skipped_invalid with an
+// 'Owner rule:' note); the minimum AI confidence is checked on the final re-check call
+// (status ai_skipped); the custom rules text goes into both AI prompts.
 // If a live market buy fails, the AI fill rescue (core/rescue.ts) decides: retry or cancel.
 //
 // Kraken cash account rules (owner rules):
@@ -147,6 +151,41 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
 
   const now = new Date().toISOString();
 
+  // Owner desk rules (numeric): checked on automatic follows only, before any AI call.
+  const minConfPct = Math.max(0, Math.min(100, Number(settings.min_ai_confidence_pct ?? 0) || 0));
+  const minRr = Math.max(0, Number(settings.min_reward_risk ?? 0) || 0);
+  const maxOpen = Math.max(0, Math.round(Number(settings.max_open_positions ?? 0) || 0));
+  const maxPerDay = Math.max(0, Math.round(Number(settings.max_trades_per_day ?? 0) || 0));
+  const customRules = (settings.custom_rules ?? '').trim().slice(0, 1000) || null;
+  if (!manual) {
+    if (maxOpen > 0) {
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND status = 'open'`).bind(mode).first<{ n: number }>();
+      const openCount = Number(row?.n ?? 0);
+      if (openCount >= maxOpen) {
+        await setStatus('skipped_invalid', `Owner rule: ${openCount} open position(s) in ${mode} mode and the limit is ${maxOpen}. No trade was taken.`);
+        return;
+      }
+    }
+    if (maxPerDay > 0) {
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND created_at >= ?`).bind(mode, dayStart.toISOString()).first<{ n: number }>();
+      const dayCount = Number(row?.n ?? 0);
+      if (dayCount >= maxPerDay) {
+        await setStatus('skipped_invalid', `Owner rule: ${dayCount} new trade(s) in ${mode} mode today (UTC) and the limit is ${maxPerDay}. No trade was taken.`);
+        return;
+      }
+    }
+    if (minRr > 0) {
+      const firstTp = validTpPrices[0];
+      const rr = price > stopLoss ? (firstTp - price) / (price - stopLoss) : 0;
+      if (!(rr >= minRr)) {
+        await setStatus('skipped_invalid', `Owner rule: reward:risk ${round(rr, 2)} to the first target is below the minimum ${minRr}. No trade was taken.`);
+        return;
+      }
+    }
+  }
+
   // AI trade call (automatic follow): pass 1 locks execute/skip, pass 2 re-checks it with fresh facts.
   // Manual approval by the owner skips the AI call: the owner's press is the call.
   let call = null;
@@ -174,11 +213,19 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       notional: size.notional,
       qty: size.qty,
       openPositions,
+      ownerRules: customRules,
     });
     await saveAiCall(env, sig.id, call);
     if (call.final !== 'execute') {
       await setStatus(call.lock === null ? 'ai_unavailable' : 'ai_skipped', aiCallSummary(call));
       return;
+    }
+    if (minConfPct > 0) {
+      const confPct = Math.round((call.recheck?.confidence ?? 0) * 100);
+      if (confPct < minConfPct) {
+        await setStatus('ai_skipped', `Owner rule: AI re-check confidence ${confPct}% is below the minimum ${minConfPct}%. No trade was taken.`);
+        return;
+      }
     }
     // The re-check answered EXECUTE at the fresh price it saw. Execute at that price, not the
     // pre-AI price: run every code check again at it, and take no trade if any check fails.
@@ -215,6 +262,14 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     if ((ref.costmin > 0 && execSize.notional < ref.costmin) || (ref.ordermin > 0 && execSize.qty < ref.ordermin)) {
       await setStatus('skipped_invalid', `AI call EXECUTE, but at the new price ${execPrice} the order is below the Kraken minimum. No trade was taken.`);
       return;
+    }
+    // The owner's reward:risk rule is checked again at the price the trade will really pay.
+    if (minRr > 0) {
+      const movedRr = execPrice > stopLoss ? (movedTps[0] - execPrice) / (execPrice - stopLoss) : 0;
+      if (!(movedRr >= minRr)) {
+        await setStatus('skipped_invalid', `Owner rule: reward:risk ${round(movedRr, 2)} at the new price ${execPrice} is below the minimum ${minRr}. No trade was taken.`);
+        return;
+      }
     }
     price = execPrice;
     size = execSize;
