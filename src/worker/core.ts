@@ -1,9 +1,10 @@
 // Worker core entry point. The code is split by job under src/worker/core/:
 //   common.ts     error type + constants
 //   cash.ts       paper cash ledger + free Kraken cash
-//   sync.ts       Telegram poll -> posts -> parse -> AI review -> follow; background sync
+//   sync.ts       Telegram poll -> posts -> parse -> AI review -> AI trade call -> follow; background sync
 //   watch.ts      message watch: edits, deletes confirmed with Telegram, channel gaps
-//   follow.ts     signal -> position decision and sizing (Kraken cash rules)
+//   exec.ts       AI trade call: lock in execute/skip, re-check with fresh market facts
+//   follow.ts     signal -> AI trade call -> position decision and sizing (Kraken cash rules)
 //   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
 //   positions.ts  pending fills, stop/target checks, manual actions
 //   state.ts      settings, paper reset, AI re-review, dashboard state
@@ -17,6 +18,8 @@ export type { SyncOptions, SyncResult } from './core/sync';
 export { watchDeletedPosts } from './core/watch';
 export type { WatchResult } from './core/watch';
 export { followSignal } from './core/follow';
+export { runEntryCall, saveAiCall, aiCallShort, aiCallSummary } from './core/exec';
+export type { EntryCallInput } from './core/exec';
 export { enableLive, disableLive, executeLiveEntry, processLiveExitQueue } from './core/live';
 export {
   checkPositions,
