@@ -51,6 +51,8 @@ export interface ExecBrief {
   /** Earlier research review by the AI (not the call). Null when no review ran. */
   review: ExecReview | null;
   market: ExecMarket | null;
+  /** Free-text owner rules from Settings → Desk rules (max 1000 chars). Null when none are set. */
+  ownerRules?: string | null;
 }
 
 export interface TradeCallDecision {
@@ -122,6 +124,12 @@ function postBlock(b: ExecBrief): string[] {
   return ['Signal post text:', '"""', postText, '"""'];
 }
 
+function ownerRulesLines(b: ExecBrief): string[] {
+  const text = (b.ownerRules ?? '').replace(/\s+/g, ' ').trim().slice(0, 1000);
+  if (!text) return [];
+  return ['Owner rules (set by the desk owner; mandatory — if the trade breaks any owner rule, skip it):', text, ''];
+}
+
 /** Pass 1 prompt: lock in execute or skip. */
 export function buildExecPrompt(b: ExecBrief): string {
   return [
@@ -129,6 +137,7 @@ export function buildExecPrompt(b: ExecBrief): string {
     '',
     ...HARD_RULES,
     '',
+    ...ownerRulesLines(b),
     'Think like a disciplined trader before you lock the call:',
     '- Does the setup make sense at the current market price, not only on paper?',
     '- Read momentum (1h and 24h change), where the price sits in its 24h range, the stop distance and the reward:risk.',
@@ -156,6 +165,7 @@ export function buildRecheckPrompt(b: ExecBrief, locked: TradeCallDecision): str
     '',
     ...HARD_RULES,
     '',
+    ...ownerRulesLines(b),
     'Fresh facts from code (treat them as true):',
     ...factsLines(b),
     '',

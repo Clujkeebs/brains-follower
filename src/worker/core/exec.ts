@@ -9,7 +9,7 @@
 
 import { round } from '../../lib/engine';
 import type { AiCall, AiCallPass, Mode, Settings, SignalRow } from '../../lib/types';
-import { buildExecPrompt, buildRecheckPrompt, completeWithAi, parseTradeCall, type ExecBrief } from '../ai';
+import { buildExecPrompt, buildRecheckPrompt, completeJsonWithAi, parseTradeCall, type ExecBrief } from '../ai';
 import type { Env } from '../env';
 import { makePriceContext, summarizeMarket, type MarketRef } from '../prices';
 
@@ -28,6 +28,8 @@ export interface EntryCallInput {
   notional: number;
   qty: number;
   openPositions: Array<{ pair: string; pnlPct: number | null }>;
+  /** Free-text owner rules (Settings → Desk rules), sent to the AI in both prompts. */
+  ownerRules?: string | null;
 }
 
 function briefBase(input: EntryCallInput, price: number, takeProfits: number[], dropped: number, market: ExecBrief['market']): ExecBrief {
@@ -57,6 +59,7 @@ function briefBase(input: EntryCallInput, price: number, takeProfits: number[], 
     openPositions: input.openPositions,
     review: r ? { verdict: r.verdict, confidence: r.confidence, summary: r.summary, reasons: r.reasons, imageRead: r.image_read } : null,
     market,
+    ownerRules: input.ownerRules?.trim() ? input.ownerRules.trim().slice(0, 1000) : null,
   };
 }
 
@@ -81,10 +84,10 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
   // Lock pass: hourly market facts at the entry price used for sizing.
   const lockHourly = await makePriceContext(env).hourly(input.ref, 30);
   const lockBrief = briefBase(input, input.price, input.takeProfits, input.droppedTakeProfits, summarizeMarket(lockHourly, input.price));
-  const first = await completeWithAi(env, buildExecPrompt(lockBrief));
+  // A model that answers with unusable text counts as a failure: the next model is tried.
+  const first = await completeJsonWithAi(env, buildExecPrompt(lockBrief), parseTradeCall);
   if (!first.ok) return { ...base, error: first.error || 'No AI model is configured' };
-  const locked = parseTradeCall(first.text);
-  if (!locked) return { ...base, error: 'AI reply was not a valid execute/skip call' };
+  const locked = first.value;
   const lock: AiCallPass = { call: locked.call, confidence: locked.confidence, reason: locked.reason, provider: first.provider, model: first.model };
 
   // Re-check pass: fresh price and fresh hourly facts, then the AI judges its own locked call.
@@ -99,10 +102,9 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
   const movedTps = input.takeProfits.filter((tp) => tp > freshPrice);
   const movedDropped = input.droppedTakeProfits + (input.takeProfits.length - movedTps.length);
   const reBrief = briefBase(input, freshPrice, movedTps, movedDropped, summarizeMarket(freshHourly, freshPrice));
-  const second = await completeWithAi(env, buildRecheckPrompt(reBrief, locked));
+  const second = await completeJsonWithAi(env, buildRecheckPrompt(reBrief, locked), parseTradeCall);
   if (!second.ok) return { ...base, lock, recheck_price: freshPrice, error: `AI re-check unavailable: ${second.error || 'No answer'}` };
-  const checked = parseTradeCall(second.text);
-  if (!checked) return { ...base, lock, recheck_price: freshPrice, error: 'AI re-check reply was not a valid execute/skip call' };
+  const checked = second.value;
   const recheck: AiCallPass = { call: checked.call, confidence: checked.confidence, reason: checked.reason, provider: second.provider, model: second.model };
   return {
     lock,
