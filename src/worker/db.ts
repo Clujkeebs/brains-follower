@@ -1,0 +1,450 @@
+// D1 schema, migrations, row mappers and settings for the bot.
+//
+// Tables:
+//   meta            key/value JSON (settings, sync locks, cached prices, AI flags)
+//   posts           raw Telegram posts keyed by uid = "<channel>:<message_id>"
+//   post_revisions  every edited text of a post
+//   signals         parsed result of each post (same uid)
+//   positions       paper and live trades
+//   events          trade event log (opened, filled, tp_hit, closed, ...)
+//   live_log        every live Kraken call (visible in Settings)
+
+import type { D1Database, Env } from './env';
+import type { AiReview, LiveLogEntry, Mode, PositionRow, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
+import { DEFAULT_BOT_SETTINGS } from '../config/settings';
+
+export const DEFAULT_SETTINGS: Settings = {
+  mode: DEFAULT_BOT_SETTINGS.mode,
+  follow_new: DEFAULT_BOT_SETTINGS.follow_new,
+  tp_weights: [...DEFAULT_BOT_SETTINGS.tp_weights],
+  starting_equity: DEFAULT_BOT_SETTINGS.starting_equity,
+  fee_pct: DEFAULT_BOT_SETTINGS.fee_pct,
+  poll_interval_sec: DEFAULT_BOT_SETTINGS.poll_interval_sec,
+  position_size_pct: DEFAULT_BOT_SETTINGS.position_size_pct,
+  risk_cap_pct: DEFAULT_BOT_SETTINGS.risk_cap_pct,
+  max_leverage: DEFAULT_BOT_SETTINGS.max_leverage,
+  channels: {},
+  live_confirmed_trade_only: false,
+  live_confirmed_at: null,
+  live_enabled_at: null,
+  updated_at: new Date(0).toISOString(),
+};
+
+const POSTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS posts (
+  uid TEXT PRIMARY KEY,
+  message_id INTEGER NOT NULL,
+  channel TEXT NOT NULL,
+  text TEXT NOT NULL,
+  posted_at TEXT NOT NULL,
+  url TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  edited_at TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  reply_to_message_id INTEGER,
+  images TEXT NOT NULL DEFAULT '[]',
+  UNIQUE(channel, message_id)
+)`;
+
+const SIGNALS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS signals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid TEXT NOT NULL UNIQUE,
+  channel TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  pair TEXT,
+  direction TEXT,
+  entry_type TEXT,
+  entry REAL,
+  entry_low REAL,
+  entry_high REAL,
+  stop_loss REAL,
+  take_profits TEXT NOT NULL,
+  leverage INTEGER,
+  confidence REAL NOT NULL,
+  needs_review INTEGER NOT NULL,
+  issues TEXT NOT NULL,
+  suggested_capital_pct REAL,
+  follow_status TEXT NOT NULL,
+  follow_note TEXT,
+  management TEXT,
+  parsed_at TEXT NOT NULL,
+  ai_review TEXT
+)`;
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  POSTS_TABLE_SQL,
+  `CREATE TABLE IF NOT EXISTS post_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
+    message_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    seen_at TEXT NOT NULL
+  )`,
+  SIGNALS_TABLE_SQL,
+  `CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    signal_id INTEGER,
+    message_id INTEGER,
+    channel TEXT,
+    pair TEXT NOT NULL,
+    symbol TEXT,
+    price_source TEXT,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    entry_price REAL,
+    planned_entry REAL,
+    stop_loss REAL NOT NULL,
+    initial_stop_loss REAL NOT NULL,
+    take_profits TEXT NOT NULL,
+    leverage INTEGER NOT NULL,
+    leverage_used REAL,
+    qty REAL NOT NULL,
+    initial_qty REAL NOT NULL,
+    notional REAL,
+    margin REAL,
+    risk_amount REAL NOT NULL,
+    realized_pnl REAL NOT NULL DEFAULT 0,
+    fees REAL NOT NULL DEFAULT 0,
+    current_price REAL,
+    filled_at TEXT,
+    closed_at TEXT,
+    close_reason TEXT,
+    last_checked_at TEXT,
+    exchange_order_id TEXT,
+    exchange_position_id TEXT,
+    ai_provider TEXT,
+    ai_model TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_positions_signal ON positions(signal_id)`,
+  `CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position_id INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    price REAL,
+    qty REAL,
+    pnl REAL,
+    message TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_events_position ON events(position_id)`,
+  `CREATE TABLE IF NOT EXISTS live_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    action TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    detail TEXT
+  )`,
+];
+
+let schemaReady = false;
+
+async function columnNames(db: D1Database, table: string): Promise<Set<string>> {
+  const res = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  return new Set((res.results ?? []).map((r) => String(r.name)));
+}
+
+async function addColumnIfMissing(db: D1Database, table: string, column: string, ddl: string, existing: Set<string>): Promise<void> {
+  if (existing.has(column)) return;
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${ddl}`).run();
+    existing.add(column);
+  } catch {
+    /* column already exists */
+  }
+}
+
+/**
+ * Migrate old single-channel databases in place.
+ *  1. posts + signals get a `uid` key ("<channel>:<message_id>") so two channels can share message ids.
+ *  2. post_revisions gets `uid`.
+ *  3. positions gets `channel`, `ai_provider`, `ai_model`.
+ */
+async function migrate(db: D1Database): Promise<void> {
+  const postCols = await columnNames(db, 'posts');
+  if (!postCols.has('uid')) {
+    // Old shape: message_id was the primary key and there was one channel.
+    await addColumnIfMissing(db, 'posts', 'reply_to_message_id', 'reply_to_message_id INTEGER', postCols);
+    await addColumnIfMissing(db, 'posts', 'images', "images TEXT NOT NULL DEFAULT '[]'", postCols);
+    await db.batch([
+      db.prepare(`ALTER TABLE posts RENAME TO posts_v1`),
+      db.prepare(POSTS_TABLE_SQL),
+      db.prepare(
+        `INSERT INTO posts (uid, message_id, channel, text, posted_at, url, revision, edited_at, first_seen_at, last_seen_at, reply_to_message_id, images)
+         SELECT COALESCE(NULLIF(channel, ''), 'brainssignals') || ':' || message_id,
+                message_id, COALESCE(NULLIF(channel, ''), 'brainssignals'),
+                text, posted_at, url, revision, edited_at, first_seen_at, last_seen_at, reply_to_message_id, COALESCE(images, '[]')
+         FROM posts_v1`,
+      ),
+      db.prepare(`DROP TABLE posts_v1`),
+    ]);
+  }
+
+  const signalCols = await columnNames(db, 'signals');
+  if (!signalCols.has('uid')) {
+    await addColumnIfMissing(db, 'signals', 'ai_review', 'ai_review TEXT', signalCols);
+    await db.batch([
+      db.prepare(`ALTER TABLE signals RENAME TO signals_v1`),
+      db.prepare(SIGNALS_TABLE_SQL),
+      db.prepare(
+        `INSERT INTO signals (id, uid, channel, message_id, kind, pair, direction, entry_type, entry, entry_low, entry_high, stop_loss, take_profits, leverage, confidence, needs_review, issues, suggested_capital_pct, follow_status, follow_note, management, parsed_at, ai_review)
+         SELECT s.id,
+                COALESCE(p.channel, 'brainssignals') || ':' || s.message_id,
+                COALESCE(p.channel, 'brainssignals'),
+                s.message_id, s.kind, s.pair, s.direction, s.entry_type, s.entry, s.entry_low, s.entry_high, s.stop_loss, s.take_profits,
+                s.leverage, s.confidence, s.needs_review, s.issues, s.suggested_capital_pct, s.follow_status, s.follow_note, s.management, s.parsed_at, s.ai_review
+         FROM signals_v1 s LEFT JOIN posts p ON p.message_id = s.message_id`,
+      ),
+      db.prepare(`DROP TABLE signals_v1`),
+    ]);
+  }
+
+  const revCols = await columnNames(db, 'post_revisions');
+  if (!revCols.has('uid')) {
+    await addColumnIfMissing(db, 'post_revisions', 'uid', 'uid TEXT', revCols);
+  }
+  await db
+    .prepare(
+      `UPDATE post_revisions
+       SET uid = COALESCE((SELECT p.channel FROM posts p WHERE p.message_id = post_revisions.message_id ORDER BY p.first_seen_at LIMIT 1), 'brainssignals') || ':' || message_id
+       WHERE uid IS NULL`,
+    )
+    .run();
+
+  const posCols = await columnNames(db, 'positions');
+  await addColumnIfMissing(db, 'positions', 'channel', 'channel TEXT', posCols);
+  await addColumnIfMissing(db, 'positions', 'ai_provider', 'ai_provider TEXT', posCols);
+  await addColumnIfMissing(db, 'positions', 'ai_model', 'ai_model TEXT', posCols);
+  await db
+    .prepare(
+      `UPDATE positions
+       SET channel = COALESCE((SELECT p.channel FROM posts p WHERE p.message_id = positions.message_id ORDER BY p.first_seen_at LIMIT 1), 'brainssignals')
+       WHERE channel IS NULL AND message_id IS NOT NULL`,
+    )
+    .run();
+}
+
+export async function ensureSchema(db: D1Database): Promise<void> {
+  if (schemaReady) return;
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  await migrate(db);
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_signals_channel ON signals(channel)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_revisions_uid ON post_revisions(uid)`).run();
+  await db.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('settings', ?)`).bind(JSON.stringify(DEFAULT_SETTINGS)).run();
+  schemaReady = true;
+}
+
+export async function getMeta(env: Env, key: string): Promise<string | null> {
+  const row = await env.DB.prepare(`SELECT value FROM meta WHERE key = ?`).bind(key).first<{ value: string }>();
+  return row ? row.value : null;
+}
+
+export async function setMeta(env: Env, key: string, value: string): Promise<void> {
+  await env.DB.prepare(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(key, value).run();
+}
+
+export async function getJsonMeta<T>(env: Env, key: string): Promise<T | null> {
+  const raw = await getMeta(env, key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function clampNumber(n: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * Stored settings merged with the defaults in src/config/settings.ts.
+ * Only current fields are picked, so removed legacy keys (risk_pct, ai_gate...) never leak into state.
+ * The poll interval default can be overridden by the POLL_INTERVAL_SEC env var.
+ */
+export async function loadSettings(env: Env): Promise<Settings> {
+  const stored = (await getJsonMeta<Partial<Settings>>(env, 'settings')) ?? {};
+  const num = (v: unknown, fallback: number): number => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+  const envPoll = Number(env.POLL_INTERVAL_SEC);
+  const pollDefault = Number.isFinite(envPoll) ? Math.round(clampNumber(envPoll, 30, 3600)) : DEFAULT_SETTINGS.poll_interval_sec;
+  const channels: Record<string, boolean> = {};
+  if (stored.channels && typeof stored.channels === 'object' && !Array.isArray(stored.channels)) {
+    for (const [handle, on] of Object.entries(stored.channels)) {
+      if (typeof on === 'boolean' && handle) channels[handle] = on;
+    }
+  }
+  return {
+    mode: stored.mode === 'live' ? 'live' : 'paper',
+    follow_new: stored.follow_new === undefined ? DEFAULT_SETTINGS.follow_new : !!stored.follow_new,
+    tp_weights:
+      Array.isArray(stored.tp_weights) && stored.tp_weights.length > 0
+        ? stored.tp_weights.map((x) => num(x, 0)).filter((x) => x > 0)
+        : [...DEFAULT_SETTINGS.tp_weights],
+    starting_equity: num(stored.starting_equity, DEFAULT_SETTINGS.starting_equity),
+    fee_pct: num(stored.fee_pct, DEFAULT_SETTINGS.fee_pct),
+    poll_interval_sec: Math.round(clampNumber(num(stored.poll_interval_sec, pollDefault), 30, 3600)),
+    position_size_pct: clampNumber(num(stored.position_size_pct, DEFAULT_SETTINGS.position_size_pct), 1, 100),
+    risk_cap_pct: clampNumber(num(stored.risk_cap_pct, DEFAULT_SETTINGS.risk_cap_pct), 0.1, 100),
+    // A Kraken spot cash account cannot borrow: 1x is the maximum, always.
+    max_leverage: 1,
+    channels,
+    live_confirmed_trade_only: !!stored.live_confirmed_trade_only,
+    live_confirmed_at: stored.live_confirmed_at ?? null,
+    live_enabled_at: stored.live_enabled_at ?? null,
+    updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : DEFAULT_SETTINGS.updated_at,
+  };
+}
+
+export async function saveSettings(env: Env, settings: Settings): Promise<Settings> {
+  const next = { ...settings, max_leverage: 1, updated_at: new Date().toISOString() };
+  await setMeta(env, 'settings', JSON.stringify(next));
+  return next;
+}
+
+export function mapSignal(row: Record<string, unknown>): SignalRow {
+  return {
+    id: Number(row.id),
+    message_id: Number(row.message_id),
+    channel: String(row.channel ?? row.post_channel ?? 'brainssignals'),
+    kind: row.kind as SignalRow['kind'],
+    pair: (row.pair as string | null) ?? null,
+    direction: (row.direction as SignalRow['direction']) ?? null,
+    entry_type: (row.entry_type as SignalRow['entry_type']) ?? null,
+    entry: row.entry === null || row.entry === undefined ? null : Number(row.entry),
+    entry_low: row.entry_low === null || row.entry_low === undefined ? null : Number(row.entry_low),
+    entry_high: row.entry_high === null || row.entry_high === undefined ? null : Number(row.entry_high),
+    stop_loss: row.stop_loss === null || row.stop_loss === undefined ? null : Number(row.stop_loss),
+    take_profits: safeJson<number[]>(row.take_profits as string, []),
+    leverage: row.leverage === null || row.leverage === undefined ? null : Number(row.leverage),
+    confidence: Number(row.confidence),
+    needs_review: !!row.needs_review,
+    issues: safeJson<string[]>(row.issues as string, []),
+    suggested_capital_pct: row.suggested_capital_pct === null || row.suggested_capital_pct === undefined ? null : Number(row.suggested_capital_pct),
+    follow_status: String(row.follow_status ?? 'new'),
+    follow_note: (row.follow_note as string | null) ?? null,
+    management: safeJson<SignalRow['management']>(row.management as string, null),
+    parsed_at: String(row.parsed_at),
+    ai_review: safeJson<AiReview | null>(row.ai_review as string | null | undefined, null),
+  };
+}
+
+export function mapPost(row: Record<string, unknown>): PostRow {
+  return {
+    message_id: Number(row.message_id),
+    channel: String(row.channel ?? 'brainssignals'),
+    text: String(row.text),
+    posted_at: String(row.posted_at),
+    edited: row.edited_at !== null && row.edited_at !== undefined,
+    revision: Number(row.revision ?? 1),
+    first_seen_at: String(row.first_seen_at),
+    last_seen_at: String(row.last_seen_at),
+    url: String(row.url),
+    reply_to_message_id: row.reply_to_message_id === null || row.reply_to_message_id === undefined ? null : Number(row.reply_to_message_id),
+    images: safeJson<string[]>(row.images as string | null | undefined, []).filter((u) => typeof u === 'string'),
+  };
+}
+
+export function mapPosition(row: Record<string, unknown>): PositionRow {
+  return {
+    id: Number(row.id),
+    mode: row.mode as Mode,
+    signal_id: row.signal_id === null || row.signal_id === undefined ? null : Number(row.signal_id),
+    message_id: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+    channel: (row.channel as string | null) ?? null,
+    pair: String(row.pair),
+    symbol: (row.symbol as string | null) ?? null,
+    price_source: (row.price_source as string | null) ?? null,
+    direction: row.direction as PositionRow['direction'],
+    status: row.status as PositionRow['status'],
+    entry_type: row.entry_type as PositionRow['entry_type'],
+    entry_price: numOrNull(row.entry_price),
+    planned_entry: numOrNull(row.planned_entry),
+    stop_loss: Number(row.stop_loss),
+    initial_stop_loss: Number(row.initial_stop_loss),
+    take_profits: safeJson(row.take_profits as string, []),
+    leverage: Number(row.leverage),
+    leverage_used: numOrNull(row.leverage_used),
+    qty: Number(row.qty),
+    initial_qty: Number(row.initial_qty),
+    notional: numOrNull(row.notional),
+    margin: numOrNull(row.margin),
+    risk_amount: Number(row.risk_amount),
+    realized_pnl: Number(row.realized_pnl ?? 0),
+    fees: Number(row.fees ?? 0),
+    current_price: numOrNull(row.current_price),
+    filled_at: (row.filled_at as string | null) ?? null,
+    closed_at: (row.closed_at as string | null) ?? null,
+    close_reason: (row.close_reason as string | null) ?? null,
+    last_checked_at: (row.last_checked_at as string | null) ?? null,
+    exchange_order_id: (row.exchange_order_id as string | null) ?? null,
+    exchange_position_id: (row.exchange_position_id as string | null) ?? null,
+    ai_provider: (row.ai_provider as string | null) ?? null,
+    ai_model: (row.ai_model as string | null) ?? null,
+    note: (row.note as string | null) ?? null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function mapEvent(row: Record<string, unknown>): TradeEvent {
+  return {
+    id: Number(row.id),
+    position_id: Number(row.position_id),
+    ts: String(row.ts),
+    type: String(row.type),
+    price: numOrNull(row.price),
+    qty: numOrNull(row.qty),
+    pnl: numOrNull(row.pnl),
+    message: (row.message as string | null) ?? null,
+  };
+}
+
+export function mapLog(row: Record<string, unknown>): LiveLogEntry {
+  return {
+    id: Number(row.id),
+    ts: String(row.ts),
+    action: String(row.action),
+    ok: !!row.ok,
+    detail: (row.detail as string | null) ?? null,
+  };
+}
+
+export function numOrNull(v: unknown): number | null {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function safeJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function addEvent(
+  env: Env,
+  positionId: number,
+  type: string,
+  data: { ts?: string; price?: number | null; qty?: number | null; pnl?: number | null; message?: string | null } = {},
+): Promise<void> {
+  await env.DB.prepare(`INSERT INTO events (position_id, ts, type, price, qty, pnl, message) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .bind(positionId, data.ts ?? new Date().toISOString(), type, data.price ?? null, data.qty ?? null, data.pnl ?? null, data.message ?? null)
+    .run();
+}
+
+export async function addLiveLog(env: Env, action: string, ok: boolean, detail: string | null): Promise<void> {
+  await env.DB.prepare(`INSERT INTO live_log (ts, action, ok, detail) VALUES (?, ?, ?, ?)`)
+    .bind(new Date().toISOString(), action, ok ? 1 : 0, detail ? detail.slice(0, 900) : null)
+    .run();
+}
