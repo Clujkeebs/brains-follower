@@ -275,9 +275,14 @@ export default function App() {
           Background sync is OFF (no scheduler key). Signals are checked only while this tab is open.
         </div>
       )}
-      {(bg.state === 'slow' || bg.state === 'error') && (
+      {bg.state === 'slow' && (
         <div className="mini-banner" role="status">
-          Background sync problem: {bg.text}. Signals are checked only while this tab is open until pings resume. Check the background scheduler (for example a GitHub Actions workflow or a cron-job.org ping to /api/cron with CRON_KEY).
+          Background pings are late: {bg.text}. This tab still checks signals while it is open. Closed-tab checks resume when the scheduler pings /api/cron again.
+        </div>
+      )}
+      {bg.state === 'error' && (
+        <div className="mini-banner" role="status">
+          Background sync error: {bg.text}. Signals are checked only while this tab is open until pings resume. Check the scheduler that calls /api/cron.
         </div>
       )}
 
