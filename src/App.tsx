@@ -5,6 +5,7 @@ import { BrandMark } from './components/BrandMark';
 import { LockScreen } from './components/LockScreen';
 import { EquityChart } from './components/EquityChart';
 import { BotStatus } from './components/BotStatus';
+import { ChangesPanel } from './components/ChangesPanel';
 import { PositionCard } from './components/PositionCard';
 import { TradeRow } from './components/TradeRow';
 import { SignalCard } from './components/SignalCard';
@@ -174,6 +175,9 @@ export default function App() {
   const bg = bgStatus(state.sync.background, now);
   const channels = state.channels ?? [];
   const enabledChannels = channels.filter((c) => c.enabled);
+  const changes = state.changes ?? [];
+  const deletedTotal = channels.reduce((n, c) => n + (c.deleted_count ?? 0), 0);
+  const editedTotal = channels.reduce((n, c) => n + (c.edited_count ?? 0), 0);
   const sizePct = state.settings.position_size_pct ?? 100;
   const closedCount = state.trades.filter((t) => t.status === 'closed').length;
 
@@ -401,6 +405,7 @@ export default function App() {
 
           <div className="col-side">
             <BotStatus state={state} now={now} />
+            <ChangesPanel changes={changes} deletedTotal={deletedTotal} editedTotal={editedTotal} now={now} />
             <section className="panel feed-panel">
               <div className="panel-head">
                 <h2>Signals feed</h2>
