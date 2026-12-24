@@ -1,6 +1,7 @@
 import type { Env, ExecutionContext } from './env';
 import {
   ActionError,
+  addDeskChannel,
   applyManagementSignal,
   approveSignal,
   buildState,
@@ -13,10 +14,13 @@ import {
   ingestSimulatedPosts,
   resetPaperAccount,
   runAiReviewForSignal,
+  removeDeskChannel,
   runBackgroundSync,
   runSync,
+  setDeskChannelEnabled,
   updateSettings,
 } from './core';
+import { addCustomModel, removeCustomModel } from './ai';
 import { ensureSchema, getJsonMeta, loadSettings, setMeta } from './db';
 import {
   SESSION_COOKIE,
@@ -206,6 +210,23 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
     if (path === '/api/settings') {
       const body = await readJson(request);
       await updateSettings(env, body);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/channels') {
+      const body = await readJson(request);
+      const action = String(body.action || '');
+      if (action === 'add') await addDeskChannel(env, body);
+      else if (action === 'remove') await removeDeskChannel(env, body.handle);
+      else if (action === 'toggle') await setDeskChannelEnabled(env, body.handle, body.enabled);
+      else return json({ error: 'Send {"action":"add"|"remove"|"toggle", handle, name?, enabled?}' }, 400);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/ai/models') {
+      const body = await readJson(request);
+      const action = String(body.action || '');
+      if (action === 'add') await addCustomModel(env, body);
+      else if (action === 'remove') await removeCustomModel(env, body.name);
+      else return json({ error: 'Send {"action":"add"|"remove", name, baseUrl, model, keyEnv?, vision?}' }, 400);
       return json({ ok: true, state: await buildState(env) });
     }
     if (path === '/api/live/enable') {
