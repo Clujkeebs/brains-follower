@@ -213,18 +213,18 @@ export async function buildState(env: Env): Promise<AppState> {
   // Channels: config list + env channels, with saved on/off overrides and last poll status.
   const configured = effectiveChannels(env.CHANNEL, settings.channels);
   const signalCounts = (await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM signals GROUP BY channel`).all<{ channel: string; n: number }>()).results;
-  const watchCounts = (
-    await env.DB.prepare(
-      `SELECT channel,
-              SUM(CASE WHEN kind = 'deleted' THEN 1 ELSE 0 END) AS deleted,
-              SUM(CASE WHEN kind = 'edited' THEN 1 ELSE 0 END) AS edited
-       FROM post_changes GROUP BY channel`,
-    ).all<{ channel: string; deleted: number; edited: number }>()
+  // Deleted = stored posts currently flagged deleted (a restored post drops out); edited = edit events (all time).
+  const deletedCounts = (
+    await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM posts WHERE deleted_at IS NOT NULL GROUP BY channel`).all<{ channel: string; n: number }>()
+  ).results;
+  const editedCounts = (
+    await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM post_changes WHERE kind = 'edited' GROUP BY channel`).all<{ channel: string; n: number }>()
   ).results;
   const channels: ChannelStatus[] = [];
   for (const ch of configured) {
     const poll = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number; deleted?: number; watchError?: string }>(env, `channel_poll:${ch.handle}`);
-    const counts = watchCounts.find((r) => r.channel === ch.handle);
+    const deletedNow = deletedCounts.find((r) => r.channel === ch.handle);
+    const editedEver = editedCounts.find((r) => r.channel === ch.handle);
     channels.push({
       handle: ch.handle,
       name: ch.name,
@@ -237,8 +237,8 @@ export async function buildState(env: Env): Promise<AppState> {
       last_watch_error: poll?.watchError || null,
       bootstrapped_at: await getMeta(env, `bootstrapped_at:${ch.handle}`),
       signal_count: Number(signalCounts.find((r) => r.channel === ch.handle)?.n ?? 0),
-      deleted_count: Number(counts?.deleted ?? 0),
-      edited_count: Number(counts?.edited ?? 0),
+      deleted_count: Number(deletedNow?.n ?? 0),
+      edited_count: Number(editedEver?.n ?? 0),
     });
   }
   const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? 'brainssignals';
