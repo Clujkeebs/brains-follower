@@ -12,6 +12,8 @@ import { fetchMessageEmbed, fetchPreview, type PreviewPost } from '../telegram';
 const DELETE_SWEEP_INTERVAL_MS = 10 * 60_000;
 const DELETE_SWEEP_EXTRA_PAGES = 4;
 const DELETE_CONFIRM_LIMIT = 12;
+// Wall-clock budget for embed checks in one sync, so the watch cannot hold the sync lock for minutes.
+const WATCH_BUDGET_MS = 20_000;
 
 export interface WatchResult {
   /** Stored posts that are inside a checked page range but no longer on the page. */
@@ -75,10 +77,11 @@ export async function watchDeletedPosts(env: Env, channel: string, latest: Previ
     const lastSweep = await getJsonMeta<{ at: number }>(env, `delete_sweep:${channel}`);
     sweepDue = !lastSweep || !Number.isFinite(lastSweep.at) || now - lastSweep.at >= DELETE_SWEEP_INTERVAL_MS;
   }
+  const deadline = Date.now() + WATCH_BUDGET_MS;
   if (sweepDue) {
-    await setMeta(env, `delete_sweep:${channel}`, JSON.stringify({ at: now }));
     const minStored = stored.length > 0 ? stored[stored.length - 1].message_id : null;
     let extraPages = 0;
+    let sweepFailed = false;
     while (boundary !== null && extraPages < DELETE_SWEEP_EXTRA_PAGES && minStored !== null && minStored < boundary) {
       const before = boundary;
       extraPages++;
@@ -92,13 +95,17 @@ export async function watchDeletedPosts(env: Env, channel: string, latest: Previ
         boundary = Math.min(...older.map((p) => p.messageId));
       } catch (e) {
         result.errors.push(`older page before #${before}: ${e instanceof Error ? e.message : String(e)}`);
+        sweepFailed = true;
         break;
       }
     }
+    // A failed older-page read is retried after 2 minutes instead of waiting the full 10.
+    await setMeta(env, `delete_sweep:${channel}`, JSON.stringify({ at: sweepFailed ? now - DELETE_SWEEP_INTERVAL_MS + 120_000 : now }));
   }
 
+  // An empty preview page is not proof that everything is gone: skip the comparison for this poll.
   const covered = (id: number): boolean => {
-    if (latest.length === 0) return true;
+    if (latest.length === 0) return false;
     for (const span of spans) {
       if (span.before === null) {
         if (span.lo === null || id >= span.lo) return true;
@@ -115,12 +122,10 @@ export async function watchDeletedPosts(env: Env, channel: string, latest: Previ
 
   let checks = 0;
   for (const post of missing) {
-    if (checks >= DELETE_CONFIRM_LIMIT) break;
+    if (checks >= DELETE_CONFIRM_LIMIT || Date.now() > deadline) break;
     checks++;
     try {
-      const embed = await fetchMessageEmbed(channel, post.message_id);
-      if (embed.exists) continue;
-      if (await flagDeletedPost(env, channel, post.message_id, post.text, post.images, nowIso)) result.deleted++;
+      if (await confirmDeleted(env, channel, post.message_id, post.text, post.images, nowIso)) result.deleted++;
     } catch (e) {
       result.errors.push(`#${post.message_id}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -132,16 +137,14 @@ export async function watchDeletedPosts(env: Env, channel: string, latest: Previ
     const maxId = Math.max(...ids);
     const minId = Math.min(...ids);
     let gapChecks = 0;
-    for (let id = maxId - 1; id >= minId && checks + gapChecks < DELETE_CONFIRM_LIMIT; id--) {
+    for (let id = maxId - 1; id >= minId && checks + gapChecks < DELETE_CONFIRM_LIMIT && Date.now() <= deadline; id--) {
       if (latestIds.has(id) || allIds.has(id)) continue;
       if (stored.some((p) => p.message_id === id)) continue; // handled above, with its saved text
       const logged = await env.DB.prepare(`SELECT id FROM post_changes WHERE uid = ? AND kind = 'deleted' LIMIT 1`).bind(`${channel}:${id}`).first<{ id: number }>();
       if (logged) continue;
       gapChecks++;
       try {
-        const embed = await fetchMessageEmbed(channel, id);
-        if (embed.exists) continue;
-        if (await flagDeletedPost(env, channel, id, null, '[]', nowIso)) result.deleted++;
+        if (await confirmDeleted(env, channel, id, null, '[]', nowIso)) result.deleted++;
       } catch (e) {
         result.errors.push(`#${id}: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -150,20 +153,29 @@ export async function watchDeletedPosts(env: Env, channel: string, latest: Previ
   return result;
 }
 
-/** Flag a post as deleted. text === null means the message was never stored; only the id is known. */
+/** Ask Telegram about one missing message and flag it when it is really gone. */
+async function confirmDeleted(env: Env, channel: string, messageId: number, text: string | null, images: string, at: string): Promise<boolean> {
+  const embed = await fetchMessageEmbed(channel, messageId);
+  if (embed.exists) return false;
+  return flagDeletedPost(env, channel, messageId, text, images, at);
+}
+
+/**
+ * Flag a post as deleted. text === null means the message was never stored; only the id is known.
+ * The insert is conditional, so a slow sweep that overlaps a second sync never logs the same delete twice.
+ */
 async function flagDeletedPost(env: Env, channel: string, messageId: number, text: string | null, images: string, at: string): Promise<boolean> {
   const uid = `${channel}:${messageId}`;
+  const insertSql = `INSERT INTO post_changes (uid, channel, message_id, kind, fields, old_text, new_text, old_images, new_images, detected_at)
+    SELECT ?, ?, ?, 'deleted', '[]', ?, NULL, ?, '[]', ?
+    WHERE NOT EXISTS (SELECT 1 FROM post_changes WHERE uid = ? AND kind = 'deleted')`;
   if (text === null) {
-    const logged = await env.DB.prepare(`SELECT id FROM post_changes WHERE uid = ? AND kind = 'deleted' LIMIT 1`).bind(uid).first<{ id: number }>();
-    if (logged) return false;
-    await recordPostChange(env, channel, messageId, 'deleted', [], null, null, '[]', '[]', at);
-    return true;
+    const res = await env.DB.prepare(insertSql).bind(uid, channel, messageId, null, '[]', at, uid).run();
+    return Number((res as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0;
   }
   await env.DB.batch([
     env.DB.prepare(`UPDATE posts SET deleted_at = ? WHERE uid = ? AND deleted_at IS NULL`).bind(at, uid),
-    env.DB.prepare(
-      `INSERT INTO post_changes (uid, channel, message_id, kind, fields, old_text, new_text, old_images, new_images, detected_at) VALUES (?, ?, ?, 'deleted', '[]', ?, NULL, ?, '[]', ?)`,
-    ).bind(uid, channel, messageId, text, images, at),
+    env.DB.prepare(insertSql).bind(uid, channel, messageId, text, images, at, uid),
   ]);
   const sig = await env.DB.prepare(`SELECT id FROM signals WHERE uid = ?`).bind(uid).first<{ id: number }>();
   if (sig) {
