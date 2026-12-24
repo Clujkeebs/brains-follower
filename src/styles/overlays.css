@@ -254,7 +254,7 @@
   color: #ffc7c3;
 }
 
-/* ---------- AI reviewer ---------- */
+/* ---------- AI call + research review ---------- */
 
 .ai-box {
   margin-top: 9px;
@@ -389,6 +389,30 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
+}
+.ai-call .ai-gate {
+  display: block;
+  margin-top: 6px;
+}
+.ai-call-steps {
+  list-style: none;
+  padding-left: 0;
+  margin-top: 6px;
+  gap: 4px;
+}
+.ai-call-steps li {
+  color: var(--text);
+  line-height: 1.4;
+  padding-left: 8px;
+  border-left: 2px solid var(--line-2);
+}
+.ai-call-steps b {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 .ai-image-read {
   margin-top: 5px;

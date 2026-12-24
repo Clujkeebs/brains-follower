@@ -548,10 +548,16 @@
   background: rgba(255, 98, 89, 0.08);
   border-color: rgba(255, 98, 89, 0.35);
 }
-.pill.follow.skipped_no_cash {
+.pill.follow.skipped_no_cash,
+.pill.follow.ai_unavailable {
   color: var(--amber);
   background: rgba(255, 178, 36, 0.08);
   border-color: rgba(255, 178, 36, 0.35);
+}
+.pill.follow.ai_skipped {
+  color: var(--red);
+  background: rgba(255, 98, 89, 0.08);
+  border-color: rgba(255, 98, 89, 0.35);
 }
 .pill.follow.skipped_spot_short {
   color: var(--dim);
