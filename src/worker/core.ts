@@ -7,6 +7,7 @@
 //   follow.ts     signal -> AI trade call -> position decision and sizing (Kraken cash rules)
 //   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
 //   positions.ts  pending fills, stop/target checks, manual actions
+//   channels.ts   runtime channel store: add, remove and switch public Telegram channels
 //   state.ts      settings, paper reset, AI re-review, dashboard state
 //
 // index.ts and the tests import from this file, so this stays the single public surface.
@@ -31,4 +32,5 @@ export {
   ignoreSignal,
 } from './core/positions';
 export { buildState, updateSettings, resetPaperAccount, runAiReviewForSignal, regionFlagActive } from './core/state';
+export { loadChannels, activeChannelList, addDeskChannel, removeDeskChannel, setDeskChannelEnabled, applyChannelToggleMap } from './core/channels';
 export { safeJson } from './db';

@@ -29,6 +29,16 @@ export const DEFAULT_BOT_SETTINGS = {
   starting_equity: 50,
   /** Fee per side in percent (Kraken spot taker fee at the lowest volume tier). */
   fee_pct: 0.26,
+  /** Minimum confidence (0-100) of the AI's final re-check call required to execute. 0 = off. */
+  min_ai_confidence_pct: 0,
+  /** Minimum reward:risk to the first target required before the AI call. 0 = off. */
+  min_reward_risk: 0,
+  /** Max open positions in the current mode. 0 = no limit (cash and position size still apply). */
+  max_open_positions: 0,
+  /** Max new positions opened per UTC day. 0 = no limit. */
+  max_trades_per_day: 0,
+  /** Free-text owner rules sent to the AI trader on every call. Empty = none. */
+  custom_rules: '',
 } as const;
 
 export const SETTING_LIMITS = {
@@ -39,4 +49,9 @@ export const SETTING_LIMITS = {
   fee_pct: { min: 0, max: 1 },
   max_leverage: 1,
   tp_weights: { minCount: 1, maxCount: 4, maxEach: 99, maxSum: 99 },
+  min_ai_confidence_pct: { min: 0, max: 100 },
+  min_reward_risk: { min: 0, max: 100 },
+  max_open_positions: { min: 0, max: 50 },
+  max_trades_per_day: { min: 0, max: 100 },
+  custom_rules: { maxLen: 1000 },
 } as const;

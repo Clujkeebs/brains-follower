@@ -1,9 +1,8 @@
 {
-  "name": "brains-follower",
-  "description": "Open-source Telegram signal follower for a Kraken cash account: paper by default, configurable AI reviewer, multi-channel, clear trade log.",
+  "name": "signaldeck",
+  "description": "SignalDesk: open-core, self-hosted Telegram signal desk with an AI trader. Any public channel, any AI model (hosted or local), configurable desk rules, paper by default, Kraken cash account live mode.",
   "license": "MIT",
-  "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "engines": {
     "node": ">=20"

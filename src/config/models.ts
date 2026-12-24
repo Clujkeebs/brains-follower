@@ -31,6 +31,58 @@ export interface AiModelConfig {
   modelEnv?: string;
   keyUrl?: string;
   enabled?: boolean;
+  /** true = added in the dashboard (Settings → AI models) and stored in the database. */
+  custom?: boolean;
+}
+
+export interface CustomModelInput {
+  name?: unknown;
+  baseUrl?: unknown;
+  model?: unknown;
+  keyEnv?: unknown;
+  vision?: unknown;
+}
+
+/**
+ * Normalize an OpenAI-compatible endpoint URL. Accepts http://host:port/v1, .../v1/,
+ * .../chat/completions or a full URL. Local addresses are allowed. Returns null when invalid.
+ */
+export function normalizeBaseUrl(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `http://${s}`;
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  let path = u.pathname.replace(/\/+$/, '');
+  if (!/\/chat\/completions$/i.test(path)) path = `${path}/chat/completions`;
+  u.pathname = path;
+  u.hash = '';
+  return u.toString();
+}
+
+/** Validate and normalize one custom AI model from the dashboard. Throws Error with a clear message. */
+export function normalizeCustomModel(input: CustomModelInput): AiModelConfig {
+  const name = typeof input.name === 'string' ? input.name.trim().slice(0, 60) : '';
+  if (!name) throw new Error('Model name is required');
+  const baseUrl = normalizeBaseUrl(typeof input.baseUrl === 'string' ? input.baseUrl : '');
+  if (!baseUrl) throw new Error('Base URL must be an http:// or https:// address, e.g. http://localhost:11434/v1');
+  const model = typeof input.model === 'string' ? input.model.trim().slice(0, 120) : '';
+  if (!model) throw new Error('Model id is required, e.g. llama3.1 or gpt-4.1-mini');
+  let keyEnv: string | undefined;
+  if (typeof input.keyEnv === 'string' && input.keyEnv.trim()) {
+    keyEnv = input.keyEnv.trim().toUpperCase();
+    // Only model keys, never desk secrets (Kraken keys, dashboard password, cron key, ...).
+    const safeName = /^[A-Z][A-Z0-9_]{0,63}_(KEY|API_KEY)$/.test(keyEnv) && !/^(CRON_KEY|KRAKEN_.*|.*_(SECRET|PASSWORD|TOKEN))$/.test(keyEnv);
+    if (!safeName) throw new Error('Key env name must end in _KEY or _API_KEY and must not be a desk secret, e.g. MY_MODEL_API_KEY');
+  }
+  // No keyEnv = keyless (typical local server). With a keyEnv, that secret must be set or the model is skipped.
+  return { name, provider: 'openai-compatible', baseUrl, model, ...(keyEnv ? { keyEnv } : {}), vision: input.vision === true, custom: true };
 }
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
