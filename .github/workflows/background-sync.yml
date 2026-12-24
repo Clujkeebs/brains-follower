@@ -1,0 +1,51 @@
+name: Background sync pings
+
+# Backup keep-alive scheduler for SignalDesk background sync.
+# It pings the protected /api/cron endpoint about once a minute for 5 h 40 min per run.
+# GitHub's scheduled runs can be late or skipped, so this workflow is a second independent
+# scheduler next to any other ping service. It starts on every push to main and on a schedule.
+#
+# Optional repository secrets (Settings -> Secrets and variables -> Actions):
+#   SYNC_URL  the full /api/cron URL of the site (for example https://your-site/api/cron)
+#   SYNC_KEY  a scheduler key set on the site as CRON_KEY or CRON_KEY_2
+# Without these secrets the job ends at once with a notice and no error.
+
+on:
+  schedule:
+    - cron: '20 1,7,13,19 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: signaldesk-background-sync-main
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Ping the sync endpoint every minute
+        env:
+          SYNC_URL: ${{ secrets.SYNC_URL }}
+          SYNC_KEY: ${{ secrets.SYNC_KEY }}
+        run: |
+          set -u
+          if [ -z "${SYNC_URL:-}" ] || [ -z "${SYNC_KEY:-}" ]; then
+            echo "::notice::SYNC_URL or SYNC_KEY secret is not set; background sync workflow skipped."
+            exit 0
+          fi
+          end=$(( $(date +%s) + 5*3600 + 40*60 ))
+          last_ok="none"
+          while [ "$(date +%s)" -lt "$end" ]; do
+            code=$(curl -sS -m 50 -o /dev/null -w '%{http_code}' -X POST \
+              -H 'content-type: application/json' -H "x-cron-key: ${SYNC_KEY}" \
+              -d '{}' "${SYNC_URL}" || echo 000)
+            last_ok="$code"
+            echo "$(date -u +%FT%TZ) ping -> HTTP ${code}"
+            sleep 60
+          done
+          echo "Run window finished (last HTTP ${last_ok}). The next run takes over."
