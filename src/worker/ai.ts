@@ -8,23 +8,24 @@
 // This file is the entry point. The provider code lives in src/worker/ai/:
 //   prompt.ts       prompt text + deterministic pre-checks
 //   parse.ts        review parsing, inline image loading, shared reply helpers
+//   fill.ts         AI fill rescue prompt + reply parser (when an entry order does not fill)
 //   models.ts       model list helpers + getAiStatus (what is active / waiting for a key / cooling down)
 //   gemini.ts       Google Gemini (text + images)
 //   kilo.ts         Kilo AI Gateway free models (vision + text, rate-limit and region handling)
 //   pollinations.ts keyless text fallback
 //   openai.ts       generic OpenAI-compatible endpoint
 
-import type { AiReview, SignalRow } from '../lib/types';
+import type { AiProvider, AiReview, SignalRow } from '../lib/types';
 import type { Env } from './env';
 import { AI_MODELS, type AiModelConfig } from '../config/models';
 import { makePriceContext } from './prices';
 import { isAllowedTelegramImageUrl } from './telegram';
 import { modelIdFor, modelUsable, kiloModel } from './ai/models';
 import { parsedFromSignal, unavailableReview, type AiParsed, type AiPostInput, type AiReviewMeta } from './ai/parse';
-import { reviewWithGemini } from './ai/gemini';
-import { reviewWithKilo } from './ai/kilo';
-import { reviewWithPollinations } from './ai/pollinations';
-import { reviewWithOpenAiCompatible } from './ai/openai';
+import { completeWithGemini, reviewWithGemini } from './ai/gemini';
+import { completeWithKilo, reviewWithKilo } from './ai/kilo';
+import { completeWithPollinations, reviewWithPollinations } from './ai/pollinations';
+import { completeWithOpenAiCompatible, reviewWithOpenAiCompatible } from './ai/openai';
 
 // Model ids and defaults.
 export { DEFAULT_GEMINI_MODEL, DEFAULT_KILO_MODEL, DEFAULT_KILO_VISION_MODEL, AI_MODELS } from '../config/models';
@@ -37,6 +38,10 @@ export type { AiPromptInput, QuantChecks } from './ai/prompt';
 // Review parsing and shared helpers.
 export { kiloErrorDetail, parseAiReview, unavailableReview } from './ai/parse';
 export type { AiPostInput, AiReviewMeta } from './ai/parse';
+
+// AI fill rescue prompt and parser (used only when an entry order does not fill).
+export { buildFillPrompt, parseFillDecision, LIVE_FILL_ACTIONS, PENDING_FILL_ACTIONS } from './ai/fill';
+export type { FillAction, FillContext, FillDecision, FillTrigger } from './ai/fill';
 
 // Provider status and helpers.
 export { getAiStatus, isGeminiConfigured, kiloModel, kiloVisionModel, modelIdFor, modelKey, modelUsable } from './ai/models';
@@ -134,3 +139,50 @@ export async function reviewSignalPost(env: Env, sig: SignalRow, post: AiPostInp
   return unavailableReview(meta, error);
 }
 
+export interface AiTextResult {
+  ok: boolean;
+  text: string;
+  provider: AiProvider;
+  model: string | null;
+  error: string;
+}
+
+/**
+ * Plain text completion with the same model list as the reviewer (no images).
+ * Used by the AI fill rescue when an entry order does not fill. Never throws.
+ */
+export async function completeWithAi(env: Env, prompt: string): Promise<AiTextResult> {
+  const errors: string[] = [];
+  let first: { provider: AiProvider; model: string | null } | null = null;
+  for (const spec of AI_MODELS) {
+    if (!modelUsable(env, spec)) continue;
+    if (spec.visionOnly) continue;
+    const model = modelIdFor(env, spec);
+    if (!model) continue;
+    if (!first) first = { provider: spec.provider, model };
+    let res: { ok: true; text: string; model?: string } | { ok: false; error: string };
+    switch (spec.provider) {
+      case 'gemini':
+        res = await completeWithGemini(env, model, prompt);
+        break;
+      case 'kilo':
+        res = await completeWithKilo(env, model, prompt);
+        break;
+      case 'pollinations':
+        res = await completeWithPollinations(env, model, prompt);
+        break;
+      case 'openai-compatible':
+        res = await completeWithOpenAiCompatible(env, spec, model, prompt);
+        break;
+      default:
+        res = { ok: false, error: `Unknown provider "${String((spec as { provider?: unknown }).provider)}" for ${spec.name}` };
+    }
+    if (res.ok) return { ok: true, text: res.text, provider: spec.provider, model: res.model ?? model, error: '' };
+    errors.push(`${spec.name}: ${res.error}`);
+  }
+  const error =
+    errors.length > 0
+      ? errors.join(' | ').slice(0, 420)
+      : 'No AI model is configured. Add a key (for example GEMINI_API_KEY or OPENAI_API_KEY) or keep a free model in the list.';
+  return { ok: false, text: '', provider: first?.provider ?? 'kilo', model: first?.model ?? null, error };
+}

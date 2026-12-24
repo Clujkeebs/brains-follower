@@ -25,36 +25,22 @@ export function isPollinationsRegionBlock(status: number, body: string): boolean
   return status === 503 && /classic api is at its limit/i.test(body);
 }
 
-export async function reviewWithPollinations(
-  env: Env,
-  model: string,
-  parsed: AiParsed,
-  input: AiPostInput,
-  images: string[],
-  marketPrice: number | null,
-  at: string,
-): Promise<AiReview> {
-  const meta: AiReviewMeta = { provider: 'pollinations', model, imageCount: images.length, imagesRead: 0, at };
+type PollinationsCall = { ok: true; text: string; regionFlag: boolean } | { ok: false; error: string };
+
+/** One chat request with the shared cooldown, backoff and region handling. */
+async function callPollinations(env: Env, model: string, prompt: string): Promise<PollinationsCall> {
   const now = Date.now();
   const backoff = await getJsonMeta<{ until: number }>(env, 'ai_poll_backoff');
   if (backoff && backoff.until > now) {
-    return unavailableReview(meta, `Free AI is cooling down after a rate limit (${Math.ceil((backoff.until - now) / 1000)}s)`);
+    return { ok: false, error: `Free AI is cooling down after a rate limit (${Math.ceil((backoff.until - now) / 1000)}s)` };
   }
   const last = await getJsonMeta<{ at: number }>(env, 'ai_poll_last');
   if (last && now - last.at < POLLINATIONS_GAP_MS) {
     const wait = Math.ceil((POLLINATIONS_GAP_MS - (now - last.at)) / 1000);
-    return unavailableReview(meta, `Free AI cooldown, try again in ${wait}s`);
+    return { ok: false, error: `Free AI cooldown, try again in ${wait}s` };
   }
   const regionFlag = await getJsonMeta<{ at: number }>(env, POLLINATIONS_REGION_META);
   await setMeta(env, 'ai_poll_last', JSON.stringify({ at: now }));
-  const prompt = buildAiPrompt({
-    text: input.text,
-    parsed,
-    imageCount: images.length,
-    imagesAvailable: 0,
-    canSeeImages: false,
-    checks: computeQuantChecks(parsed, marketPrice),
-  });
   const payload = JSON.stringify({
     model,
     messages: [{ role: 'user', content: prompt }],
@@ -76,11 +62,11 @@ export async function reviewWithPollinations(
         const retryAfter = Number(res.headers.get('retry-after'));
         const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(15 * 60_000, retryAfter * 1000) : 60_000;
         await setMeta(env, 'ai_poll_backoff', JSON.stringify({ until: Date.now() + waitMs }));
-        return unavailableReview(meta, `Free AI rate limit reached. Next try in ${Math.ceil(waitMs / 1000)}s`);
+        return { ok: false, error: `Free AI rate limit reached. Next try in ${Math.ceil(waitMs / 1000)}s` };
       }
       if (isPollinationsRegionBlock(res.status, body)) {
         await setMeta(env, POLLINATIONS_REGION_META, JSON.stringify({ at: Date.now() }));
-        return unavailableReview(meta, POLLINATIONS_REGION_ERROR);
+        return { ok: false, error: POLLINATIONS_REGION_ERROR };
       }
       const retryMs = pollinationsRetryMs(res.status, res.headers.get('retry-after'));
       if (retryMs === null || attempt === 1) break;
@@ -88,20 +74,51 @@ export async function reviewWithPollinations(
       await new Promise((resolve) => setTimeout(resolve, retryMs));
     }
   } catch (e) {
-    return unavailableReview(meta, `Free AI request failed: ${e instanceof Error ? e.message : String(e)}`);
+    return { ok: false, error: `Free AI request failed: ${e instanceof Error ? e.message : String(e)}` };
   }
   if (!res || !res.ok) {
-    return unavailableReview(meta, `Free AI error HTTP ${res ? res.status : 0}: ${extractErrorMessage(body).slice(0, 160)}`);
+    return { ok: false, error: `Free AI error HTTP ${res ? res.status : 0}: ${extractErrorMessage(body).slice(0, 160)}` };
   }
   let json: { choices?: Array<{ message?: { content?: unknown } }> };
   try {
     json = JSON.parse(body) as typeof json;
   } catch {
-    return unavailableReview(meta, 'Free AI returned non-JSON');
+    return { ok: false, error: 'Free AI returned non-JSON' };
   }
   const text = openAiContentText(json.choices?.[0]?.message?.content);
-  if (!text.trim()) return unavailableReview(meta, 'Free AI returned an empty reply');
-  const review = parseAiReview(text, meta);
-  if (review.verdict !== 'unavailable' && regionFlag) await setMeta(env, POLLINATIONS_REGION_META, '');
+  if (!text.trim()) return { ok: false, error: 'Free AI returned an empty reply' };
+  return { ok: true, text, regionFlag: !!regionFlag };
+}
+
+export async function reviewWithPollinations(
+  env: Env,
+  model: string,
+  parsed: AiParsed,
+  input: AiPostInput,
+  images: string[],
+  marketPrice: number | null,
+  at: string,
+): Promise<AiReview> {
+  const meta: AiReviewMeta = { provider: 'pollinations', model, imageCount: images.length, imagesRead: 0, at };
+  const prompt = buildAiPrompt({
+    text: input.text,
+    parsed,
+    imageCount: images.length,
+    imagesAvailable: 0,
+    canSeeImages: false,
+    checks: computeQuantChecks(parsed, marketPrice),
+  });
+  const r = await callPollinations(env, model, prompt);
+  if (!r.ok) return unavailableReview(meta, r.error);
+  const review = parseAiReview(r.text, meta);
+  if (review.verdict !== 'unavailable' && r.regionFlag) await setMeta(env, POLLINATIONS_REGION_META, '');
   return review;
+}
+
+/** Plain text completion for the AI fill rescue (same cooldown, backoff and region rules). */
+export async function completeWithPollinations(env: Env, model: string, prompt: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const r = await callPollinations(env, model, prompt);
+  if (!r.ok) return { ok: false, error: r.error };
+  if (r.regionFlag) await setMeta(env, POLLINATIONS_REGION_META, '');
+  return { ok: true, text: r.text };
 }
