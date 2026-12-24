@@ -45,7 +45,7 @@ Needs Node.js 20 or newer (tested on Node 24).
 
 ```bash
 npm install
-npm test              # 145 unit tests in 12 files
+npm test              # 148 unit tests in 12 files
 npm run typecheck
 npm run build         # builds dist/assets and site/worker.js
 
@@ -205,7 +205,7 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 
 - Each new **clean LONG** signal opens a simulated position in a paper cash account worth **$50** by default (Settings → Paper cash). **Short signals are skipped** (`SHORT · SKIPPED`): a cash account can only buy.
 - **Every entry is a market order.** CMP, limit and range signals all enter at the first Kraken price after the signal is ingested; the worker does not wait for the signal's entry price. Targets at or below the market entry are dropped; if none are left, or the stop is not below the market price, the signal is skipped. The note on the position records that a limit or range entry was filled as a market order.
-- **AI fill rescue.** New entries are market orders, so they fill at once in paper mode and with a Kraken market buy in live mode. If an entry order still does not fill, the AI picks the next step. In live mode, a rejected Kraken market buy gets one AI decision: **retry** (read the price and cash again, size with the same rules, then send the market buy once more) or **cancel** (the position is rejected and flagged `LIVE FAILED`). For an old pending limit order (created before entries became market-only), the AI picks **market** (fill now at the current Kraken price when the stop and at least one target are still valid), **wait** (check again in 15 minutes; at most 3 waits, then only market/cancel are offered) or **cancel**. The AI only picks the action: the worker applies it with the cash-only, long-only, 1x rules, drops targets at or below the market price, and never changes the stop loss. If no AI model answers, a failed live buy is cancelled (the old safe behaviour) and an old pending order stays pending, is checked again after 15 minutes, and expires after 24 hours. Each decision is stored as an `ai fill rescue` event, in the position note and (for live) in the live log.
+- **AI fill rescue.** New entries are market orders, so they fill at once in paper mode and with a Kraken market buy in live mode. If an entry order still does not fill, the AI picks the next step. In live mode, when Kraken clearly rejects a market buy (Kraken answered with an error, so no order exists), the AI gets one decision: **retry** (read the price and cash again, size with the same rules, then send the market buy once more) or **cancel** (the position is rejected and flagged `LIVE FAILED`). When the Kraken answer is unclear (timeout, network error, bad HTTP reply), the buy is never retried because the first order may exist: the position is rejected and the note tells you to check Kraken. For an old pending limit order (created before entries became market-only), the AI picks **market** (fill now at the current Kraken price when the stop and at least one target are still valid), **wait** (check again in 15 minutes; at most 3 waits, then only market/cancel are offered) or **cancel**. The AI only picks the action: the worker applies it with the cash-only, long-only, 1x rules, drops targets at or below the market price, and never changes the stop loss. If no AI model answers, a failed live buy is cancelled (the old safe behaviour) and an old pending order stays pending, is checked again after 15 minutes, and expires after 24 hours. If the AI already used all 3 waits and then does not answer, the order is filled at market when the code checks pass; otherwise it is cancelled. Each decision is stored as an `ai fill rescue` event, in the position note and (for live) in the live log.
 - **Sizing (cash only):** one trade uses the free paper cash (or `position_size_pct` of it). `notional = cash used ÷ (1 + fee)`, so the entry fee fits inside the cash; `qty = notional ÷ entry`; margin = notional. There is **no leverage**; the leverage written in the signal is ignored. If an open position or an old pending order ties up the cash, a new signal is labelled `NO FREE CASH` (you can press Approve later when cash is free). New signals never create pending orders.
 - **Kraken listing and minimums:** the pair must be listed on Kraken in USD, USDT or USDC (USD is preferred for paper). Orders below Kraken's minimum size are skipped. Coins not listed on Kraken get `NO PRICE FEED`.
 - **Take profits** are split by allocation weights (default 50 / 30 / rest; 1 TP = 100%).
@@ -228,7 +228,7 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 
 ### Live status warning
 
-Live mode shows a red **LIVE** badge and a warning banner. New clean LONG signals place real market buys; the desk sends market sells when a stop or target is hit. Short signals, signals with no free cash, and coins not listed on Kraken are skipped. The AI verdict is information only. A rejected market buy is retried once only when the AI fill rescue picks retry; otherwise the position is rejected.
+Live mode shows a red **LIVE** badge and a warning banner. New clean LONG signals place real market buys; the desk sends market sells when a stop or target is hit. Short signals, signals with no free cash, and coins not listed on Kraken are skipped. The AI verdict is information only. A rejected market buy is retried once only when Kraken clearly rejected it and the AI fill rescue picks retry; otherwise the position is rejected. An unclear Kraken answer (timeout or network error) is never retried.
 
 ---
 
@@ -241,7 +241,7 @@ Live mode is implemented in [`src/worker/exchange/`](src/worker/exchange/). **Kr
 - **Exits:** the desk tracks the stop and every take-profit target on 1-minute Kraken candles and sends a Kraken market sell when a level is hit. Each sell is for the quantity recorded for that slice and is never more than the free coin balance, so coins you already held in the account are not sold. Balance lookup uses the exact Kraken asset key from `AssetPairs` (for example `XXBT` for XBT). There is **no exchange-side stop or target order**. If the site or the background sync stops, the sell is delayed until it runs again. A failed sell is queued and retried on the next position check.
 - **Editable levels:** you can change SL/TP on an open live position from the card; the desk uses the new levels for its next sell. Management replies ("close 50%", "break even") can be applied to live positions too.
 - **Manual close** sends a Kraken market sell for the chosen part (50% or 100%).
-- **Enable check:** enabling live mode reads the Kraken balance first. If Kraken rejects the keys, live mode stays off. Every live call is written to `live_log` visible in Settings. A failed live buy goes to the AI fill rescue (retry or cancel); a cancelled buy rejects the position and is shown in the log.
+- **Enable check:** enabling live mode reads the Kraken balance first. If Kraken rejects the keys, live mode stays off. Every live call is written to `live_log` visible in Settings. A failed live buy goes to the AI fill rescue (retry or cancel after a clear Kraken rejection; an unclear Kraken answer is not retried); a cancelled buy rejects the position and is shown in the log.
 
 ### How to turn on live mode
 
@@ -262,7 +262,7 @@ To stop, press **Switch to paper** on the red banner or in Settings. Live mode n
 - Sells use the Kraken asset name from `AssetPairs` (for example `XXBT` for XBT) for the balance lookup. A slice below Kraken's minimum order size is refused by Kraken; the error is shown in `live_log` and the sell stays queued.
 - A live trade uses all free cash in the largest cash currency (or the configured position size). If the account holds both USD and USDT, only the larger balance is used for that trade.
 - Exits are app-managed market sells (no resting stop order on Kraken). A stop is executed at the market price when the 1-minute candle check sees it, so gaps and downtime can make the real exit worse than the tracked price. The tracked PnL uses the public Kraken price at the level, with the configured fee.
-- A live buy fills at market when the signal arrives, even when the post gives a limit entry. Paper mode does the same: every entry is a market order. A market buy that Kraken accepts is treated as filled; partial fills are not read back from Kraken. A rejected buy is retried at most once (only when the AI fill rescue picks retry).
+- A live buy fills at market when the signal arrives, even when the post gives a limit entry. Paper mode does the same: every entry is a market order. A market buy that Kraken accepts is treated as filled; partial fills are not read back from Kraken. A rejected buy is retried at most once (only after a clear Kraken rejection and only when the AI fill rescue picks retry). A timeout or network error is not retried, because Kraken may have accepted the first order; the position is rejected and the note says the order state is unknown.
 
 ### Adding another exchange
 
@@ -360,7 +360,7 @@ src/App.tsx                 dashboard shell
 src/components/             BrandMark, LockScreen, EquityChart, PositionCard, TradeRow, SignalCard, ChangesPanel,
                             SettingsDrawer, BotStatus, shared helpers
 src/styles.css              dashboard styles: imports src/styles/{shell,market,overlays,watch}.css
-tests/                      Vitest suites (145 tests, 12 files)
+tests/                      Vitest suites (148 tests, 12 files)
 scripts/build-worker.mjs    esbuild Worker bundle + embedded index.html
 runpod/                     optional Runpod Serverless GPU reviewer (not used by the Worker)
 wrangler.local.jsonc        local dev config (local D1, DEV_SIMULATE=1)
@@ -374,7 +374,7 @@ D1 tables: `posts` (uid = channel:message_id, with `images` and `deleted_at`), `
 ## Tests
 
 ```bash
-npm test          # 145 tests in 12 files
+npm test          # 148 tests in 12 files
 npm run typecheck
 ```
 
@@ -391,7 +391,7 @@ npm run typecheck
 | `tests/watch.test.ts` | 6 | message watch: confirmed deletes, hidden-but-existing posts, older-page sweep and page gaps, empty preview page, edit and restore log, sync integration |
 | `tests/auth.test.ts` | 3 | session token sign/verify/expiry, timing-safe compare, cookie helpers |
 | `tests/sync.test.ts` | 2 | sync lock busy handling, background ping bookkeeping |
-| `tests/fill.test.ts` | 8 | market-only entries, AI fill rescue (old pending order: market / wait / cancel; failed live buy: retry / fallback cancel), fill prompt and reply parsing |
+| `tests/fill.test.ts` | 11 | market-only entries, AI fill rescue (old pending order: market / AI wait + 15 min retry / max-waits market fallback / cancel; failed live buy: retry / fallback cancel / no retry on an unclear Kraken answer), fill prompt and reply parsing |
 
 ---
 
@@ -416,7 +416,7 @@ Market data comes from Kraken public spot endpoints: `AssetPairs` (pair name, mi
 ## Known limits
 
 - Signals are parsed from the post text. Attached images are shown in the feed and the AI tries to read up to 2 of them. Free vision models can be busy, so reviews often fall back to text only. Image-only posts are never auto-traded.
-- Free AI limits: Kilo's anonymous free models allow about 200 requests per hour per IP (Cloudflare Worker egress IPs are shared) and the free endpoints may log prompts. A gateway 429 sets a backoff; upstream model errors do not stop the next model; two 5xx replies pause Kilo for 60 s. Pollinations allows about one reply per 45 seconds per IP and often refuses Cloudflare regions with 503 or rate-limits shared IPs with 402. Every failure mode ends as `unavailable`; it never blocks a trade. Press **Ask AI again** after the cooldown for a fresh view. The AI fill rescue uses the same model list (text models only). When no model answers, the safe fallback is used: a failed live buy is cancelled and an old pending order stays pending (checked again after 15 minutes, expiry after 24 hours).
+- Free AI limits: Kilo's anonymous free models allow about 200 requests per hour per IP (Cloudflare Worker egress IPs are shared) and the free endpoints may log prompts. A gateway 429 sets a backoff; upstream model errors do not stop the next model; two 5xx replies pause Kilo for 60 s. Pollinations allows about one reply per 45 seconds per IP and often refuses Cloudflare regions with 503 or rate-limits shared IPs with 402. Every failure mode ends as `unavailable`; it never blocks a trade. Press **Ask AI again** after the cooldown for a fresh view. The AI fill rescue uses the same model list (text models only). When no model answers, the safe fallback is used: a failed live buy is cancelled and an old pending order stays pending (checked again after 15 minutes, expiry after 24 hours). If the AI used all 3 waits and then does not answer, a fillable pending order is filled at market; otherwise it is cancelled.
 - The AI verdict is a filter, not a guarantee. Side checks and reward:risk are computed deterministically in code; the AI weighs clarity, context and images.
 - A post that mentions both LONG and SHORT is flagged for review (first direction is shown).
 - Management replies are linked by Telegram reply id. A management post that is not a reply (for example "Close 50% on this too") has no link and only gets a notice; apply it from the position card.
