@@ -20,7 +20,7 @@ import {
   LIVE_FILL_ACTIONS,
   buildFillPrompt,
   buildFillRecheckPrompt,
-  completeWithAi,
+  completeJsonWithAi,
   parseFillDecision,
   type FillAction,
   type FillContext,
@@ -58,24 +58,18 @@ interface RescueDecision {
 }
 
 async function askFillAi(env: Env, ctx: FillContext, allowed: FillAction[], fallback: FillAction): Promise<RescueDecision> {
-  // Pass 1: lock in an action.
-  const r = await completeWithAi(env, buildFillPrompt(ctx, allowed));
+  // Pass 1: lock in an action. A model with an unusable reply counts as a failure and the next model is tried.
+  const r = await completeJsonWithAi(env, buildFillPrompt(ctx, allowed), (text) => parseFillDecision(text, allowed));
   if (!r.ok) {
     return { action: fallback, confidence: 0, reason: 'AI unavailable', provider: r.provider, model: r.model, aiAvailable: false, error: r.error || 'No AI model is configured' };
   }
-  const locked = parseFillDecision(r.text, allowed);
-  if (!locked) {
-    return { action: fallback, confidence: 0, reason: 'AI reply was not a valid action', provider: r.provider, model: r.model, aiAvailable: false, error: 'AI reply was not a valid action' };
-  }
+  const locked = r.value;
   // Pass 2: re-check the locked action.
-  const r2 = await completeWithAi(env, buildFillRecheckPrompt(ctx, allowed, locked));
+  const r2 = await completeJsonWithAi(env, buildFillRecheckPrompt(ctx, allowed, locked), (text) => parseFillDecision(text, allowed));
   if (!r2.ok) {
     return { action: fallback, confidence: 0, reason: 'AI re-check unavailable', provider: r.provider, model: r.model, aiAvailable: false, error: `AI re-check unavailable: ${r2.error || 'No answer'}` };
   }
-  const checked = parseFillDecision(r2.text, allowed);
-  if (!checked) {
-    return { action: fallback, confidence: 0, reason: 'AI re-check reply was not a valid action', provider: r.provider, model: r.model, aiAvailable: false, error: 'AI re-check reply was not a valid action' };
-  }
+  const checked = r2.value;
   return { action: checked.action, confidence: checked.confidence, reason: checked.reason, provider: r2.provider, model: r2.model, aiAvailable: true, error: null };
 }
 
