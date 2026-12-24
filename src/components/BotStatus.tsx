@@ -120,8 +120,9 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
           </ul>
         )}
         <p className="fine">
-          The AI verdict is information only: it never blocks or triggers a trade. Edit the list in <code>src/config/models.ts</code> (one line per model).
-          {state.ai.ready ? '' : ` AI reviewer is not ready right now: ${state.ai.note}`}
+          The AI trader makes the call: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. If no model answers, no trade is taken. Edit the list in{' '}
+          <code>src/config/models.ts</code> (one line per model).
+          {state.ai.ready ? '' : ` AI trader is not ready right now: ${state.ai.note}`}
         </p>
       </div>
     </section>

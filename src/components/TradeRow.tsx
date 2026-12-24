@@ -37,7 +37,7 @@ export function TradeRow({ t, events }: { t: PositionRow; events: TradeEvent[] }
           {hits > 0 ? ` · ${hits} level${hits === 1 ? '' : 's'}` : ''}
           {t.closed_at ? ` · ${shortTime(t.closed_at)}` : ''}
         </small>
-        <small className="trade-src" title={`Signal from @${channel} · AI reviewer: ${ai}`}>
+        <small className="trade-src" title={`Signal from @${channel} · AI call: ${ai}`}>
           @{channel} · AI: {t.ai_model ?? 'no AI model'}
         </small>
       </span>
