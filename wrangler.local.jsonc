@@ -1,0 +1,23 @@
+{
+  // Local testing only. The deployed site uses freebuff-site.json and a D1 binding attached by Sites.
+  "name": "brains-follower-local",
+  "main": "site/worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "brains-follower-local",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "vars": {
+    "POLL_INTERVAL_SEC": "45",
+    "CHANNEL": "brainssignals",
+    "DEV_SIMULATE": "1"
+  }
+}

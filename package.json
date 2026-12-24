@@ -1,0 +1,32 @@
+{
+  "name": "brains-follower",
+  "description": "Open-source Telegram signal follower for a Kraken cash account: paper by default, configurable AI reviewer, multi-channel, clear trade log.",
+  "license": "MIT",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/build-worker.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "worker:dev": "wrangler dev --config wrangler.local.jsonc --port 8787"
+  },
+  "dependencies": {
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.9",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.0",
+    "wrangler": "^4.0.0"
+  }
+}

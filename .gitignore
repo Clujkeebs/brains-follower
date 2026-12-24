@@ -1,0 +1,19 @@
+# Dependencies and build output (rebuild with `npm install` and `npm run build`)
+node_modules/
+dist/
+site/worker.js
+
+# Local secrets and state — never commit these
+.dev.vars
+.env
+.env.local
+.env.*.local
+.wrangler/
+.venv/
+__pycache__/
+*.pyc
+
+# Private deployment details and dev screenshots
+site-id.txt
+shots/
+*.log
