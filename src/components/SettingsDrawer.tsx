@@ -172,7 +172,7 @@ export function SettingsDrawer({
 
           <hr />
 
-          <h3>AI reviewer (information only)</h3>
+          <h3>AI trader (makes the call)</h3>
           <div className="kv">
             <span>Provider</span>
             <b>{providerLabel(state.ai.provider)}</b>
@@ -213,7 +213,8 @@ export function SettingsDrawer({
             answers. <code>openai-compatible</code> works with any OpenAI-style chat endpoint via <code>baseUrl</code>.
           </p>
           <p className="fine">
-            <b>The AI verdict never blocks a trade.</b> It is shown on each signal card for information only. Every clean LONG signal is taken, whatever the AI thinks and whether or not the AI is available.
+            <b>The AI trader makes the call.</b> On every clean LONG signal the AI works in two passes: pass 1 locks EXECUTE or SKIP, pass 2 re-checks that call with fresh Kraken market facts (price, 1h and 24h change, 24h range, stop distance,
+            reward:risk). The desk applies the final call: EXECUTE opens a market order, SKIP takes no trade. If no AI model answers, no trade is taken. The AI never changes the stop loss, the targets or the size; Manual Approve is your override.
           </p>
           <p className="fine">
             Free defaults: Kilo AI Gateway free models need no key (about 200 requests/hour per server IP; optional free <code>KILO_API_KEY</code> from app.kilo.ai/profile raises limits). Pollinations is the keyless text-only fallback. Optional
@@ -231,8 +232,8 @@ export function SettingsDrawer({
               <b>2. Save the keys in Sites.</b> Freebuff → Sites → BrainsFollower → Secrets: add <code>KRAKEN_API_KEY</code> and <code>KRAKEN_API_SECRET</code>.
             </li>
             <li className={state.ai.ready ? 'done' : ''}>
-              <b>3. Check the AI reviewer (optional).</b> A free AI (Kilo, no key needed) shows a TAKE/SKIP verdict on each signal card. It never blocks a trade. Optional upgrades: <code>KILO_API_KEY</code>, <code>GEMINI_API_KEY</code> or
-              <code>OPENAI_API_KEY</code>.
+              <b>3. Check the AI trader.</b> A free AI (Kilo, no key needed) makes the trade call on every clean long signal: it locks a call, re-checks it, then the desk executes or skips. It also works in paper mode. Optional upgrades:{' '}
+              <code>KILO_API_KEY</code>, <code>GEMINI_API_KEY</code> or <code>OPENAI_API_KEY</code>.
             </li>
             <li className={state.exchange.configured && state.liveAvailable ? 'done' : ''}>
               <b>4. Wait for the next deploy</b> so the new secrets are active, then reload this page.
@@ -242,13 +243,13 @@ export function SettingsDrawer({
               no shorting.
             </li>
             <li className={isLive ? 'done' : ''}>
-              <b>6. Real orders.</b> New clean long signals send a Kraken market buy with the free cash. The desk sends a Kraken market sell when a stop or target is hit. If the site or sync is down, that sell is delayed.
+              <b>6. Real orders.</b> New clean long signals whose final AI call is EXECUTE send a Kraken market buy with the free cash. The desk sends a Kraken market sell when a stop or target is hit. If the site or sync is down, that sell is delayed.
             </li>
           </ol>
           <div className={`live-status ${isLive ? 'on' : ''}`}>
             <div>
               <b>{isLive ? 'LIVE MODE IS ON' : 'Live mode is OFF'}</b>
-              <small>Paper mode is the default. It uses no keys and moves no funds.</small>
+              <small>Paper mode is the default. It uses no keys, moves no funds and runs the same AI calls with paper cash. Live stays off until you add Kraken keys and enable it.</small>
             </div>
             <span className={`mode-badge small ${isLive ? 'live' : 'paper'}`}>
               <span className="mode-dot" />
@@ -268,7 +269,7 @@ export function SettingsDrawer({
                   ? `could not read: ${state.exchange.cashError}`
                   : 'not connected (keys missing)'}
             </b>
-            <span>AI reviewer</span>
+            <span>AI trader</span>
             <b>
               {providerLabel(state.ai.provider)} · {state.ai.model} · {state.ai.vision ? 'reads text + images' : 'text only'} · {state.ai.ready ? 'ready' : 'NOT READY'}
             </b>
@@ -302,7 +303,7 @@ export function SettingsDrawer({
                   className="btn btn-danger"
                   disabled={busy || !confirmTradeOnly || !state.exchange.configured || !state.liveAvailable}
                   onClick={async () => {
-                    if (!window.confirm('Enable LIVE mode? New clean LONG signals will buy with the real free cash in your Kraken account (position size from Settings; max leverage 1x).')) return;
+                    if (!window.confirm('Enable LIVE mode? New clean LONG signals whose final AI call is EXECUTE will buy with the real free cash in your Kraken account (position size from Settings; max leverage 1x).')) return;
                     const ok = await onAct('enableLive', '/api/live/enable', { confirmTradeOnly: true }, 'LIVE mode enabled. Real orders will be sent on new clean signals.');
                     if (ok) setConfirmTradeOnly(false);
                   }}
