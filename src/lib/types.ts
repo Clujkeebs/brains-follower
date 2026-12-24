@@ -1,0 +1,318 @@
+// Shared types between the worker (API/server) and the React dashboard.
+
+export type Direction = 'long' | 'short';
+export type EntryType = 'market' | 'limit' | 'range';
+export type PostKind = 'signal' | 'management' | 'noise';
+export type Mode = 'paper' | 'live';
+export type PositionStatus = 'pending' | 'open' | 'closed' | 'cancelled' | 'rejected';
+export type AiProvider = 'gemini' | 'kilo' | 'pollinations' | 'openai-compatible';
+
+/** Verdict of the free AI reviewer. Information only: it never blocks or triggers a trade. */
+export interface AiReview {
+  /** 'unavailable' means no judgement was possible. Trades do not wait for it. */
+  verdict: 'take' | 'skip' | 'unavailable';
+  /** 0..1 */
+  confidence: number;
+  summary: string;
+  reasons: string[];
+  image_read: string | null;
+  provider: AiProvider;
+  model: string | null;
+  images_read: number;
+  at: string;
+  error: string | null;
+}
+
+/** One line of the AI model list (src/config/models.ts) with its live status. */
+export interface AiModelStatus {
+  name: string;
+  provider: AiProvider;
+  /** Model id after env overrides. Empty when switched off through env (e.g. KILO_VISION_MODEL=off). */
+  model: string;
+  /** Env var name that holds the API key, if the model uses one. */
+  keyEnv: string | null;
+  /** true = key env var is set; false = missing; null = model needs no key. */
+  keySet: boolean | null;
+  vision: boolean;
+  /** active = used now; ready = usable now; cooldown = rate limited; needs_key = env key missing; disabled = off. */
+  status: 'active' | 'ready' | 'cooldown' | 'needs_key' | 'disabled';
+  note: string;
+}
+
+export interface AiStatus {
+  provider: AiProvider;
+  model: string;
+  vision: boolean;
+  ready: boolean;
+  note: string;
+  /** The whole model list, in priority order, with each model's status. */
+  models: AiModelStatus[];
+}
+
+export interface ParsedSignal {
+  kind: PostKind;
+  pair: string | null;
+  direction: Direction | null;
+  entryType: EntryType | null;
+  /** Planned entry price for limit/range entries. Null for market entries (filled at first price). */
+  entry: number | null;
+  entryLow: number | null;
+  entryHigh: number | null;
+  stopLoss: number | null;
+  takeProfits: number[];
+  leverage: number | null;
+  /** 0..1. Lower = more guesses were needed. */
+  confidence: number;
+  needsReview: boolean;
+  issues: string[];
+  /** True when the post looks like a signal but is missing pieces. */
+  isTradeCandidate: boolean;
+  /** His own advice, e.g. "Use 5% capital with 5x leverage" -> 5. Not followed automatically. */
+  suggestedCapitalPct: number | null;
+  management: {
+    intent: 'partial_close' | 'close_all' | 'break_even' | 'move_stop' | 'update' | 'unknown';
+    percent: number | null;
+    raw: string;
+  } | null;
+}
+
+export interface TakeProfit {
+  price: number;
+  /** Percent of the initial quantity closed at this target (0..100). */
+  allocation: number;
+  hitAt: string | null;
+  hitPrice: number | null;
+}
+
+export interface PostRow {
+  message_id: number;
+  channel: string;
+  text: string;
+  posted_at: string;
+  edited: boolean;
+  revision: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  url: string;
+  reply_to_message_id: number | null;
+  /** Telegram CDN photo/video preview URLs attached to the post. */
+  images: string[];
+}
+
+export interface SignalRow {
+  id: number;
+  message_id: number;
+  /** Channel handle this post came from (e.g. brainssignals). */
+  channel: string;
+  kind: PostKind;
+  pair: string | null;
+  direction: Direction | null;
+  entry_type: EntryType | null;
+  entry: number | null;
+  entry_low: number | null;
+  entry_high: number | null;
+  stop_loss: number | null;
+  take_profits: number[];
+  leverage: number | null;
+  confidence: number;
+  needs_review: boolean;
+  issues: string[];
+  suggested_capital_pct: number | null;
+  follow_status: string;
+  follow_note: string | null;
+  management: ParsedSignal['management'];
+  parsed_at: string;
+  ai_review: AiReview | null;
+  post?: PostRow;
+}
+
+export interface PositionRow {
+  id: number;
+  mode: Mode;
+  signal_id: number | null;
+  message_id: number | null;
+  /** Channel handle of the signal that opened this position. */
+  channel: string | null;
+  pair: string;
+  symbol: string | null;
+  price_source: string | null;
+  direction: Direction;
+  status: PositionStatus;
+  entry_type: EntryType;
+  entry_price: number | null;
+  planned_entry: number | null;
+  stop_loss: number;
+  initial_stop_loss: number;
+  take_profits: TakeProfit[];
+  leverage: number;
+  leverage_used: number | null;
+  qty: number;
+  initial_qty: number;
+  notional: number | null;
+  margin: number | null;
+  risk_amount: number;
+  realized_pnl: number;
+  fees: number;
+  current_price: number | null;
+  filled_at: string | null;
+  closed_at: string | null;
+  close_reason: string | null;
+  last_checked_at: string | null;
+  exchange_order_id: string | null;
+  exchange_position_id: string | null;
+  /** AI reviewer provider/model that reviewed the source signal (information only). */
+  ai_provider: string | null;
+  ai_model: string | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+  event_count?: number;
+}
+
+export interface TradeEvent {
+  id: number;
+  position_id: number;
+  ts: string;
+  type: string;
+  price: number | null;
+  qty: number | null;
+  pnl: number | null;
+  message: string | null;
+}
+
+export interface Settings {
+  mode: Mode;
+  follow_new: boolean;
+  tp_weights: number[];
+  starting_equity: number;
+  fee_pct: number;
+  /** Seconds between Telegram polls (30-3600). */
+  poll_interval_sec: number;
+  /** Percent of free cash used per trade (1-100). 100 = all free cash. */
+  position_size_pct: number;
+  /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */
+  risk_cap_pct: number;
+  /** Max leverage. Fixed at 1 for a Kraken spot cash account (no borrowing). */
+  max_leverage: number;
+  /** Per-channel on/off overrides: handle -> true/false. Channels not listed use src/config/channels.ts. */
+  channels: Record<string, boolean>;
+  live_confirmed_trade_only: boolean;
+  live_confirmed_at: string | null;
+  live_enabled_at: string | null;
+  updated_at: string;
+}
+
+export interface Stats {
+  equity: number;
+  startingEquity: number;
+  totalPnl: number;
+  totalPnlPct: number;
+  realizedPnl: number;
+  unrealizedPnl: number | null;
+  feesPaid: number;
+  closedTrades: number;
+  wins: number;
+  losses: number;
+  winRate: number | null;
+  avgR: number | null;
+  totalR: number | null;
+  openCount: number;
+  pendingCount: number;
+  profitFactor: number | null;
+}
+
+export interface EquityPoint {
+  ts: string;
+  equity: number;
+  label: string;
+}
+
+/** Free cash read from Kraken (USD, USDT and USDC each count as $1). */
+export interface ExchangeCash {
+  USD: number;
+  USDT: number;
+  USDC: number;
+  total: number;
+  at: string;
+}
+
+export interface ExchangeInfo {
+  name: string;
+  configured: boolean;
+  apiKeyHint: string | null;
+  missing: string[];
+  /** True when the exchange adapter can place orders (documented + implemented). */
+  canTrade: boolean;
+  note: string;
+  /** Free cash in the account. Null when keys are missing or the balance could not be read. */
+  cash: ExchangeCash | null;
+  cashError: string | null;
+}
+
+export interface BackgroundSyncStatus {
+  /** True when CRON_KEY is set and the protected /api/cron endpoint is open. */
+  configured: boolean;
+  last_ping_at: string | null;
+  last_ok: boolean | null;
+  last_new_posts: number | null;
+  last_error: string | null;
+}
+
+export interface SyncStatus {
+  last_poll_at: string | null;
+  last_poll_ok: boolean | null;
+  last_poll_error: string | null;
+  last_poll_new_posts: number | null;
+  last_position_check_at: string | null;
+  last_position_check_error: string | null;
+  poll_interval_sec: number;
+  price_source: string | null;
+  /** Primary channel handle (first enabled channel). Per-channel status is in AppState.channels. */
+  channel: string;
+  bootstrapped_at: string | null;
+  background: BackgroundSyncStatus;
+}
+
+/** One configured Telegram channel with its on/off state and last poll result. */
+export interface ChannelStatus {
+  handle: string;
+  name: string;
+  enabled: boolean;
+  last_poll_at: string | null;
+  last_poll_ok: boolean | null;
+  last_poll_error: string | null;
+  last_poll_new_posts: number | null;
+  bootstrapped_at: string | null;
+  /** Number of stored signals from this channel. */
+  signal_count: number;
+}
+
+export interface LiveLogEntry {
+  id: number;
+  ts: string;
+  action: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface AppState {
+  now: string;
+  locked: boolean;
+  needsToken: boolean;
+  liveAvailable: boolean;
+  settings: Settings;
+  /** equity = paper ledger (start + closed PnL). freePaperCash = paper cash not tied in open or pending positions. */
+  account: { equity: number; startingEquity: number; freePaperCash: number };
+  stats: Stats;
+  equityCurve: EquityPoint[];
+  signals: SignalRow[];
+  positions: PositionRow[];
+  trades: PositionRow[];
+  events: Record<number, TradeEvent[]>;
+  exchange: ExchangeInfo;
+  ai: AiStatus;
+  sync: SyncStatus;
+  /** Every channel from src/config/channels.ts (plus env channels), with on/off and last poll. */
+  channels: ChannelStatus[];
+  liveLog: LiveLogEntry[];
+}
