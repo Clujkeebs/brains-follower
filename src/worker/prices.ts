@@ -3,8 +3,9 @@
 //   GET /0/public/AssetPairs?pair=XBTUSD  -> pair name, base/quote, minimum order size, lot decimals
 //   GET /0/public/Ticker?pair=XBTUSD      -> last trade price (result.c[0])
 //   GET /0/public/OHLC?pair=XBTUSD&interval=1 -> 1-minute candles (time is in seconds)
+//   GET /0/public/OHLC?pair=XBTUSD&interval=60 -> 1-hour candles (market facts for the AI trade call)
 
-import type { Candle } from '../lib/engine';
+import { round, type Candle } from '../lib/engine';
 import type { Env } from './env';
 import { getJsonMeta, setMeta } from './db';
 
@@ -140,10 +141,37 @@ export async function krakenPair(env: Env, candidate: string): Promise<PairInfo 
   return cached?.ref ?? null;
 }
 
+/** Kraken OHLC candles for one pair and interval (1 or 60 minutes), oldest first. Returns [] on any error. */
+async function fetchOhlc(symbol: string, interval: 1 | 60, lim: number): Promise<Candle[]> {
+  try {
+    const json = (await fetchJson(`${KRAKEN_BASE}/0/public/OHLC?pair=${encodeURIComponent(symbol)}&interval=${interval}`)) as {
+      error?: string[];
+      result?: Record<string, unknown>;
+    };
+    if (Array.isArray(json?.error) && json.error.length > 0) return [];
+    const rowsRaw = Object.values(json?.result ?? {}).find((v) => Array.isArray(v));
+    const rows = Array.isArray(rowsRaw) ? (rowsRaw as unknown[][]) : [];
+    return rows
+      .map((k) => ({
+        time: Number(k[0]) * 1000,
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+      }))
+      .filter((k) => Number.isFinite(k.time) && Number.isFinite(k.open) && Number.isFinite(k.high) && Number.isFinite(k.low) && Number.isFinite(k.close))
+      .sort((a, b) => a.time - b.time)
+      .slice(-lim);
+  } catch {
+    return [];
+  }
+}
+
 /** Per-run market context: shares pair lookups, prices and candles between positions in one sync. */
 export class PriceContext {
   private prices = new Map<string, Promise<number | null>>();
   private pairs = new Map<string, Promise<PairInfo | null>>();
+  private hourlies = new Map<string, Promise<Candle[]>>();
 
   constructor(private env: Env) {}
 
@@ -207,29 +235,60 @@ export class PriceContext {
   /** 1-minute Kraken candles, oldest first, at most 720 (Kraken's limit for interval=1). */
   async klines(ref: MarketRef, limit = 200): Promise<Candle[]> {
     const lim = Math.max(2, Math.min(720, Math.floor(limit)));
-    try {
-      const json = (await fetchJson(`${KRAKEN_BASE}/0/public/OHLC?pair=${encodeURIComponent(ref.symbol)}&interval=1`)) as {
-        error?: string[];
-        result?: Record<string, unknown>;
-      };
-      if (Array.isArray(json?.error) && json.error.length > 0) return [];
-      const rowsRaw = Object.values(json?.result ?? {}).find((v) => Array.isArray(v));
-      const rows = Array.isArray(rowsRaw) ? (rowsRaw as unknown[][]) : [];
-      return rows
-        .map((k) => ({
-          time: Number(k[0]) * 1000,
-          open: Number(k[1]),
-          high: Number(k[2]),
-          low: Number(k[3]),
-          close: Number(k[4]),
-        }))
-        .filter((k) => Number.isFinite(k.time) && Number.isFinite(k.open) && Number.isFinite(k.high) && Number.isFinite(k.low) && Number.isFinite(k.close))
-        .sort((a, b) => a.time - b.time)
-        .slice(-lim);
-    } catch {
-      return [];
-    }
+    return fetchOhlc(ref.symbol, 1, lim);
   }
+
+  /** 1-hour Kraken candles, oldest first, at most 720. Used for the AI market facts. */
+  async hourly(ref: MarketRef, limit = 30): Promise<Candle[]> {
+    const lim = Math.max(2, Math.min(720, Math.floor(limit)));
+    let p = this.hourlies.get(ref.symbol);
+    if (!p) {
+      p = fetchOhlc(ref.symbol, 60, 720);
+      this.hourlies.set(ref.symbol, p);
+    }
+    return (await p).slice(-lim);
+  }
+}
+
+/** Market facts computed from hourly candles, shown to the AI at lock in and again at the re-check. */
+export interface MarketSummary {
+  price: number;
+  /** Percent change from the close 1 hour ago (or the open of the last candle when there is only one candle). */
+  change1hPct: number | null;
+  /** Percent change from the close 24 hours ago. Null when fewer than 25 hourly candles are available. */
+  change24hPct: number | null;
+  high24h: number | null;
+  low24h: number | null;
+  /** Where the price sits in the 24h range: 0 = at the low, 100 = at the high. */
+  rangePosPct: number | null;
+  /** Number of hourly candles read. */
+  candles: number;
+}
+
+/** Build market facts for one price from Kraken hourly candles. Null when the price is not valid. */
+export function summarizeMarket(hourly: Candle[], price: number | null): MarketSummary | null {
+  if (price === null || !Number.isFinite(price) || price <= 0) return null;
+  const rows = hourly
+    .filter((k) => Number.isFinite(k.high) && Number.isFinite(k.low) && Number.isFinite(k.close) && k.high > 0 && k.low > 0)
+    .sort((a, b) => a.time - b.time);
+  const n = rows.length;
+  if (n === 0) return { price, change1hPct: null, change24hPct: null, high24h: null, low24h: null, rangePosPct: null, candles: 0 };
+  const pct = (from: number) => (from > 0 ? round(((price - from) / from) * 100, 2) : null);
+  const base1h = n >= 2 ? rows[n - 2].close : rows[n - 1].open;
+  const last24 = rows.slice(-24);
+  const high24h = Math.max(...last24.map((k) => k.high));
+  const low24h = Math.min(...last24.map((k) => k.low));
+  const base24 = n >= 25 ? rows[n - 25].close : null;
+  const rangePos = high24h > low24h ? Math.min(100, Math.max(0, ((price - low24h) / (high24h - low24h)) * 100)) : null;
+  return {
+    price,
+    change1hPct: pct(base1h),
+    change24hPct: base24 !== null ? pct(base24) : null,
+    high24h: round(high24h, 8),
+    low24h: round(low24h, 8),
+    rangePosPct: rangePos !== null ? round(rangePos, 1) : null,
+    candles: n,
+  };
 }
 
 export function makePriceContext(env: Env): PriceContext {

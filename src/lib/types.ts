@@ -7,7 +7,40 @@ export type Mode = 'paper' | 'live';
 export type PositionStatus = 'pending' | 'open' | 'closed' | 'cancelled' | 'rejected';
 export type AiProvider = 'gemini' | 'kilo' | 'pollinations' | 'openai-compatible';
 
-/** Verdict of the free AI reviewer. Information only: it never blocks or triggers a trade. */
+/** One pass of the AI trade call (lock in, or the self re-check). */
+export interface AiCallPass {
+  call: 'execute' | 'skip';
+  /** 0..1 */
+  confidence: number;
+  reason: string;
+  provider: AiProvider;
+  model: string | null;
+}
+
+/**
+ * AI trade call for one signal: pass 1 locks execute or skip, pass 2 re-checks that call with
+ * fresh Kraken market facts. The desk applies `final`: execute = market entry, skip = no trade.
+ */
+export interface AiCall {
+  /** Pass 1: the call the AI locked in. Null when no model answered. */
+  lock: AiCallPass | null;
+  /** Pass 2: the AI re-checked the locked call. Null when no model answered. */
+  recheck: AiCallPass | null;
+  /** The call the desk applies. Always 'skip' unless the re-check answered execute. */
+  final: 'execute' | 'skip';
+  /** True when the re-check changed the locked call. */
+  reversed: boolean;
+  /** Why no trade was taken when a pass got no valid answer. */
+  error: string | null;
+  /** Market entry price at the lock pass. */
+  price: number | null;
+  /** Fresh Kraken price at the re-check pass (null when unavailable). */
+  recheck_price: number | null;
+  at: string;
+  mode: Mode;
+}
+
+/** Verdict of the free AI research review. The trade call is in AiCall. */
 export interface AiReview {
   /** 'unavailable' means no judgement was possible. Trades do not wait for it. */
   verdict: 'take' | 'skip' | 'unavailable';
@@ -144,6 +177,8 @@ export interface SignalRow {
   management: ParsedSignal['management'];
   parsed_at: string;
   ai_review: AiReview | null;
+  /** AI trade call (lock in + re-check) for this signal. Null when the AI call never ran. */
+  ai_call?: AiCall | null;
   post?: PostRow;
 }
 
@@ -181,7 +216,7 @@ export interface PositionRow {
   last_checked_at: string | null;
   exchange_order_id: string | null;
   exchange_position_id: string | null;
-  /** AI reviewer provider/model that reviewed the source signal (information only). */
+  /** AI provider/model of the execution call that opened this position (or of the review for manual approvals). */
   ai_provider: string | null;
   ai_model: string | null;
   note: string | null;
