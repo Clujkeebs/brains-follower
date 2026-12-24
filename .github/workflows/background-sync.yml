@@ -11,8 +11,10 @@ name: Background sync pings
 # Without these secrets the job ends at once with a notice and no error.
 
 on:
+  # Hourly at :20 UTC. Each run lasts 5 h 40 min; a scheduled event during a run waits as the
+  # single pending run, so a new window starts as soon as the current one ends.
   schedule:
-    - cron: '20 1,7,13,19 * * *'
+    - cron: '20 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
