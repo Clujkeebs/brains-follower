@@ -1,0 +1,7 @@
+/* Dashboard styles. Split by area for readability; Vite inlines these imports at build time.
+   shell.css     variables, reset, top bar, rule strip, stats, panels, equity chart, columns
+   market.css    positions, trade log, signals feed, footer
+   overlays.css  settings drawer, lock screen, toast, AI box, images, bot status, responsive */
+@import './styles/shell.css';
+@import './styles/market.css';
+@import './styles/overlays.css';
