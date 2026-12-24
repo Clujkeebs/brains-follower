@@ -1,4 +1,4 @@
-// Position tracking (pending fills, stop / target hits) and manual actions on positions and signals.
+// Position tracking (stop / target hits, AI fill rescue for old pending orders) and manual actions on positions and signals.
 
 import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type PositionLike } from '../../lib/engine';
 import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
@@ -9,6 +9,7 @@ import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { ActionError, PENDING_TTL_MS } from './common';
 import { followSignal } from './follow';
 import { processLiveExitQueue, queueLiveExit } from './live';
+import { rescuePendingEntry } from './rescue';
 
 /** Check every open and pending position once, then flush the live sell queue. */
 export async function checkPositions(env: Env, settings: Settings): Promise<number> {
@@ -56,29 +57,18 @@ async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: 
     await env.DB.prepare(`UPDATE positions SET status = 'cancelled', closed_at = ?, close_reason = 'expired', updated_at = ? WHERE id = ?`)
       .bind(nowIso, nowIso, pos.id)
       .run();
-    await addEvent(env, pos.id, 'cancelled', { ts: nowIso, message: 'Limit entry was not reached within 24 hours. Order cancelled.' });
+    await addEvent(env, pos.id, 'cancelled', { ts: nowIso, message: 'Pending order was not filled within 24 hours. Order cancelled.' });
+    if (pos.signal_id) {
+      await env.DB.prepare(`UPDATE signals SET follow_note = ? WHERE id = ?`).bind(`Pending position #${pos.id} expired after 24 hours without a fill`, pos.signal_id).run();
+    }
     return;
   }
   const ref = await refForPosition(env, pos, ctx);
   if (!ref) return;
-  const price = await ctx.price(ref);
-  if (price === null) return;
-  const plan = pos.planned_entry;
-  if (plan === null) return;
-  const marketable = pos.direction === 'long' ? price <= plan : price >= plan;
-  if (!marketable) {
-    await env.DB.prepare(`UPDATE positions SET current_price = ?, updated_at = ? WHERE id = ?`).bind(price, nowIso, pos.id).run();
-    return;
-  }
-  // Fill at the current market price (equal or better than the limit).
-  const notional = pos.qty * price;
-  const entryFee = feeFor(notional, (await loadSettings(env)).fee_pct);
-  await env.DB.prepare(
-    `UPDATE positions SET status = 'open', entry_price = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, filled_at = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-  )
-    .bind(price, notional, notional / Math.max(pos.leverage_used || pos.leverage, 0.0001), round(pos.qty * Math.abs(price - pos.stop_loss), 8), round(-entryFee, 8), entryFee, price, nowIso, nowIso, nowIso, pos.id)
-    .run();
-  await addEvent(env, pos.id, 'filled', { ts: nowIso, price, qty: pos.qty, pnl: round(-entryFee, 8), message: `Limit ${pos.direction} ${pos.pair} filled at ${price}.` });
+  // New entries are always market orders, so a pending position is an old limit order or an order
+  // the AI fill rescue kept waiting. The AI decides: fill at market now, wait, or cancel.
+  const settings = await loadSettings(env);
+  await rescuePendingEntry(env, settings, pos, ref, ctx, now);
 }
 
 async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number): Promise<void> {
@@ -304,7 +294,7 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
 
 export async function cancelPositionManual(env: Env, id: number): Promise<PositionRow> {
   const pos = await getPosition(env, id);
-  if (pos.status !== 'pending') throw new ActionError('Only pending limit orders can be cancelled');
+  if (pos.status !== 'pending') throw new ActionError('Only pending orders can be cancelled');
   const now = new Date().toISOString();
   await env.DB.prepare(`UPDATE positions SET status = 'cancelled', closed_at = ?, close_reason = 'cancelled_manual', updated_at = ? WHERE id = ?`).bind(now, now, pos.id).run();
   await addEvent(env, pos.id, 'cancelled', { ts: now, message: 'Pending order cancelled manually.' });
