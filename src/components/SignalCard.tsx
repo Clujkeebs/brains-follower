@@ -63,10 +63,15 @@ export function SignalCard({
   const gateState: 'pass' = 'pass';
   const gateText = `${live ? 'Cash order rule' : 'Cash order rule (when live)'}: every clean LONG signal buys with the free Kraken cash (all free cash by default, max 1x, no borrowing), whatever the AI verdict. Shorts are skipped.`;
   return (
-    <article className={`sig ${sig.needs_review ? 'review' : ''} kind-${sig.kind}`}>
+    <article className={`sig ${sig.needs_review ? 'review' : ''} ${sig.post?.deleted ? 'deleted' : ''} kind-${sig.kind}`}>
       <div className="sig-parsed">
         <div className="sig-head">
           <span className={`pill follow ${statusClass}`}>{STATUS_LABEL[sig.follow_status] ?? sig.follow_status.toUpperCase()}</span>
+          {sig.post?.deleted && (
+            <span className="pill watch deleted" title={sig.post.deleted_at ? `Deleted from Telegram. Flagged ${fmtTime(sig.post.deleted_at)}` : 'Deleted from Telegram'}>
+              DELETED
+            </span>
+          )}
           <span className="pill chan" title={`Telegram channel: @${channel}`}>
             @{channel}
           </span>
@@ -226,6 +231,12 @@ export function SignalCard({
         )}
       </div>
       <div className="sig-raw">
+        {sig.post?.deleted && (
+          <div className="sig-deleted" role="note">
+            <b>Deleted from Telegram.</b> This post is gone from @{channel}
+            {sig.post.deleted_at ? ` (flagged ${fmtTime(sig.post.deleted_at)})` : ''}. The text below is the last copy. Open positions and orders were not changed automatically.
+          </div>
+        )}
         <blockquote>{sig.post?.text || (sig.post?.images && sig.post.images.length > 0 ? '(image post, no text)' : '')}</blockquote>
         {sig.post?.images && sig.post.images.length > 0 && (
           <div className="sig-images">
@@ -249,7 +260,12 @@ export function SignalCard({
         )}
         <div className="sig-raw-meta">
           <span>{fmtTime(sig.post?.posted_at)}</span>
-          {sig.post?.edited && <span className="edited">edited · rev {sig.post.revision}</span>}
+          {sig.post?.edited && (
+            <span className="edited" title={sig.post.edited_at ? `Last edit seen ${fmtTime(sig.post.edited_at)}` : undefined}>
+              edited · rev {sig.post.revision}
+            </span>
+          )}
+          {sig.post?.deleted && <span className="deleted">deleted</span>}
           <a href={sig.post?.url} target="_blank" rel="noreferrer noopener">
             open in Telegram ↗
           </a>
