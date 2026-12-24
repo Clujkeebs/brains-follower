@@ -2,15 +2,16 @@
 //
 // Tables:
 //   meta            key/value JSON (settings, sync locks, cached prices, AI flags)
-//   posts           raw Telegram posts keyed by uid = "<channel>:<message_id>"
+//   posts           raw Telegram posts keyed by uid = "<channel>:<message_id>" (deleted_at when gone)
 //   post_revisions  every edited text of a post
+//   post_changes    message watch log: edited / deleted / restored posts
 //   signals         parsed result of each post (same uid)
 //   positions       paper and live trades
 //   events          trade event log (opened, filled, tp_hit, closed, ...)
 //   live_log        every live Kraken call (visible in Settings)
 
 import type { D1Database, Env } from './env';
-import type { AiReview, LiveLogEntry, Mode, PositionRow, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
+import type { AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
 import { DEFAULT_BOT_SETTINGS } from '../config/settings';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -39,6 +40,7 @@ const POSTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS posts (
   url TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1,
   edited_at TEXT,
+  deleted_at TEXT,
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   reply_to_message_id INTEGER,
@@ -83,6 +85,19 @@ const SCHEMA = [
     text TEXT NOT NULL,
     seen_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS post_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    fields TEXT NOT NULL DEFAULT '[]',
+    old_text TEXT,
+    new_text TEXT,
+    old_images TEXT NOT NULL DEFAULT '[]',
+    new_images TEXT NOT NULL DEFAULT '[]',
+    detected_at TEXT NOT NULL
+  )`,
   SIGNALS_TABLE_SQL,
   `CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,8 +113,8 @@ const SCHEMA = [
     entry_type TEXT NOT NULL,
     entry_price REAL,
     planned_entry REAL,
-    stop_loss REAL NOT NULL,
-    initial_stop_loss REAL NOT NULL,
+    stop_loss REAL,
+    initial_stop_loss REAL,
     take_profits TEXT NOT NULL,
     leverage INTEGER NOT NULL,
     leverage_used REAL,
@@ -170,6 +185,7 @@ async function addColumnIfMissing(db: D1Database, table: string, column: string,
  */
 async function migrate(db: D1Database): Promise<void> {
   const postCols = await columnNames(db, 'posts');
+  await addColumnIfMissing(db, 'posts', 'deleted_at', 'deleted_at TEXT', postCols);
   if (!postCols.has('uid')) {
     // Old shape: message_id was the primary key and there was one channel.
     await addColumnIfMissing(db, 'posts', 'reply_to_message_id', 'reply_to_message_id INTEGER', postCols);
@@ -238,6 +254,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   await migrate(db);
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_signals_channel ON signals(channel)`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_revisions_uid ON post_revisions(uid)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_changes_uid ON post_changes(uid)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_changes_channel ON post_changes(channel, id)`).run();
   await db.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('settings', ?)`).bind(JSON.stringify(DEFAULT_SETTINGS)).run();
   schemaReady = true;
 }
@@ -343,12 +361,30 @@ export function mapPost(row: Record<string, unknown>): PostRow {
     text: String(row.text),
     posted_at: String(row.posted_at),
     edited: row.edited_at !== null && row.edited_at !== undefined,
+    edited_at: (row.edited_at as string | null) ?? null,
+    deleted: row.deleted_at !== null && row.deleted_at !== undefined,
+    deleted_at: (row.deleted_at as string | null) ?? null,
     revision: Number(row.revision ?? 1),
     first_seen_at: String(row.first_seen_at),
     last_seen_at: String(row.last_seen_at),
     url: String(row.url),
     reply_to_message_id: row.reply_to_message_id === null || row.reply_to_message_id === undefined ? null : Number(row.reply_to_message_id),
     images: safeJson<string[]>(row.images as string | null | undefined, []).filter((u) => typeof u === 'string'),
+  };
+}
+
+export function mapPostChange(row: Record<string, unknown>): PostChange {
+  return {
+    id: Number(row.id),
+    channel: String(row.channel ?? ''),
+    message_id: Number(row.message_id),
+    kind: row.kind as PostChange['kind'],
+    fields: safeJson<string[]>(row.fields as string | null | undefined, []).filter((f) => typeof f === 'string'),
+    old_text: (row.old_text as string | null) ?? null,
+    new_text: (row.new_text as string | null) ?? null,
+    old_images: safeJson<string[]>(row.old_images as string | null | undefined, []).filter((u) => typeof u === 'string'),
+    new_images: safeJson<string[]>(row.new_images as string | null | undefined, []).filter((u) => typeof u === 'string'),
+    detected_at: String(row.detected_at),
   };
 }
 
