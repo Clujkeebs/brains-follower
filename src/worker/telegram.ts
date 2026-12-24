@@ -117,11 +117,14 @@ function extractReplyTarget(chunk: string): number | null {
   return Number.isFinite(id) ? id : null;
 }
 
-export async function fetchPreview(channel: string): Promise<PreviewPost[]> {
+export async function fetchPreview(channel: string, before?: number | null): Promise<PreviewPost[]> {
   const safeChannel = channel.replace(/[^A-Za-z0-9_]/g, '');
-  const res = await fetch(`https://t.me/s/${safeChannel}`, {
+  const beforeId = before === undefined || before === null ? null : Math.floor(Number(before));
+  const query = beforeId !== null && Number.isFinite(beforeId) && beforeId > 0 ? `?before=${beforeId}` : '';
+  const res = await fetch(`https://t.me/s/${safeChannel}${query}`, {
     headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml' },
     redirect: 'follow',
+    cache: 'no-store',
   });
   if (!res.ok) throw new Error(`Telegram preview returned HTTP ${res.status}`);
   const html = await res.text();
@@ -130,6 +133,37 @@ export async function fetchPreview(channel: string): Promise<PreviewPost[]> {
     throw new Error('Telegram preview page did not look like a channel page (rate limit or blocked?)');
   }
   return posts;
+}
+
+export interface EmbedPost {
+  exists: boolean;
+  text: string | null;
+}
+
+/** Parse one post embed page (https://t.me/<channel>/<id>?embed=1). Null = the page is not clear. */
+export function parseEmbedHtml(html: string, messageId: number): EmbedPost | null {
+  if (/Post not found|tgme_widget_message_error/i.test(html)) return { exists: false, text: null };
+  const ids = [...html.matchAll(/data-post="[A-Za-z0-9_]+\/(\d+)"/g)].map((m) => Number(m[1]));
+  if (!ids.includes(messageId)) return null;
+  const main = [...html.matchAll(/<div class="tgme_widget_message_text[^"]*\bjs-message_text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/g)];
+  return { exists: true, text: main.length > 0 ? decodeHtml(main[main.length - 1][1]) : null };
+}
+
+/** Ask Telegram whether one post still exists. Throws when Telegram gives no clear answer. */
+export async function fetchMessageEmbed(channel: string, messageId: number): Promise<EmbedPost> {
+  const safeChannel = channel.replace(/[^A-Za-z0-9_]/g, '');
+  const id = Math.floor(Number(messageId));
+  if (!safeChannel || !Number.isFinite(id) || id <= 0) throw new Error('Bad channel or message id');
+  const res = await fetch(`https://t.me/${safeChannel}/${id}?embed=1&mode=tme`, {
+    headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml' },
+    redirect: 'follow',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) throw new Error(`Telegram embed returned HTTP ${res.status}`);
+  const parsed = parseEmbedHtml(await res.text(), id);
+  if (!parsed) throw new Error('Telegram embed page did not look like a post');
+  return parsed;
 }
 
 export interface FetchedImage {
