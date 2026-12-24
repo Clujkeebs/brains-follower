@@ -45,7 +45,7 @@ Needs Node.js 20 or newer (tested on Node 24).
 
 ```bash
 npm install
-npm test              # 161 unit tests in 13 files
+npm test              # 163 unit tests in 13 files
 npm run typecheck
 npm run build         # builds dist/assets and site/worker.js
 
@@ -208,7 +208,7 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 - **AI trade call (paper and live).** After the code checks (long only, Kraken market listed, free cash, minimum size, at least one target above the market price), the AI makes the call in two passes:
   1. **Lock in:** the AI gets the post text, the fixed plan (market entry, stop loss, take profits, order size, fee), the code facts (stop distance, first target distance, reward:risk), Kraken hourly market facts (price, 1h and 24h change, 24h high/low, position in the 24h range), the open positions and the earlier research review. It answers `execute` or `skip` with a confidence and a reason.
   2. **Re-check:** the AI sees its locked call and reason again, with a fresh price and fresh hourly market facts, and is asked to prove itself wrong. It answers `execute` or `skip` again; this final call is what the desk applies.
-  - Final `execute` → the position opens at market (paper or Kraken, as below). Final `skip` → no trade; the signal pill shows `AI CALLED SKIP` and the note says whether the re-check reversed the locked call.
+  - Final `execute` → the position opens at market (paper or Kraken, as below). The entry price is the fresh Kraken price from the re-check; before the order, the code checks the stop, the targets, the size and the Kraken minimums again at that price. If any check fails, no trade is taken. Final `skip` → no trade; the signal pill shows `AI CALLED SKIP` and the note says whether the re-check reversed the locked call.
   - No answer on the lock pass → `AI UNAVAILABLE`; no answer or an invalid reply on the re-check → `AI CALLED SKIP`. No trade is taken in both cases. The AI never changes the stop loss, the take profits or the size.
   - Manual **Approve & follow** is the owner's own call: it skips the AI trade call and works even when the AI is down.
   - The whole AI call (lock pass, re-check pass, final call, reversed flag, prices, error) is saved on the signal as `ai_call` and shown in the AI call box on the signal card: `AI CALL: EXECUTE` or `AI CALL: SKIP`, both passes, the models, the reasons and the prices.
@@ -367,7 +367,7 @@ src/App.tsx                 dashboard shell
 src/components/             BrandMark, LockScreen, EquityChart, PositionCard, TradeRow, SignalCard, ChangesPanel,
                             SettingsDrawer, BotStatus, shared helpers
 src/styles.css              dashboard styles: imports src/styles/{shell,market,overlays,watch}.css
-tests/                      Vitest suites (161 tests, 13 files)
+tests/                      Vitest suites (163 tests, 13 files)
 scripts/build-worker.mjs    esbuild Worker bundle + embedded index.html
 runpod/                     optional Runpod Serverless GPU reviewer (not used by the Worker)
 wrangler.local.jsonc        local dev config (local D1, DEV_SIMULATE=1)
@@ -381,7 +381,7 @@ D1 tables: `posts` (uid = channel:message_id, with `images` and `deleted_at`), `
 ## Tests
 
 ```bash
-npm test          # 161 tests in 13 files
+npm test          # 163 tests in 13 files
 npm run typecheck
 ```
 
@@ -398,7 +398,7 @@ npm run typecheck
 | `tests/watch.test.ts` | 6 | message watch: confirmed deletes, hidden-but-existing posts, older-page sweep and page gaps, empty preview page, edit and restore log, sync integration |
 | `tests/auth.test.ts` | 3 | session token sign/verify/expiry, timing-safe compare, cookie helpers |
 | `tests/sync.test.ts` | 2 | sync lock busy handling, background ping bookkeeping |
-| `tests/exec.test.ts` | 12 | AI trade call: lock-in and re-check prompts + reply parsing, market summary from hourly candles, paper execution without Kraken keys (EXECUTE / reversed to SKIP / re-check upgrade), AI unavailable and missing re-check (no trade), paper stays on with keys present until live is enabled, manual Approve bypass |
+| `tests/exec.test.ts` | 14 | AI trade call: lock-in and re-check prompts + reply parsing, market summary from hourly candles, paper execution without Kraken keys (EXECUTE / reversed to SKIP / re-check upgrade), re-check uses a fresh price and the position opens at that price (no trade when the price moved past the stop), AI unavailable and missing re-check (no trade), paper stays on with keys present until live is enabled, manual Approve bypass |
 | `tests/fill.test.ts` | 12 | market-only entries with the AI trade call, AI fill rescue (old pending order: market / AI wait + 15 min retry / max-waits market fallback / cancel / re-check reverses a locked action; failed live buy: retry / fallback cancel / no retry on an unclear Kraken answer), fill prompt, re-check prompt and reply parsing |
 
 ---
