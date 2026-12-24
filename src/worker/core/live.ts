@@ -1,6 +1,7 @@
 // Live execution (opt-in). Only called when settings.mode === 'live'.
 // Kraken cash account rules: buys spend free cash (no leverage, no borrowing); exits are
 // market sells of the tracked quantity, capped at the free balance by the adapter.
+// A failed market buy is handed to the AI fill rescue (core/rescue.ts) by the caller.
 
 import { round } from '../../lib/engine';
 import type { PositionRow, Settings } from '../../lib/types';
@@ -11,7 +12,7 @@ import { totalCash } from './cash';
 import { ActionError } from './common';
 import type { MarketRef } from '../prices';
 
-async function rejectLivePosition(env: Env, pos: PositionRow, reason: string): Promise<void> {
+export async function rejectLivePosition(env: Env, pos: PositionRow, reason: string): Promise<void> {
   const now = new Date().toISOString();
   await env.DB.prepare(`UPDATE positions SET status = 'rejected', closed_at = ?, close_reason = 'live_rejected', note = ?, updated_at = ? WHERE id = ?`)
     .bind(now, reason.slice(0, 500), now, pos.id)
@@ -23,13 +24,15 @@ async function rejectLivePosition(env: Env, pos: PositionRow, reason: string): P
   await addLiveLog(env, `entry ${pos.pair}`, false, reason);
 }
 
-/** Send the real Kraken market buy for one new live position (all free cash by default, no leverage). */
-export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRef): Promise<void> {
+export type LiveEntryResult = { ok: true; orderId: string | null } | { ok: false; error: string };
+
+/**
+ * Send the real Kraken market buy for one new live position (all free cash by default, no leverage).
+ * The caller decides what happens when the order fails (core/rescue.ts: AI fill rescue).
+ */
+export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRef): Promise<LiveEntryResult> {
   const ex = getExchange(env);
-  if (!ex) {
-    await rejectLivePosition(env, pos, 'Live mode is on but Kraken keys are missing');
-    return;
-  }
+  if (!ex) return { ok: false, error: 'Live mode is on but Kraken keys are missing' };
   const spend = pos.notional ?? 0;
   // Market buy paid from the cash balance: viqc spends `spend` in the quote currency.
   const order = await ex.placeMarketOrder({
@@ -40,19 +43,18 @@ export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRe
     base: ref.base,
     lotDecimals: ref.lotDecimals,
   });
-  if (!order.ok) {
-    await rejectLivePosition(env, pos, `Kraken buy failed: ${order.error}`);
-    return;
-  }
+  if (!order.ok) return { ok: false, error: order.error || 'Kraken rejected the order' };
   const now = new Date().toISOString();
   const settings = await loadSettings(env);
   const cashLabel = settings.position_size_pct >= 100 ? 'all free cash' : `${settings.position_size_pct}% of free cash`;
-  const note = `LIVE Kraken market BUY ${pos.pair} with ${round(spend, 2)} ${ref.quote} (${cashLabel}, max leverage 1x, no borrowing). Order ${order.data?.orderId || '(no id)'}. The desk sends a Kraken market sell when a stop or target is hit.`;
+  const orderId = order.data?.orderId || null;
+  const note = `LIVE Kraken market BUY ${pos.pair} with ${round(spend, 2)} ${ref.quote} (${cashLabel}, max leverage 1x, no borrowing). Order ${orderId || '(no id)'}. The desk sends a Kraken market sell when a stop or target is hit.`;
   await env.DB.prepare(`UPDATE positions SET exchange_order_id = ?, note = ?, updated_at = ? WHERE id = ?`)
-    .bind(order.data?.orderId || null, note, now, pos.id)
+    .bind(orderId, note, now, pos.id)
     .run();
   await addEvent(env, pos.id, 'live_order', { ts: now, qty: pos.qty, message: note });
   await addLiveLog(env, `buy ${pos.pair}`, true, note);
+  return { ok: true, orderId };
 }
 
 export interface LiveExitItem {
