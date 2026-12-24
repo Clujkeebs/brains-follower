@@ -7,6 +7,7 @@ An open-source Telegram signal follower for a **Kraken spot cash account**. It r
 - **One line to add a model, one line to add a channel.** See [Add an AI model](#add-an-ai-model) and [Add a Telegram channel](#add-a-telegram-channel).
 - **Settings you can change without touching code.** Poll interval, position size, risk cap, paper/live switch and per-channel on/off live in `src/config/settings.ts`, environment variables and the dashboard's Settings drawer.
 - **Free AI reviewer (information only).** Each trade signal gets a TAKE / SKIP verdict. The verdict never blocks or triggers a trade. Free models work without a key; add a key to a model line to use a better one.
+- **Message watch (edits and deletes).** Sees when the channel owner edits or deletes a message and shows it on the dashboard: old text, new text, fields changed, time seen, and a `DELETED` badge on the signal card. A delete is confirmed with Telegram before it is flagged. Trades are never changed by it automatically.
 - **Clear status and trade log.** See which channel and which AI model each signal and each trade came from, and whether each channel / model is on, ready or waiting for a key.
 - **Private by default when hosted.** The dashboard can sit behind a secret URL path and a password with an HttpOnly cookie.
 
@@ -43,7 +44,7 @@ Needs Node.js 20 or newer (tested on Node 24).
 
 ```bash
 npm install
-npm test              # 127 unit tests in 10 files
+npm test              # 136 unit tests in 11 files
 npm run typecheck
 npm run build         # builds dist/assets and site/worker.js
 
@@ -189,7 +190,7 @@ How sizing works with the defaults: `notional = free cash ÷ (1 + fee)`, `qty = 
 ### Signal ingestion
 
 - Polls every enabled public channel preview page (`https://t.me/s/<handle>`) on a schedule (default every 45 s) and stores every raw post in D1, deduplicated by `<channel>:<message_id>`.
-- Keeps edits: the raw text of every revision is stored in `post_revisions`.
+- **Message watch (edits, deletes, restores).** Every poll compares the stored post with the preview page. A change in text, images or the reply link is stored as a new revision (`post_revisions`, `posts.revision`, `posts.edited_at`) and logged as `EDITED` in `post_changes` with the old and new text. When a stored post is missing from a fetched page range, the bot asks Telegram's single-post embed page (`https://t.me/<channel>/<id>?embed=1`); only a clear "Post not found" marks it `DELETED` and adds a `DELETED` entry. A post that is hidden from the preview but still exists (for example an album item) is not flagged. A flagged post that shows up again is logged as `RESTORED`. Deleting or editing a post never changes an open position automatically: a pending order is updated to the new levels (as before), an open position stays as it is, and an event notes the edit or delete on the position. The Message watch panel and the Bot status panel show the newest changes and the per-channel counts.
 - Parses each post into: pair, direction (long/short), entry (market/CMP, limit price, or entry range), stop loss, take profit(s), leverage, timestamp.
 - Captures **reply links**. Trade updates posted as replies to the original signal ("Close 50%", "break even") are linked to the open position and offer one-click buttons to apply them. They are never applied automatically.
 - **Images are kept.** Telegram photo/video previews attached to a post (single or album) are stored with the post, shown in the feed and proxied through the worker (`/api/image`, Telegram CDN hosts only). Image-only posts are stored too, but they are not signals and are never traded.
@@ -216,7 +217,8 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 ### Dashboard
 
 - **Rule strip:** Kraken cash account, buys only, max leverage 1x, all free cash per trade (or the chosen position size), AI verdict = information only, free paper cash or Kraken cash.
-- **Bot status panel:** mode, poll interval, position size, risk cap, max leverage, free cash, every channel (ON/OFF, last poll ok/fail, time, signal count) and every AI model (name, provider, model id, key env set/missing, status ACTIVE / READY / NEEDS KEY / COOLDOWN / OFF).
+- **Bot status panel:** mode, poll interval, position size, risk cap, max leverage, free cash, every channel (ON/OFF, last poll ok/fail, time, signal count, deleted and edited message counts) and every AI model (name, provider, model id, key env set/missing, status ACTIVE / READY / NEEDS KEY / COOLDOWN / OFF).
+- **Message watch panel:** newest edits, deletions and restores with channel, message id, time seen, fields changed (`text`, `images`, `reply link`), old and new text excerpts, and a link to the post. Show all / Show fewer toggles the list. Totals per channel.
 - **Trade log:** closed, cancelled and rejected positions with entry → exit, risk, R, PnL, fees, source channel and AI model.
 - **Signals feed:** status pill, parsed levels, confidence bar, issues, AI box (provider, model id, verdict, confidence, reasons, image note), channel tag, raw post, images, reply link.
 - **Open positions:** live mark, PnL, target chips, stop/target progress bar, event list, close 50% / close all / edit SL-TP / cancel, source channel and AI reviewer, link to the source post.
@@ -314,7 +316,7 @@ All routes are under `/api`. When `OWNER_TOKEN` is set, authenticate with the se
 | GET/POST | `/api/cron` or `/api/cron/<CRON_KEY>` | Background sync for external schedulers. Runs a normal (due) sync and position check, records `sync.background`, returns `{ok, result}`. 404 when `CRON_KEY` is unset, 401 for a wrong key. |
 | POST | `/api/login` | `{password, remember?}` → sets the HttpOnly session cookie (180 days when `remember` is true, default). Six wrong tries per IP = 15 minute lock (HTTP 429). |
 | POST | `/api/logout` | Clears the session cookie. |
-| GET | `/api/state` | Full dashboard state: settings, channels (on/off + last poll), signals (with channel, raw post, images, AI review model/provider), positions, trades, events, stats, equity curve, sync status, exchange info, AI status + model list, live log. An unsaved-due sync runs when needed. |
+| GET | `/api/state` | Full dashboard state: settings, channels (on/off, last poll, deleted/edited counts), signals (with channel, raw post, images, deleted flag, AI review model/provider), positions, trades, events, stats, equity curve, sync status, message watch changes, exchange info, AI status + model list, live log. An unsaved-due sync runs when needed. |
 | GET | `/api/image?u=<url>` | Proxies Telegram CDN images (allowlisted https hosts only). Needs auth. |
 | POST | `/api/sync` | Force poll + position check. |
 | POST | `/api/settings` | Update `tp_weights`, `starting_equity`, `fee_pct`, `follow_new`, `poll_interval_sec`, `position_size_pct`, `risk_cap_pct`, `max_leverage` (must be 1), `channels` (`{handle: boolean}`). Never changes mode or live fields. |
@@ -346,31 +348,31 @@ src/worker/auth.ts          session token signing/verification, cookie helpers
 src/worker/ai.ts            AI reviewer entry: runs the model list; re-exports the public helpers
 src/worker/ai/              prompt + checks, review parsing, model status, gemini / kilo / pollinations / openai-compatible
 src/worker/core.ts          public core surface (re-exports src/worker/core/*)
-src/worker/core/            common, cash, sync, follow, live, positions, state
-src/worker/telegram.ts      t.me/s preview HTML parser (text, replies, image URLs), Telegram CDN image fetch
+src/worker/core/            common, cash, sync, watch, follow, live, positions, state
+src/worker/telegram.ts      t.me/s preview HTML parser (text, replies, image URLs), post embed check (message watch), Telegram CDN image fetch
 src/worker/prices.ts        Kraken public pair lookup, ticker + 1m candles, symbol resolution
-src/worker/db.ts            D1 schema + migrations (multi-channel uid keys), mappers, settings
+src/worker/db.ts            D1 schema + migrations (multi-channel uid keys, posts.deleted_at, post_changes), mappers, settings
 src/worker/env.ts           Worker bindings + env var types
 src/worker/exchange/        ExchangeAdapter, KrakenAdapter (cash account), registry
 src/App.tsx                 dashboard shell
-src/components/             BrandMark, LockScreen, EquityChart, PositionCard, TradeRow, SignalCard,
+src/components/             BrandMark, LockScreen, EquityChart, PositionCard, TradeRow, SignalCard, ChangesPanel,
                             SettingsDrawer, BotStatus, shared helpers
-src/styles.css              dashboard styles (dark theme, responsive)
-tests/                      Vitest suites (127 tests, 10 files)
+src/styles.css              dashboard styles: imports src/styles/{shell,market,overlays,watch}.css
+tests/                      Vitest suites (136 tests, 11 files)
 scripts/build-worker.mjs    esbuild Worker bundle + embedded index.html
 runpod/                     optional Runpod Serverless GPU reviewer (not used by the Worker)
 wrangler.local.jsonc        local dev config (local D1, DEV_SIMULATE=1)
 freebuff-site.json          Freebuff Sites deploy manifest
 ```
 
-D1 tables: `posts` (uid = channel:message_id, with `images`), `post_revisions`, `signals` (uid, channel, with `ai_review`), `positions` (with `channel`, `ai_provider`, `ai_model`), `events`, `live_log`, `meta`. Schema creation and old-database migration run automatically on the first request.
+D1 tables: `posts` (uid = channel:message_id, with `images` and `deleted_at`), `post_revisions`, `post_changes` (message watch: edited / deleted / restored), `signals` (uid, channel, with `ai_review`), `positions` (with `channel`, `ai_provider`, `ai_model`), `events`, `live_log`, `meta`. Schema creation and old-database migration run automatically on the first request.
 
 ---
 
 ## Tests
 
 ```bash
-npm test          # 127 tests in 10 files
+npm test          # 136 tests in 11 files
 npm run typecheck
 ```
 
@@ -383,7 +385,8 @@ npm run typecheck
 | `tests/models.test.ts` | 11 | model list: missing-key skip, keyed priority, vision-only, openai-compatible, status list |
 | `tests/config.test.ts` | 13 | channel list + overrides, settings defaults/validation, position size + risk cap sizing |
 | `tests/migration.test.ts` | 1 | old single-channel D1 schema → multi-channel uid migration (Node SQLite) |
-| `tests/telegram.test.ts` | 4 | preview HTML parsing, reply links, image URLs, CDN allowlist |
+| `tests/telegram.test.ts` | 8 | preview HTML parsing, reply links, image URLs, CDN allowlist, post embed page (exists / Post not found) |
+| `tests/watch.test.ts` | 5 | message watch: confirmed deletes, hidden-but-existing posts, older-page sweep and page gaps, edit and restore log, sync integration |
 | `tests/auth.test.ts` | 3 | session token sign/verify/expiry, timing-safe compare, cookie helpers |
 | `tests/sync.test.ts` | 2 | sync lock busy handling, background ping bookkeeping |
 
@@ -414,7 +417,8 @@ Market data comes from Kraken public spot endpoints: `AssetPairs` (pair name, mi
 - The AI verdict is a filter, not a guarantee. Side checks and reward:risk are computed deterministically in code; the AI weighs clarity, context and images.
 - A post that mentions both LONG and SHORT is flagged for review (first direction is shown).
 - Management replies are linked by Telegram reply id. A management post that is not a reply (for example "Close 50% on this too") has no link and only gets a notice; apply it from the position card.
-- If a post that already opened a position is edited, pending orders are updated to the new levels, but **open positions are not changed automatically** (an event notes the edit).
+- If a post that already opened a position is edited, pending orders are updated to the new levels, but **open positions are not changed automatically** (an event notes the edit). A deleted post also leaves every open position and pending order unchanged; the event and the Message watch panel only flag it.
+- **Message watch limits.** It reads only Telegram's public preview and embed pages. It cannot see messages removed before a channel's first sync, and it cannot see an edit or delete that happens and is undone between two polls. On every poll it checks the current preview page; about every 10 minutes it also walks up to 4 older preview pages (roughly the newest 100 posts) and checks missing message ids inside the current preview page. Missing ids are confirmed with the embed page before they are logged, but a non-post channel entry (for example a service message) that has no embed page can also look like a deleted message without text. A post hidden from the preview page but still on Telegram is never flagged.
 - Paper PnL assumes fills at the observed public price with no slippage beyond fees. Real fills can be worse.
 - Kraken cash account rules: short signals are skipped; coins not listed on Kraken (in USD, USDT or USDC) are skipped; a second signal waits when no cash is free. One trade uses the largest single cash balance (USD, USDT or USDC) times the position size.
 - Kraken 1-minute `OHLC` returns the last 720 candles (about 12 hours). Positions are checked every minute while sync runs, so this only matters after a long outage.
