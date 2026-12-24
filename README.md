@@ -43,11 +43,16 @@ local use only.
 
 1. Create a D1 database and set its binding `DB` in a Wrangler config.
 2. Set secrets (never commit them): `OWNER_TOKEN` (dashboard password, required for live),
-   optionally `SECRET_PATH` (secret URL gate), `CRON_KEY` (background sync), Kraken keys.
+   optionally `SECRET_PATH` (secret URL gate), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken keys.
 3. Build and deploy: `npm run build && npx wrangler deploy`.
 4. Background sync: schedule a ping to `/api/cron` with header `x-cron-key: <CRON_KEY>`
    (or `/api/cron/<CRON_KEY>`) from a cron service or a GitHub Actions workflow.
    Without it, signals are only checked while the dashboard tab is open.
+   The included `.github/workflows/background-sync.yml` keeps pinging every minute for about
+   5 h 40 min per run. It needs the repository secrets `SYNC_URL` (the `/api/cron` URL) and
+   `SYNC_KEY` (a key set on the site). GitHub schedules can be late; for a strict one-minute
+   schedule, point a cron service such as cron-job.org at `/api/cron` too. When a second
+   scheduler uses a different key, set that key as `CRON_KEY_2` on the site.
 
 ## Add channels
 
@@ -178,6 +183,7 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | `OWNER_TOKEN` | for live; recommended | Dashboard password; unlocks live writes |
 | `SECRET_PATH` | optional | Only serve the dashboard at `/s/<SECRET_PATH>` |
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
+| `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
 | `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | optional | Kraken live trading |
 | `KRAKEN_BASE_URL`, `EXCHANGE` | optional | Defaults: `https://api.kraken.com`, `kraken` |
 | `CHANNEL` | optional | Comma separated handles seeded on first run |
