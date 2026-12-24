@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { normalizeImageUrl, parsePreviewHtml } from '../src/worker/telegram';
+import { describe, expect, it, vi } from 'vitest';
+import { fetchMessageEmbed, normalizeImageUrl, parseEmbedHtml, parsePreviewHtml } from '../src/worker/telegram';
 
 // Markup mirrors the real t.me/s/brainssignals preview page (reply snippet + own text/caption).
 const HTML = `
@@ -103,5 +103,43 @@ describe('parsePreviewHtml - images', () => {
     expect(normalizeImageUrl('https://cdn4.telesco.pe.evil.example/file/a.jpg')).toBeNull();
     expect(normalizeImageUrl('https://evil.example/file/a.jpg')).toBeNull();
     expect(normalizeImageUrl('not a url')).toBeNull();
+  });
+});
+
+describe('parseEmbedHtml', () => {
+  it('reads an existing post embed', () => {
+    const html = `<div class="tgme_widget_message js-widget_message" data-post="brainssignals/14885"><div class="tgme_widget_message_text js-message_text" dir="auto">long &amp; strong</div></div>`;
+    expect(parseEmbedHtml(html, 14885)).toEqual({ exists: true, text: 'long & strong' });
+  });
+
+  it('detects Telegram Post not found', () => {
+    const html = `<div class="tgme_widget_message text_not_supported_wrap err_message js-widget_message"><div class="tgme_widget_message_error">Post not found</div></div>`;
+    expect(parseEmbedHtml(html, 999999)).toEqual({ exists: false, text: null });
+  });
+
+  it('returns null when the page is not clear', () => {
+    expect(parseEmbedHtml('<html><body>rate limited</body></html>', 5)).toBeNull();
+    expect(parseEmbedHtml('<div data-post="brainssignals/6"></div>', 5)).toBeNull();
+  });
+});
+
+describe('fetchMessageEmbed', () => {
+  it('asks the post embed page with a clean channel handle', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown) => {
+        calls.push(input instanceof URL ? input.toString() : String(input));
+        return new Response('<div class="tgme_widget_message" data-post="brainssignals/7"><div class="tgme_widget_message_text js-message_text">hi</div></div>', { status: 200 });
+      }),
+    );
+    try {
+      const res = await fetchMessageEmbed('@brainssignals', 7);
+      expect(res).toEqual({ exists: true, text: 'hi' });
+      expect(calls).toEqual(['https://t.me/brainssignals/7?embed=1&mode=tme']);
+      await expect(fetchMessageEmbed('brainssignals', 0)).rejects.toThrow('Bad channel or message id');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

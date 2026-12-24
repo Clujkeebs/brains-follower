@@ -194,6 +194,12 @@ describe('single-channel database migration (ensureSchema)', () => {
     const revs = raw.prepare(`SELECT uid, message_id, revision FROM post_revisions`).all() as Array<{ uid: string; message_id: number; revision: number }>;
     expect(revs).toEqual([{ uid: 'brainssignals:101', message_id: 101, revision: 1 }]);
 
+    // Message watch: the posts table gets a deleted_at column and post_changes exists.
+    const migratedCols = raw.prepare(`PRAGMA table_info(posts)`).all() as Array<{ name: string }>;
+    expect(migratedCols.some((c) => c.name === 'deleted_at')).toBe(true);
+    const changeTable = raw.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'post_changes'`).get() as { name: string } | undefined;
+    expect(changeTable?.name).toBe('post_changes');
+
     const posRow = raw.prepare(`SELECT * FROM positions WHERE id = 1`).get() as Record<string, unknown>;
     expect(posRow.channel).toBe('brainssignals');
     expect(posRow.ai_provider).toBeNull();
