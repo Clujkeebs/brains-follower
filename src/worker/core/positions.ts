@@ -24,7 +24,7 @@ export async function checkPositions(env: Env, settings: Settings): Promise<numb
   const errors: string[] = [];
   for (const pos of rows) {
     try {
-      if (pos.status === 'pending') await checkPending(env, pos, ctx, now);
+      if (pos.status === 'pending') await checkPending(env, pos, ctx, now, settings);
       else await checkOpen(env, pos, ctx, settings, now);
       checked++;
     } catch (e) {
@@ -50,7 +50,7 @@ async function refForPosition(env: Env, pos: PositionRow, ctx: PriceContext): Pr
   return ref;
 }
 
-async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: number): Promise<void> {
+async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: number, settings: Settings): Promise<void> {
   const nowIso = new Date(now).toISOString();
   const created = Date.parse(pos.created_at);
   if (Number.isFinite(created) && now - created > PENDING_TTL_MS) {
@@ -67,7 +67,6 @@ async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: 
   if (!ref) return;
   // New entries are always market orders, so a pending position is an old limit order or an order
   // the AI fill rescue kept waiting. The AI decides: fill at market now, wait, or cancel.
-  const settings = await loadSettings(env);
   await rescuePendingEntry(env, settings, pos, ref, ctx, now);
 }
 
