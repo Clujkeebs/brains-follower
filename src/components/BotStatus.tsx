@@ -54,7 +54,7 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
           Telegram channels <span className="count">{enabledCount} on</span>
         </h3>
         {channels.length === 0 ? (
-          <div className="empty">No channels configured. Add one line in src/config/channels.ts.</div>
+          <div className="empty">No channels yet. Open Settings → Channels and add any public Telegram channel.</div>
         ) : (
           <ul className="bot-list">
             {channels.map((c) => (
@@ -120,8 +120,8 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
           </ul>
         )}
         <p className="fine">
-          The AI trader makes the call: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. If no model answers, no trade is taken. Edit the list in{' '}
-          <code>src/config/models.ts</code> (one line per model).
+          The AI trader makes the call: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. If no model answers, no trade is taken. Add any OpenAI-compatible model (hosted or local) in Settings → AI models; the built-in list is in{' '}
+          <code>src/config/models.ts</code>.
           {state.ai.ready ? '' : ` AI trader is not ready right now: ${state.ai.note}`}
         </p>
       </div>

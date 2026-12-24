@@ -316,6 +316,12 @@ export async function loadSettings(env: Env): Promise<Settings> {
     risk_cap_pct: clampNumber(num(stored.risk_cap_pct, DEFAULT_SETTINGS.risk_cap_pct), 0.1, 100),
     // A Kraken spot cash account cannot borrow: 1x is the maximum, always.
     max_leverage: 1,
+    // Desk rules (optional; 0 or empty = off).
+    min_ai_confidence_pct: clampNumber(num(stored.min_ai_confidence_pct, DEFAULT_SETTINGS.min_ai_confidence_pct ?? 0), 0, 100),
+    min_reward_risk: clampNumber(num(stored.min_reward_risk, DEFAULT_SETTINGS.min_reward_risk ?? 0), 0, 100),
+    max_open_positions: Math.round(clampNumber(num(stored.max_open_positions, DEFAULT_SETTINGS.max_open_positions ?? 0), 0, 50)),
+    max_trades_per_day: Math.round(clampNumber(num(stored.max_trades_per_day, DEFAULT_SETTINGS.max_trades_per_day ?? 0), 0, 100)),
+    custom_rules: typeof stored.custom_rules === 'string' ? stored.custom_rules.slice(0, 1000) : '',
     channels,
     live_confirmed_trade_only: !!stored.live_confirmed_trade_only,
     live_confirmed_at: stored.live_confirmed_at ?? null,
