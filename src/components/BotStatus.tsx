@@ -73,13 +73,23 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
                         {c.last_poll_ok === false ? 'Last poll failed' : 'Last poll ok'} {timeAgo(c.last_poll_at, now)} ({fmtTime(c.last_poll_at)})
                       </span>
                       {c.last_poll_new_posts !== null && <span>· {c.last_poll_new_posts} new</span>}
+                      {!!c.last_poll_deleted && <span className="watch-deleted">· {c.last_poll_deleted} deleted in last poll</span>}
                     </>
                   ) : (
                     <span>Waiting for the first poll</span>
                   )}
                   <span>· {c.signal_count} signal{c.signal_count === 1 ? '' : 's'}</span>
                 </div>
+                {(c.deleted_count > 0 || c.edited_count > 0) && (
+                  <div className="bot-item-meta watch-meta">
+                    <span>Message watch:</span>
+                    {c.deleted_count > 0 && <span className="watch-deleted">{c.deleted_count} deleted</span>}
+                    {c.deleted_count > 0 && c.edited_count > 0 ? <span>·</span> : null}
+                    {c.edited_count > 0 && <span className="watch-edited">{c.edited_count} edited</span>}
+                  </div>
+                )}
                 {c.last_poll_error && c.enabled && <div className="bot-item-err">{c.last_poll_error}</div>}
+                {c.last_watch_error && c.enabled && <div className="bot-item-err muted-note">Delete check: {c.last_watch_error}</div>}
               </li>
             ))}
           </ul>

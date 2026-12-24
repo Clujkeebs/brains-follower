@@ -90,6 +90,10 @@ export interface PostRow {
   text: string;
   posted_at: string;
   edited: boolean;
+  edited_at: string | null;
+  /** True when the post was gone from Telegram (confirmed with the embed page). */
+  deleted: boolean;
+  deleted_at: string | null;
   revision: number;
   first_seen_at: string;
   last_seen_at: string;
@@ -97,6 +101,23 @@ export interface PostRow {
   reply_to_message_id: number | null;
   /** Telegram CDN photo/video preview URLs attached to the post. */
   images: string[];
+}
+
+export type PostChangeKind = 'edited' | 'deleted' | 'restored';
+
+/** One change the channel owner made to a message (message watch). */
+export interface PostChange {
+  id: number;
+  channel: string;
+  message_id: number;
+  kind: PostChangeKind;
+  /** Changed parts: 'text', 'images', 'reply'. Empty for a delete or a plain restore. */
+  fields: string[];
+  old_text: string | null;
+  new_text: string | null;
+  old_images: string[];
+  new_images: string[];
+  detected_at: string;
 }
 
 export interface SignalRow {
@@ -285,6 +306,13 @@ export interface ChannelStatus {
   bootstrapped_at: string | null;
   /** Number of stored signals from this channel. */
   signal_count: number;
+  /** Deleted messages seen by the message watch on this channel (all time). */
+  deleted_count: number;
+  /** Edited messages seen by the message watch on this channel (all time). */
+  edited_count: number;
+  last_poll_deleted: number | null;
+  /** Last delete-check problem (Telegram embed page unreachable, etc.). */
+  last_watch_error: string | null;
 }
 
 export interface LiveLogEntry {
@@ -314,5 +342,7 @@ export interface AppState {
   sync: SyncStatus;
   /** Every channel from src/config/channels.ts (plus env channels), with on/off and last poll. */
   channels: ChannelStatus[];
+  /** Recent edits, deletions and restores of channel messages (message watch), newest first. */
+  changes: PostChange[];
   liveLog: LiveLogEntry[];
 }
