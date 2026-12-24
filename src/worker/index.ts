@@ -1,0 +1,346 @@
+import type { Env, ExecutionContext } from './env';
+import {
+  ActionError,
+  applyManagementSignal,
+  approveSignal,
+  buildState,
+  cancelPositionManual,
+  closePositionManual,
+  disableLive,
+  editPositionManual,
+  enableLive,
+  ignoreSignal,
+  ingestSimulatedPosts,
+  resetPaperAccount,
+  runAiReviewForSignal,
+  runBackgroundSync,
+  runSync,
+  updateSettings,
+} from './core';
+import { ensureSchema, getJsonMeta, loadSettings, setMeta } from './db';
+import {
+  SESSION_COOKIE,
+  clearSessionCookie,
+  createSessionToken,
+  parseCookies,
+  sessionCookie,
+  timingSafeEqual,
+  verifySessionToken,
+} from './auth';
+import { fetchTelegramImage, normalizeImageUrl } from './telegram';
+
+// Replaced at build time by scripts/build-worker.mjs with the contents of dist/index.html.
+// The HTML shell is not shipped as a static asset, so the asset layer cannot leak it at /.
+declare const __INDEX_HTML__: string;
+
+const JSON_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+
+function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), { status, headers: { ...JSON_HEADERS, ...extra } });
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (!text) return {};
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  } catch {
+    throw new ActionError('Request body is not valid JSON');
+  }
+}
+
+function isHttps(url: URL): boolean {
+  return url.protocol === 'https:';
+}
+
+/** Accepts the dashboard session cookie or the x-owner-token header (for scripts). */
+async function isAuthed(request: Request, env: Env): Promise<boolean> {
+  const ownerToken = env.OWNER_TOKEN;
+  if (!ownerToken) return true;
+  const header = request.headers.get('x-owner-token') || '';
+  if (header && timingSafeEqual(header, ownerToken)) return true;
+  const cookie = parseCookies(request.headers.get('cookie'))[SESSION_COOKIE];
+  if (cookie && (await verifySessionToken(ownerToken, cookie))) return true;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Password login (sets an HttpOnly session cookie, valid 180 days with "remember me")
+// ---------------------------------------------------------------------------
+
+const LOGIN_MAX_FAILS = 6;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+interface LoginFail {
+  count: number;
+  first: number;
+  until: number;
+}
+
+async function handleLogin(request: Request, env: Env, url: URL): Promise<Response> {
+  const ownerToken = env.OWNER_TOKEN;
+  if (!ownerToken) return json({ ok: true });
+  await ensureSchema(env.DB);
+  const body = await readJson(request);
+  const password = typeof body.password === 'string' ? body.password : '';
+  const remember = body.remember !== false;
+  const ip = request.headers.get('cf-connecting-ip') || 'local';
+  const key = `login_fail:${await sha256Hex(ip)}`;
+  const now = Date.now();
+  const fail = await getJsonMeta<LoginFail>(env, key);
+  if (fail && fail.until > now) {
+    const mins = Math.max(1, Math.ceil((fail.until - now) / 60_000));
+    return json({ error: `Too many wrong passwords. Try again in ${mins} minute${mins === 1 ? '' : 's'}.` }, 429);
+  }
+  if (password && timingSafeEqual(password, ownerToken)) {
+    if (fail) await env.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(key).run();
+    const token = await createSessionToken(ownerToken);
+    return json({ ok: true }, 200, { 'set-cookie': sessionCookie(token, { remember, secure: isHttps(url) }) });
+  }
+  const next: LoginFail = fail && now - fail.first < LOGIN_WINDOW_MS ? { ...fail, count: fail.count + 1 } : { count: 1, first: now, until: 0 };
+  if (next.count >= LOGIN_MAX_FAILS) next.until = now + LOGIN_WINDOW_MS;
+  await setMeta(env, key, JSON.stringify(next));
+  return json({ error: 'Wrong password' }, 401);
+}
+
+// ---------------------------------------------------------------------------
+// Background sync endpoint for external schedulers (GitHub Actions, cron-job.org, Cloudflare cron...)
+// Open only when CRON_KEY is set. Send the key in the x-cron-key header or in the path: /api/cron/<key>.
+// ---------------------------------------------------------------------------
+
+async function handleCron(request: Request, env: Env, path: string): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (method !== 'GET' && method !== 'POST') return json({ error: 'not_found' }, 404);
+  const configured = (env.CRON_KEY || '').trim();
+  if (!configured) return json({ error: 'not_found' }, 404);
+  const fromHeader = request.headers.get('x-cron-key') || '';
+  const fromPath = path.startsWith('/api/cron/') ? path.slice('/api/cron/'.length) : '';
+  const candidate = fromHeader || fromPath;
+  if (!candidate || !timingSafeEqual(candidate, configured)) return json({ error: 'invalid cron key' }, 401);
+  const result = await runBackgroundSync(env);
+  return json({ ok: result.errors.length === 0, result });
+}
+
+// ---------------------------------------------------------------------------
+// Telegram CDN image proxy (keeps the browser away from third-party hotlinks)
+// ---------------------------------------------------------------------------
+
+async function handleImage(url: URL): Promise<Response> {
+  const normalized = normalizeImageUrl(url.searchParams.get('u') || '');
+  if (!normalized) return json({ error: 'Only Telegram CDN image URLs are allowed' }, 400);
+  try {
+    const img = await fetchTelegramImage(normalized, 8 * 1024 * 1024);
+    const body = new Uint8Array(img.bytes.length);
+    body.set(img.bytes);
+    return new Response(body.buffer, {
+      status: 200,
+      headers: {
+        'content-type': img.mime,
+        'content-length': String(img.bytes.length),
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      },
+    });
+  } catch (e) {
+    return json({ error: e instanceof Error ? e.message : 'Image fetch failed' }, 502);
+  }
+}
+
+async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  const path = url.pathname.replace(/\/+$/, '');
+  const method = request.method.toUpperCase();
+  try {
+    if (path === '/api/health' && method === 'GET') return json({ ok: true });
+    if (path === '/api/login' && method === 'POST') return await handleLogin(request, env, url);
+    if (path === '/api/logout' && method === 'POST') return json({ ok: true }, 200, { 'set-cookie': clearSessionCookie(isHttps(url)) });
+    if (path === '/api/cron' || path.startsWith('/api/cron/')) return await handleCron(request, env, path);
+
+    if (!(await isAuthed(request, env))) {
+      return json({ error: 'locked', message: 'Password required' }, 401);
+    }
+
+    await ensureSchema(env.DB);
+
+    if (method === 'GET' && path === '/api/image') return await handleImage(url);
+    if (method === 'GET' && path === '/api/state') {
+      // Self-driving: every state read runs a sync when one is due (30-60s poll interval).
+      await runSync(env);
+      return json(await buildState(env));
+    }
+    if (method !== 'POST') return json({ error: 'not_found' }, 404);
+
+    // Writes in live mode need the password set, because live mode can move real funds.
+    const tokenSet = !!env.OWNER_TOKEN;
+    const settings = await loadSettings(env);
+    if (settings.mode === 'live' && !tokenSet && path !== '/api/live/disable') {
+      return json({ error: 'Live mode writes need the OWNER_TOKEN secret. Disable live mode or set the secret.' }, 403);
+    }
+
+    if (path === '/api/dev/ingest') {
+      // Local test hook only. Not available unless DEV_SIMULATE=1 is set in the environment.
+      if (env.DEV_SIMULATE !== '1') return json({ error: 'not_found' }, 404);
+      const body = await readJson(request);
+      const posts = Array.isArray(body.posts)
+        ? (body.posts as Array<{ messageId: number; text: string; postedAt?: string; replyToMessageId?: number | null; images?: string[] }>)
+        : [];
+      if (posts.length === 0) return json({ error: 'Send {"posts":[{messageId, text, replyToMessageId?, images?}]}' }, 400);
+      const result = await ingestSimulatedPosts(env, posts);
+      return json({ ok: true, result, state: await buildState(env) });
+    }
+    if (path === '/api/sync') {
+      const result = await runSync(env, { force: true });
+      return json({ ok: true, result, state: await buildState(env) });
+    }
+    if (path === '/api/settings') {
+      const body = await readJson(request);
+      await updateSettings(env, body);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/live/enable') {
+      if (!tokenSet) {
+        return json({ error: 'Set the OWNER_TOKEN secret in Sites first. It protects live mode from the public.' }, 403);
+      }
+      const body = await readJson(request);
+      const next = await enableLive(env, body.confirmTradeOnly);
+      ctx.waitUntil(runSync(env, { force: true }).catch(() => undefined));
+      return json({ ok: true, mode: next.mode, state: await buildState(env) });
+    }
+    if (path === '/api/live/disable') {
+      await disableLive(env);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/paper/reset') {
+      const body = await readJson(request);
+      if (body.confirm !== 'RESET') return json({ error: 'Send {"confirm":"RESET"} to reset the paper account' }, 400);
+      if (settings.mode === 'live') return json({ error: 'Switch back to paper mode before resetting the paper account' }, 400);
+      await resetPaperAccount(env);
+      return json({ ok: true, state: await buildState(env) });
+    }
+
+    const aiMatch = path.match(/^\/api\/signals\/(\d+)\/ai-review$/);
+    if (aiMatch) {
+      const review = await runAiReviewForSignal(env, Number(aiMatch[1]));
+      return json({ ok: true, review, state: await buildState(env) });
+    }
+
+    const posMatch = path.match(/^\/api\/positions\/(\d+)\/(close|edit|cancel)$/);
+    if (posMatch) {
+      const id = Number(posMatch[1]);
+      const action = posMatch[2];
+      const body = await readJson(request);
+      if (action === 'close') {
+        await closePositionManual(env, id, Number(body.percent ?? 100), typeof body.reason === 'string' ? body.reason : 'manual');
+      } else if (action === 'edit') {
+        await editPositionManual(env, id, { stopLoss: body.stopLoss, takeProfits: body.takeProfits });
+      } else {
+        await cancelPositionManual(env, id);
+      }
+      return json({ ok: true, state: await buildState(env) });
+    }
+
+    const sigAction = path.match(/^\/api\/signals\/(\d+)\/(follow|ignore|apply)$/);
+    if (sigAction) {
+      const id = Number(sigAction[1]);
+      const body = await readJson(request);
+      if (sigAction[2] === 'follow') await approveSignal(env, id);
+      else if (sigAction[2] === 'ignore') await ignoreSignal(env, id);
+      else await applyManagementSignal(env, id, String(body.action || ''), body.percent);
+      return json({ ok: true, state: await buildState(env) });
+    }
+
+    return json({ error: 'not_found' }, 404);
+  } catch (e) {
+    if (e instanceof ActionError) return json({ error: e.message }, e.status);
+    const msg = e instanceof Error ? e.message : String(e);
+    return json({ error: `Server error: ${msg}` }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Static assets + secret URL gate
+// ---------------------------------------------------------------------------
+
+const HTML_HEADERS: Record<string, string> = {
+  'cache-control': 'no-store',
+  'x-robots-tag': 'noindex, nofollow, noarchive',
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'SAMEORIGIN',
+};
+
+function decoy(): Response {
+  return new Response('Not Found', {
+    status: 404,
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' },
+  });
+}
+
+function serveIndex(head: boolean): Response {
+  const headers = { ...HTML_HEADERS, 'content-type': 'text/html; charset=utf-8' };
+  return new Response(head ? null : __INDEX_HTML__, { status: 200, headers });
+}
+
+async function handleStatic(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return decoy();
+  const head = request.method === 'HEAD';
+
+  // The built JS/CSS files are public; they contain no data or secrets.
+  if (/^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname)) {
+    if (!env.ASSETS) return decoy();
+    const res = await env.ASSETS.fetch(request);
+    // Pass 304 Not Modified through: browsers send If-None-Match on reload and expect 304.
+    return res.ok || res.status === 304 ? res : decoy();
+  }
+
+  const secretPath = (env.SECRET_PATH || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!secretPath) {
+    // Local development without a secret path: serve the dashboard at the root.
+    return serveIndex(head);
+  }
+
+  const gate = `/s/${secretPath}`;
+  if (url.pathname === gate || url.pathname === `${gate}/` || url.pathname === `${gate}/index.html`) {
+    return serveIndex(head);
+  }
+  if (url.pathname === '/' && (await isAuthed(request, env))) {
+    return serveIndex(head);
+  }
+  return decoy();
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      try {
+        return await handleApi(request, env, url, ctx);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        return json({ error: `Server error: ${msg}` }, 500);
+      }
+    }
+    try {
+      return await handleStatic(request, env, url);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return new Response(`Server error: ${msg}`, { status: 500, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    }
+  },
+
+  // Cron trigger (if the host runs one). External schedulers use POST/GET /api/cron instead.
+  async scheduled(_controller: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runBackgroundSync(env).catch(() => undefined));
+  },
+};
