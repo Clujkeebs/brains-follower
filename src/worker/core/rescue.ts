@@ -1,7 +1,9 @@
 // AI fill rescue: what to do when an entry order does not fill.
 //
 // Entries are always market orders (follow.ts). Two cases can still leave an entry unfilled:
-//   1. Live: the Kraken market buy is rejected. The AI picks "retry" or "cancel".
+//   1. Live: Kraken clearly rejected the market buy. The AI picks "retry" or "cancel".
+//      An unclear failure (timeout, network error, bad HTTP reply) is never retried because the
+//      first order may exist; the position is rejected and the owner is told to check Kraken.
 //   2. An old pending order (from before entries became market-only) is still unfilled.
 //      The AI picks "market" (fill now), "wait" (check again later) or "cancel".
 //
@@ -65,7 +67,8 @@ async function askFillAi(env: Env, ctx: FillContext, allowed: FillAction[], fall
 
 function decisionLabel(d: RescueDecision): string {
   if (!d.aiAvailable) return `AI unavailable (${(d.error ?? 'no answer').slice(0, 160)})`;
-  return `${d.action.toUpperCase()} (${Math.round(d.confidence * 100)}% · ${d.provider}${d.model ? ` · ${d.model}` : ''}) — ${d.reason}`;
+  const reason = d.reason.replace(/[.\s]+$/, '');
+  return `${d.action.toUpperCase()} (${Math.round(d.confidence * 100)}% · ${d.provider}${d.model ? ` · ${d.model}` : ''}) — ${reason}`;
 }
 
 async function postTextFor(env: Env, pos: PositionRow): Promise<string> {
@@ -93,6 +96,8 @@ function marketTargets(tps: TakeProfit[], price: number): TakeProfit[] {
 /**
  * A live Kraken market buy failed. Ask the AI whether to retry the market buy or cancel.
  * Ends in an open position (retry filled) or a rejected one; never pretends an order worked.
+ * `rejected` = Kraken clearly refused the first buy (no order exists). When false, the order
+ * state is unknown and the buy is never retried.
  */
 export async function rescueLiveBuyFailure(
   env: Env,
@@ -102,8 +107,20 @@ export async function rescueLiveBuyFailure(
   ctx: PriceContext,
   errorMsg: string,
   nowIso: string,
+  rejected: boolean,
 ): Promise<void> {
   const now = Date.parse(nowIso);
+  if (!rejected) {
+    // Timeout, network error or a bad HTTP reply: Kraken may have accepted the first buy.
+    // Never send a second market buy in that case; reject and tell the owner to check Kraken.
+    const why = `Kraken buy failed: ${errorMsg}. Kraken did not clearly reject the order (network or HTTP error), so the order state is unknown and no second buy was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
+    await addEvent(env, pos.id, 'ai_fill_rescue', {
+      ts: nowIso,
+      message: `AI fill rescue skipped: the Kraken API answer was unclear (${errorMsg.slice(0, 160)}). No retry was sent because the first order may exist.`,
+    });
+    await rejectLivePosition(env, pos, why);
+    return;
+  }
   const price = await ctx.price(ref);
   const fresh = await loadKrakenCash(env, 0);
   const freeCash = fresh.ok ? Number(fresh.cash[ref.quote] ?? 0) : 0;
@@ -132,11 +149,6 @@ export async function rescueLiveBuyFailure(
     'cancel',
   );
   const label = decisionLabel(decision);
-  await setMeta(
-    env,
-    rescueKey(pos.id),
-    JSON.stringify({ waits: 0, nextAt: 0, lastAction: decision.action, lastAt: now, lastReason: decision.reason.slice(0, 200) } satisfies RescueState),
-  );
 
   if (decision.action !== 'retry') {
     await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${label}. Kraken buy failed: ${errorMsg}` });
@@ -196,6 +208,11 @@ export async function rescueLiveBuyFailure(
   const updated = raw ? mapPosition(raw) : { ...pos, entry_price: retryPrice, qty: size.qty, notional: size.notional };
   const retried = await executeLiveEntry(env, updated, ref);
   if (retried.ok) {
+    // The first "opened" event was written before the buy; show the retry price and size on it.
+    const openedMsg = `Entered long ${pos.pair} at market ${retryPrice} with ${round(size.notional, 2)} ${ref.quote} on the AI fill rescue retry (max leverage 1x, no borrowing).`;
+    await env.DB.prepare(`UPDATE events SET message = ?, price = ?, qty = ?, pnl = ? WHERE position_id = ? AND type = 'opened'`)
+      .bind(openedMsg, retryPrice, size.qty, round(-entryFee, 8), pos.id)
+      .run();
     await addEvent(env, pos.id, 'ai_fill_rescue', {
       ts: retryAt,
       price: retryPrice,
@@ -209,11 +226,12 @@ export async function rescueLiveBuyFailure(
     await addLiveLog(env, `rescue ${pos.pair}`, true, `AI fill rescue: ${label}. Retry buy filled at ${retryPrice}.`);
     return;
   }
+  const unknown = retried.rejected ? '' : ' Kraken did not clearly reject this buy either, so check Kraken open orders and trades before trading again.';
   await addEvent(env, pos.id, 'ai_fill_rescue', {
     ts: retryAt,
     message: `AI fill rescue: ${label}. The retry market buy failed again: ${retried.error}`,
   });
-  await rejectLivePosition(env, pos, `Kraken buy failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}`);
+  await rejectLivePosition(env, pos, `Kraken buy failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}.${unknown}`);
   await addLiveLog(env, `rescue ${pos.pair}`, false, `AI fill rescue: ${label}. Retry failed: ${retried.error}`);
 }
 
@@ -276,7 +294,9 @@ export async function rescuePendingEntry(
     await cancelPending(env, pos, nowIso, 'AI fill rescue: no valid market fill at the current price and the wait limit is reached.', 'cancel');
     return;
   }
-  const fallback: FillAction = allowed.includes('wait') ? 'wait' : 'cancel';
+  // Fallback when the AI does not answer: keep waiting while waits are left. Once all waits are
+  // used, fill at market if the order passes the code checks, otherwise cancel.
+  const fallback: FillAction = allowed.includes('wait') ? 'wait' : allowed.includes('market') ? 'market' : 'cancel';
   const planText = plan !== null ? `Limit ${plan} is not filled. ` : '';
   const decision = await askFillAi(
     env,
@@ -301,13 +321,17 @@ export async function rescuePendingEntry(
     fallback,
   );
 
-  if (decision.aiAvailable && decision.action === 'market') {
-    // Read a current price after the AI call, then validate and size the fill again at that price.
+  if (decision.action === 'market') {
+    // AI chose market (or the AI is down after all waits were used and the order is fillable):
+    // read a current price after the AI call, then validate and size the fill again at that price.
+    const unavailableLabel = (tail: string) => `AI unavailable (${(decision.error ?? 'no answer').slice(0, 140)}); wait limit reached, ${tail}`;
+    const marketLabel = decision.aiAvailable ? decisionLabel(decision) : unavailableLabel('market fill applied');
+    const marketFailLabel = decision.aiAvailable ? decisionLabel(decision) : unavailableLabel('no valid market fill');
     const fillPrice = await makePriceContext(env).price(ref);
     if (fillPrice === null || !(fillPrice > 0)) {
       const nextAt = now + FILL_RESCUE_RETRY_MS;
       const nextIso = new Date(nextAt).toISOString();
-      const note = `AI fill rescue: ${decisionLabel(decision)}. No Kraken price right now; order kept, next check at ${nextIso.slice(11, 16)} UTC.`;
+      const note = `AI fill rescue: ${marketFailLabel}. No Kraken price right now; order kept, next check at ${nextIso.slice(11, 16)} UTC.`;
       await setMeta(env, rescueKey(pos.id), JSON.stringify({ waits, nextAt, lastAction: 'wait', lastAt: now, lastReason: 'No Kraken price at fill time' } satisfies RescueState));
       await env.DB.prepare(`UPDATE positions SET note = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`).bind(note.slice(0, 500), nowIso, nowIso, pos.id).run();
       await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: note });
@@ -329,9 +353,10 @@ export async function rescuePendingEntry(
       const why = !fillSize.ok ? fillSize.reason || 'sizing failed' : !fillMinOk ? 'order below the Kraken minimum' : 'stop or targets no longer valid at the market price';
       await addEvent(env, pos.id, 'ai_fill_rescue', {
         ts: nowIso,
-        message: `AI fill rescue: ${decisionLabel(decision)}. A market fill at ${fillPrice} is not valid now (${why}), so the order was cancelled.`,
+        message: `AI fill rescue: ${marketFailLabel}. A market fill at ${fillPrice} is not valid now (${why}), so the order was cancelled.`,
       });
-      await cancelPending(env, pos, nowIso, `AI chose market, but a market fill at ${fillPrice} was not valid: ${why}. Order cancelled.`, 'cancel');
+      const chose = decision.aiAvailable ? 'AI chose market' : 'AI unavailable and the wait limit is reached';
+      await cancelPending(env, pos, nowIso, `${chose}, but a market fill at ${fillPrice} was not valid: ${why}. Order cancelled.`, 'cancel');
       return;
     }
     const alloc = allocateTakeProfits(fillTps.length, settings.tp_weights);
@@ -360,7 +385,7 @@ export async function rescuePendingEntry(
       )
       .run();
     await setMeta(env, rescueKey(pos.id), JSON.stringify({ waits, nextAt: 0, lastAction: 'market', lastAt: now, lastReason: decision.reason.slice(0, 200) } satisfies RescueState));
-    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${decisionLabel(decision)}. Old pending order filled at market ${fillPrice}.` });
+    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${marketLabel}. Old pending order filled at market ${fillPrice}.` });
     await addEvent(env, pos.id, 'filled', { ts: nowIso, price: fillPrice, qty: fillSize.qty, pnl: round(-entryFee, 8), message: `Market ${pos.direction} ${pos.pair} filled at ${fillPrice} via AI fill rescue.` });
     await setSignalNote(env, pos.signal_id, `AI fill rescue: pending position #${pos.id} filled at market ${fillPrice}`);
     return;
@@ -382,7 +407,7 @@ export async function rescuePendingEntry(
     return;
   }
 
-  // cancel (AI decision, or the safe fallback when the AI is unavailable and no wait is allowed)
+  // cancel (AI decision, or the safe fallback when the AI is unavailable and no market fill is allowed)
   const note = decision.aiAvailable
     ? `AI fill rescue: ${decisionLabel(decision)}. Old pending order cancelled.`
     : `AI fill rescue unavailable (${(decision.error ?? 'no answer').slice(0, 140)}). Old pending order cancelled.`;
