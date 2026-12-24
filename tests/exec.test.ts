@@ -476,6 +476,82 @@ describe('AI trade call in followSignal (paper by default)', () => {
     expect(aiCallOf(sigId).mode).toBe('paper');
   });
 
+  it('takes no trade when the price moves past the stop during the two AI passes (fresh re-check price)', async () => {
+    const sigId = seedSignal({ message_id: 171, entry_type: 'limit', entry: 100 });
+    seedPost(171, P);
+    let tickers = 0;
+    let hourlies = 0;
+    const calls = stubFetch((url, body) => {
+      if (isKilo(url)) {
+        return isRecheck(body) ? callReply('execute', 70, 'Still valid at 85.') : callReply('execute', 82, 'Setup holds at 105.');
+      }
+      if (url.hostname === 'api.kraken.com' && url.pathname === '/0/public/Ticker') {
+        tickers++;
+        const p = tickers === 1 ? 105 : 85;
+        return jsonRes({ error: [], result: { XBTUSD: { c: [String(p), '1'] } } });
+      }
+      if (url.hostname === 'api.kraken.com' && url.pathname === '/0/public/OHLC') {
+        hourlies++;
+        return krakenPublic(url, hourlies <= 1 ? 105 : 85);
+      }
+      return krakenPublic(url, 85);
+    });
+
+    await followSignal(env, await loadSettings(env), mapSignal(raw.prepare(`SELECT * FROM signals WHERE id = ?`).get(sigId) as Record<string, unknown>), makePriceContext(env));
+
+    const sig = raw.prepare(`SELECT follow_status, follow_note FROM signals WHERE id = ?`).get(sigId) as { follow_status: string; follow_note: string };
+    expect(sig.follow_status).toBe('skipped_invalid');
+    expect(sig.follow_note).toContain('AI call EXECUTE, but the price moved to 85');
+    expect(sig.follow_note).toContain('stop loss 90 is no longer below the market entry');
+    expect(sig.follow_note).toContain('No trade was taken.');
+    const call = aiCallOf(sigId);
+    expect(call.final).toBe('execute');
+    expect(call.price).toBe(105);
+    expect(call.recheck_price).toBe(85);
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM positions`).get()).toEqual({ n: 0 });
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM events`).get()).toEqual({ n: 0 });
+    // Both prompts use the price of their own pass: 105 at lock, 85 at re-check.
+    const kiloCalls = calls.filter((c) => isKilo(new URL(c.url)));
+    expect(kiloCalls).toHaveLength(2);
+    expect(kiloCalls[0].body).toContain('at the current price 105');
+    expect(kiloCalls[1].body).toContain('at the current price 85');
+    expect(kiloCalls[1].body).toContain('Stop distance from entry: 5.88%');
+    expect(kiloCalls[1].body).toContain('Kraken market facts at price 85');
+  });
+
+  it('opens the paper position at the fresh re-check price, re-sized at that price', async () => {
+    const sigId = seedSignal({ message_id: 181, entry_type: 'limit', entry: 100, stop_loss: 90, take_profits: '[110,120]' });
+    seedPost(181, P);
+    let tickers = 0;
+    stubFetch((url, body) => {
+      if (isKilo(url)) {
+        return isRecheck(body) ? callReply('execute', 74, 'Valid at 102.') : callReply('execute', 80, 'Setup holds at 105.');
+      }
+      if (url.hostname === 'api.kraken.com' && url.pathname === '/0/public/Ticker') {
+        tickers++;
+        const p = tickers === 1 ? 105 : 102;
+        return jsonRes({ error: [], result: { XBTUSD: { c: [String(p), '1'] } } });
+      }
+      return krakenPublic(url, tickers <= 1 ? 105 : 102);
+    });
+
+    await followSignal(env, await loadSettings(env), mapSignal(raw.prepare(`SELECT * FROM signals WHERE id = ?`).get(sigId) as Record<string, unknown>), makePriceContext(env));
+
+    const pos = raw.prepare(`SELECT * FROM positions WHERE signal_id = ?`).get(sigId) as Record<string, unknown>;
+    expect(pos.status).toBe('open');
+    expect(pos.entry_price).toBe(102);
+    expect(pos.current_price).toBe(102);
+    // notional = 50 / 1.0026 = 49.87; qty = 49.87 / 102 = 0.4889 (not the old 0.4749 at 105).
+    expect(Number(pos.notional)).toBeCloseTo(49.87, 2);
+    expect(Number(pos.qty)).toBeCloseTo(0.4889, 4);
+    expect(Number(pos.risk_amount)).toBeCloseTo(0.4889 * 12, 2);
+    const call = aiCallOf(sigId);
+    expect(call.price).toBe(105);
+    expect(call.recheck_price).toBe(102);
+    const ev = raw.prepare(`SELECT message FROM events WHERE position_id = ?`).get(Number(pos.id)) as { message: string };
+    expect(ev.message).toContain('Entered long BTC at market 102');
+  });
+
   it('manual Approve bypasses the AI call and opens the paper trade even when the AI is down', async () => {
     const sigId = seedSignal({ message_id: 161 });
     seedPost(161, P);

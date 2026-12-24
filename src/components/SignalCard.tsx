@@ -66,6 +66,7 @@ export function SignalCard({
   const gateText =
     'The AI trader makes the call on every clean LONG signal: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. EXECUTE buys at market with free cash (all free cash by default, max 1x, no borrowing); SKIP opens nothing. Approve is your manual override.';
   const call = sig.ai_call ?? null;
+  const manualOverride = call !== null && call.final !== 'execute' && sig.follow_status === 'followed';
   return (
     <article className={`sig ${sig.needs_review ? 'review' : ''} ${sig.post?.deleted ? 'deleted' : ''} kind-${sig.kind}`}>
       <div className="sig-parsed">
@@ -137,9 +138,10 @@ export function SignalCard({
               </ul>
             )}
             {call && (
-              <div className={`ai-box ai-call ${call.final === 'execute' ? 'take' : call.lock === null ? 'unavailable' : 'skip'}`}>
+              <div className={`ai-box ai-call ${call.final === 'execute' || manualOverride ? 'take' : call.lock === null ? 'unavailable' : 'skip'}`}>
                 <div className="ai-head">
-                  <span className="ai-badge">AI CALL: {call.final === 'execute' ? 'EXECUTE' : 'SKIP'}</span>
+                  <span className="ai-badge">AI CALL: {manualOverride ? 'SKIP · MANUAL OVERRIDE' : call.final === 'execute' ? 'EXECUTE' : 'SKIP'}</span>
+                  {manualOverride && <span className="ai-conf">position opened by manual Approve</span>}
                   {call.reversed && (
                     <span className="ai-conf">
                       <b>reversed</b> by the re-check
