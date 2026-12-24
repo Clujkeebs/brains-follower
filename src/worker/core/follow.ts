@@ -1,15 +1,21 @@
-// Following: decide whether one parsed signal becomes a position, and size it.
+// Following: decide whether one parsed signal becomes a position, size it, and let the AI make the call.
 //
 // Entry rule: every entry is a market order at the current Kraken price. Paper positions fill
 // at once at that price; live positions send a Kraken market buy for the free cash.
+//
+// AI trade call (core/exec.ts): for every clean LONG signal the AI locks a call (execute / skip)
+// and then re-checks that call with fresh Kraken market facts. The desk applies the final call:
+//   execute -> open the position at market; skip -> no trade (signal status ai_skipped).
+//   No AI answer on either pass -> no trade (signal status ai_unavailable).
+// Manual approval by the owner (Approve & follow, manual = true) is the owner's own call and
+// skips the AI trade call.
 // If a live market buy fails, the AI fill rescue (core/rescue.ts) decides: retry or cancel.
 //
 // Kraken cash account rules (owner rules):
 //  - Buys only: short signals are skipped.
 //  - Cash only: max leverage is 1x (the account cannot borrow). Default position size is 100%
 //    of free cash, so every clean LONG uses all free cash minus the fee.
-//  - The signal review verdict is information only: it never blocks or triggers a trade.
-//    (The separate AI fill rescue only acts when an entry order did not fill.)
+//  - The AI never changes the stop loss, the take profits or the size.
 
 import { allocateTakeProfits, round, sizePosition } from '../../lib/engine';
 import type { Direction, PositionRow, Settings, SignalRow, TakeProfit } from '../../lib/types';
@@ -18,9 +24,16 @@ import { addEvent, mapPosition } from '../db';
 import { getExchange } from '../exchange/registry';
 import type { QuoteCurrency } from '../exchange/types';
 import { loadKrakenCash, paperCash, pickCash } from './cash';
+import { aiCallShort, aiCallSummary, runEntryCall, saveAiCall } from './exec';
 import { executeLiveEntry } from './live';
 import { rescueLiveBuyFailure } from './rescue';
 import type { KrakenQuote, PriceContext } from '../prices';
+
+async function postTextFor(env: Env, sig: SignalRow): Promise<string> {
+  const channel = sig.channel || 'brainssignals';
+  const row = await env.DB.prepare(`SELECT text FROM posts WHERE uid = ?`).bind(`${channel}:${sig.message_id}`).first<{ text: string }>();
+  return row?.text ?? '';
+}
 
 export async function followSignal(env: Env, settings: Settings, sig: SignalRow, ctx: PriceContext, manual = false): Promise<void> {
   const setStatus = async (status: string, note: string | null) => {
@@ -70,7 +83,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       await setStatus('skipped_no_cash', 'No USD, USDT or USDC cash in the Kraken account. No trade was taken.');
       return;
     }
-    // Owner rule: the signal review verdict is information only. Every clean long signal goes to live execution.
+    // Live mode: every clean long signal goes to the AI trade call below, then to Kraken on execute.
   }
   const dup = await env.DB.prepare(
     `SELECT id, status FROM positions WHERE pair = ? AND direction = ? AND ABS(stop_loss - ?) < 0.000000000001 AND status IN ('open', 'pending') AND mode = ?`,
@@ -130,15 +143,53 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     await setStatus('skipped_invalid', 'All take profits are at or below the market entry');
     return;
   }
-  const allocations = allocateTakeProfits(validTpPrices.length, settings.tp_weights);
-  const tps: TakeProfit[] = validTpPrices.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));
 
   const now = new Date().toISOString();
-  const entryFee = size.entryFee;
-  const realized = round(-entryFee, 8);
   const noteParts: string[] = [];
   if (dropped > 0) noteParts.push(`${dropped} take profit(s) at or below the market entry were dropped`);
   if (sig.entry_type && sig.entry_type !== 'market') noteParts.push(`Signal gave a ${sig.entry_type} entry; filled as a market order`);
+
+  // AI trade call (automatic follow): pass 1 locks execute/skip, pass 2 re-checks it with fresh facts.
+  // Manual approval by the owner skips the AI call: the owner's press is the call.
+  let call = null;
+  if (!manual) {
+    const openRows = (
+      await env.DB.prepare(`SELECT pair, entry_price, current_price FROM positions WHERE mode = ? AND status = 'open' ORDER BY id`).bind(mode).all<Record<string, unknown>>()
+    ).results;
+    const openPositions = (openRows ?? []).slice(0, 6).map((r) => {
+      const e = Number(r.entry_price);
+      const c = Number(r.current_price);
+      const pnlPct = Number.isFinite(e) && e > 0 && Number.isFinite(c) && c > 0 ? round(((c - e) / e) * 100, 2) : null;
+      return { pair: String(r.pair), pnlPct };
+    });
+    call = await runEntryCall(env, {
+      sig,
+      postText: await postTextFor(env, sig),
+      mode,
+      settings,
+      ref,
+      price,
+      stopLoss,
+      takeProfits: validTpPrices,
+      droppedTakeProfits: dropped,
+      freeCash: cash,
+      notional: size.notional,
+      qty: size.qty,
+      openPositions,
+    });
+    await saveAiCall(env, sig.id, call);
+    if (call.final !== 'execute') {
+      await setStatus(call.lock === null ? 'ai_unavailable' : 'ai_skipped', aiCallSummary(call));
+      return;
+    }
+    noteParts.push(aiCallShort(call));
+  }
+
+  const allocations = allocateTakeProfits(validTpPrices.length, settings.tp_weights);
+  const tps: TakeProfit[] = validTpPrices.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));
+  const entryFee = size.entryFee;
+  const realized = round(-entryFee, 8);
+  const aiPass = call ? (call.recheck ?? call.lock) : null;
   const res = await env.DB.prepare(
     `INSERT INTO positions (mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, planned_entry, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, filled_at, last_checked_at, ai_provider, ai_model, note, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -171,8 +222,8 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       price,
       now,
       now,
-      sig.ai_review?.provider ?? null,
-      sig.ai_review?.model ?? null,
+      aiPass?.provider ?? sig.ai_review?.provider ?? null,
+      aiPass?.model ?? sig.ai_review?.model ?? null,
       noteParts.length > 0 ? noteParts.join('. ') : null,
       now,
       now,
@@ -181,12 +232,16 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const posId = Number(res.meta?.last_row_id ?? 0);
   const cashLabel = settings.position_size_pct >= 100 ? 'all free cash' : `${settings.position_size_pct}% of free cash`;
   const riskNote = settings.risk_cap_pct < 100 ? `, risk cap ${settings.risk_cap_pct}%` : '';
+  const callLine =
+    call && call.lock && call.recheck
+      ? ` Trader AI: ${call.final === 'execute' ? 'EXECUTE' : 'SKIP'}${call.reversed ? ` (re-check reversed the locked ${call.lock.call})` : `, re-check confirmed (${Math.round(call.recheck.confidence * 100)}%)`}.`
+      : '';
   await addEvent(env, posId, 'opened', {
     ts: now,
     price,
     qty: size.qty,
     pnl: realized,
-    message: `${manual ? 'Manually approved. ' : ''}Entered long ${pair} at market ${price} with ${round(size.notional, 2)} ${mode === 'live' ? ref.quote : 'USD'} (${cashLabel}${riskNote}, max leverage 1x, no borrowing).`,
+    message: `${manual ? 'Manually approved. ' : ''}Entered long ${pair} at market ${price} with ${round(size.notional, 2)} ${mode === 'live' ? ref.quote : 'USD'} (${cashLabel}${riskNote}, max leverage 1x, no borrowing).${callLine}`,
   });
   await setStatus('followed', `${mode === 'live' ? 'Live' : 'Paper'} position #${posId}`);
 
