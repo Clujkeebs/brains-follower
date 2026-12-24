@@ -4,6 +4,7 @@ An open-source Telegram signal follower for a **Kraken spot cash account**. It r
 
 - **Paper mode by default.** No keys, no accounts, no funds moved.
 - **Kraken cash account rules.** Buys only, no shorting, no borrowing. Max leverage is **1x** (1x = the whole cash balance). By default every clean LONG trade uses **all free cash** (USD, USDT or USDC), with the entry fee kept inside the cash.
+- **Market entries only, with an AI fill rescue.** Every entry is a market order at the current Kraken price, also when the post gives a limit or range entry. If an entry order does not fill (a rejected live Kraken market buy, or an old pending order from before this rule), the AI picks the next step: retry, fill at market, wait, or cancel, inside the same cash-only, long-only, 1x rules.
 - **One line to add a model, one line to add a channel.** See [Add an AI model](#add-an-ai-model) and [Add a Telegram channel](#add-a-telegram-channel).
 - **Settings you can change without touching code.** Poll interval, position size, risk cap, paper/live switch and per-channel on/off live in `src/config/settings.ts`, environment variables and the dashboard's Settings drawer.
 - **Free AI reviewer (information only).** Each trade signal gets a TAKE / SKIP verdict. The verdict never blocks or triggers a trade. Free models work without a key; add a key to a model line to use a better one.
@@ -44,7 +45,7 @@ Needs Node.js 20 or newer (tested on Node 24).
 
 ```bash
 npm install
-npm test              # 137 unit tests in 11 files
+npm test              # 145 unit tests in 12 files
 npm run typecheck
 npm run build         # builds dist/assets and site/worker.js
 
@@ -151,7 +152,7 @@ Fields:
 | `keyUrl` | Where to get a key (shown in Settings; optional). |
 | `enabled` | `false` keeps the line but skips it. |
 
-**Missing keys are handled cleanly.** A model with a `keyEnv` that is not set (and no `keyOptional`) is skipped without an error. The Bot status panel shows `NEEDS KEY` for it and `ACTIVE` / `READY` for the models in use. If one model fails (rate limit, region block, bad reply, HTTP error), the next model is tried; if all fail the review is `unavailable` and the error lists each model's reason. **The AI review never blocks or delays a trade.**
+**Missing keys are handled cleanly.** A model with a `keyEnv` that is not set (and no `keyOptional`) is skipped without an error. The Bot status panel shows `NEEDS KEY` for it and `ACTIVE` / `READY` for the models in use. If one model fails (rate limit, region block, bad reply, HTTP error), the next model is tried; if all fail the review is `unavailable` and the error lists each model's reason. **The AI review never blocks or delays a trade.** A separate AI fill rescue (see [Following mode](#following-mode-paper-default)) uses the same model list only when an entry order does not fill.
 
 Built-in providers:
 
@@ -190,7 +191,7 @@ How sizing works with the defaults: `notional = free cash ÷ (1 + fee)`, `qty = 
 ### Signal ingestion
 
 - Polls every enabled public channel preview page (`https://t.me/s/<handle>`) on a schedule (default every 45 s) and stores every raw post in D1, deduplicated by `<channel>:<message_id>`.
-- **Message watch (edits, deletes, restores).** Every poll compares the stored post with the preview page. A change in text, images or the reply link is stored as a new revision (`post_revisions`, `posts.revision`, `posts.edited_at`) and logged as `EDITED` in `post_changes` with the old and new text. When a stored post is missing from a fetched page range, the bot asks Telegram's single-post embed page (`https://t.me/<channel>/<id>?embed=1`); only a clear "Post not found" marks it `DELETED` and adds a `DELETED` entry. A post that is hidden from the preview but still exists (for example an album item) is not flagged. A flagged post that shows up again is logged as `RESTORED`. Deleting or editing a post never changes an open position automatically: a pending order is updated to the new levels (as before), an open position stays as it is, and an event notes the edit or delete on the position. The Message watch panel and the Bot status panel show the newest changes and the per-channel counts.
+- **Message watch (edits, deletes, restores).** Every poll compares the stored post with the preview page. A change in text, images or the reply link is stored as a new revision (`post_revisions`, `posts.revision`, `posts.edited_at`) and logged as `EDITED` in `post_changes` with the old and new text. When a stored post is missing from a fetched page range, the bot asks Telegram's single-post embed page (`https://t.me/<channel>/<id>?embed=1`); only a clear "Post not found" marks it `DELETED` and adds a `DELETED` entry. A post that is hidden from the preview but still exists (for example an album item) is not flagged. A flagged post that shows up again is logged as `RESTORED`. Deleting or editing a post never changes an open position automatically: an old pending order is updated to the new levels (as before), an open position stays as it is, and an event notes the edit or delete on the position. The Message watch panel and the Bot status panel show the newest changes and the per-channel counts.
 - Parses each post into: pair, direction (long/short), entry (market/CMP, limit price, or entry range), stop loss, take profit(s), leverage, timestamp.
 - Captures **reply links**. Trade updates posted as replies to the original signal ("Close 50%", "break even") are linked to the open position and offer one-click buttons to apply them. They are never applied automatically.
 - **Images are kept.** Telegram photo/video previews attached to a post (single or album) are stored with the post, shown in the feed and proxied through the worker (`/api/image`, Telegram CDN hosts only). Image-only posts are stored too, but they are not signals and are never traded.
@@ -203,8 +204,9 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 ### Following mode (paper, default)
 
 - Each new **clean LONG** signal opens a simulated position in a paper cash account worth **$50** by default (Settings → Paper cash). **Short signals are skipped** (`SHORT · SKIPPED`): a cash account can only buy.
-- **Market entries (CMP)** fill at the first Kraken price after the signal is ingested. **Limit entries** wait until price reaches the level, then fill at the market price (equal or better). Limit orders expire after 24 h. Entry ranges fill at the edge nearest the market.
-- **Sizing (cash only):** one trade uses the free paper cash (or `position_size_pct` of it). `notional = cash used ÷ (1 + fee)`, so the entry fee fits inside the cash; `qty = notional ÷ entry`; margin = notional. There is **no leverage**; the leverage written in the signal is ignored. If a position or a pending order ties up the cash, a new signal is labelled `NO FREE CASH` (you can press Approve later when cash is free).
+- **Every entry is a market order.** CMP, limit and range signals all enter at the first Kraken price after the signal is ingested; the worker does not wait for the signal's entry price. Targets at or below the market entry are dropped; if none are left, or the stop is not below the market price, the signal is skipped. The note on the position records that a limit or range entry was filled as a market order.
+- **AI fill rescue.** New entries are market orders, so they fill at once in paper mode and with a Kraken market buy in live mode. If an entry order still does not fill, the AI picks the next step. In live mode, a rejected Kraken market buy gets one AI decision: **retry** (read the price and cash again, size with the same rules, then send the market buy once more) or **cancel** (the position is rejected and flagged `LIVE FAILED`). For an old pending limit order (created before entries became market-only), the AI picks **market** (fill now at the current Kraken price when the stop and at least one target are still valid), **wait** (check again in 15 minutes; at most 3 waits, then only market/cancel are offered) or **cancel**. The AI only picks the action: the worker applies it with the cash-only, long-only, 1x rules, drops targets at or below the market price, and never changes the stop loss. If no AI model answers, a failed live buy is cancelled (the old safe behaviour) and an old pending order stays pending, is checked again after 15 minutes, and expires after 24 hours. Each decision is stored as an `ai fill rescue` event, in the position note and (for live) in the live log.
+- **Sizing (cash only):** one trade uses the free paper cash (or `position_size_pct` of it). `notional = cash used ÷ (1 + fee)`, so the entry fee fits inside the cash; `qty = notional ÷ entry`; margin = notional. There is **no leverage**; the leverage written in the signal is ignored. If an open position or an old pending order ties up the cash, a new signal is labelled `NO FREE CASH` (you can press Approve later when cash is free). New signals never create pending orders.
 - **Kraken listing and minimums:** the pair must be listed on Kraken in USD, USDT or USDC (USD is preferred for paper). Orders below Kraken's minimum size are skipped. Coins not listed on Kraken get `NO PRICE FEED`.
 - **Take profits** are split by allocation weights (default 50 / 30 / rest; 1 TP = 100%).
 - **Hits:** each check walks 1-minute Kraken candles since the last check. If one candle touches both the stop and a target, the **stop is assumed first**. Gaps fill at the candle open. Fee is charged on entry and on every exit (default 0.26% per side, the Kraken spot taker fee).
@@ -226,7 +228,7 @@ The parser handles: `#BTC long cmp Sl 43687 Tp 48379`, one-liners, multi-line po
 
 ### Live status warning
 
-Live mode shows a red **LIVE** badge and a warning banner. New clean LONG signals place real market buys; the desk sends market sells when a stop or target is hit. Short signals, signals with no free cash, and coins not listed on Kraken are skipped. The AI verdict is information only.
+Live mode shows a red **LIVE** badge and a warning banner. New clean LONG signals place real market buys; the desk sends market sells when a stop or target is hit. Short signals, signals with no free cash, and coins not listed on Kraken are skipped. The AI verdict is information only. A rejected market buy is retried once only when the AI fill rescue picks retry; otherwise the position is rejected.
 
 ---
 
@@ -239,7 +241,7 @@ Live mode is implemented in [`src/worker/exchange/`](src/worker/exchange/). **Kr
 - **Exits:** the desk tracks the stop and every take-profit target on 1-minute Kraken candles and sends a Kraken market sell when a level is hit. Each sell is for the quantity recorded for that slice and is never more than the free coin balance, so coins you already held in the account are not sold. Balance lookup uses the exact Kraken asset key from `AssetPairs` (for example `XXBT` for XBT). There is **no exchange-side stop or target order**. If the site or the background sync stops, the sell is delayed until it runs again. A failed sell is queued and retried on the next position check.
 - **Editable levels:** you can change SL/TP on an open live position from the card; the desk uses the new levels for its next sell. Management replies ("close 50%", "break even") can be applied to live positions too.
 - **Manual close** sends a Kraken market sell for the chosen part (50% or 100%).
-- **Enable check:** enabling live mode reads the Kraken balance first. If Kraken rejects the keys, live mode stays off. Every live call is written to `live_log` visible in Settings. A failed live buy rejects the position and is shown in the log.
+- **Enable check:** enabling live mode reads the Kraken balance first. If Kraken rejects the keys, live mode stays off. Every live call is written to `live_log` visible in Settings. A failed live buy goes to the AI fill rescue (retry or cancel); a cancelled buy rejects the position and is shown in the log.
 
 ### How to turn on live mode
 
@@ -260,7 +262,7 @@ To stop, press **Switch to paper** on the red banner or in Settings. Live mode n
 - Sells use the Kraken asset name from `AssetPairs` (for example `XXBT` for XBT) for the balance lookup. A slice below Kraken's minimum order size is refused by Kraken; the error is shown in `live_log` and the sell stays queued.
 - A live trade uses all free cash in the largest cash currency (or the configured position size). If the account holds both USD and USDT, only the larger balance is used for that trade.
 - Exits are app-managed market sells (no resting stop order on Kraken). A stop is executed at the market price when the 1-minute candle check sees it, so gaps and downtime can make the real exit worse than the tracked price. The tracked PnL uses the public Kraken price at the level, with the configured fee.
-- A live buy fills at market when the signal arrives, even when the post gives a limit entry. Paper mode still waits for limit entries.
+- A live buy fills at market when the signal arrives, even when the post gives a limit entry. Paper mode does the same: every entry is a market order. A market buy that Kraken accepts is treated as filled; partial fills are not read back from Kraken. A rejected buy is retried at most once (only when the AI fill rescue picks retry).
 
 ### Adding another exchange
 
@@ -322,7 +324,7 @@ All routes are under `/api`. When `OWNER_TOKEN` is set, authenticate with the se
 | POST | `/api/settings` | Update `tp_weights`, `starting_equity`, `fee_pct`, `follow_new`, `poll_interval_sec`, `position_size_pct`, `risk_cap_pct`, `max_leverage` (must be 1), `channels` (`{handle: boolean}`). Never changes mode or live fields. |
 | POST | `/api/positions/:id/close` | `{percent: 50}` or `{percent: 100}`. |
 | POST | `/api/positions/:id/edit` | `{stopLoss?, takeProfits?: number[]}` (open positions). |
-| POST | `/api/positions/:id/cancel` | Cancel a pending limit order. |
+| POST | `/api/positions/:id/cancel` | Cancel a pending order (old pending orders only; new entries are market orders). |
 | POST | `/api/signals/:id/follow` | Manually approve and follow a flagged / not-followed / no-cash signal (live confirms first in the UI). |
 | POST | `/api/signals/:id/ignore` | Ignore a flagged or AI-skipped signal. |
 | POST | `/api/signals/:id/ai-review` | Run or re-run the AI review for one signal; returns `{ok, review, state}`. |
@@ -346,9 +348,9 @@ src/lib/format.ts           number/date formatting for the UI
 src/worker/index.ts         API router, password login + session cookie, secret URL gate, image proxy, static serving
 src/worker/auth.ts          session token signing/verification, cookie helpers
 src/worker/ai.ts            AI reviewer entry: runs the model list; re-exports the public helpers
-src/worker/ai/              prompt + checks, review parsing, model status, gemini / kilo / pollinations / openai-compatible
+src/worker/ai/              prompt + checks, review parsing, fill rescue prompt/parse, model status, gemini / kilo / pollinations / openai-compatible
 src/worker/core.ts          public core surface (re-exports src/worker/core/*)
-src/worker/core/            common, cash, sync, watch, follow, live, positions, state
+src/worker/core/            common, cash, sync, watch, follow, live, rescue, positions, state
 src/worker/telegram.ts      t.me/s preview HTML parser (text, replies, image URLs), post embed check (message watch), Telegram CDN image fetch
 src/worker/prices.ts        Kraken public pair lookup, ticker + 1m candles, symbol resolution
 src/worker/db.ts            D1 schema + migrations (multi-channel uid keys, posts.deleted_at, post_changes), mappers, settings
@@ -358,7 +360,7 @@ src/App.tsx                 dashboard shell
 src/components/             BrandMark, LockScreen, EquityChart, PositionCard, TradeRow, SignalCard, ChangesPanel,
                             SettingsDrawer, BotStatus, shared helpers
 src/styles.css              dashboard styles: imports src/styles/{shell,market,overlays,watch}.css
-tests/                      Vitest suites (137 tests, 11 files)
+tests/                      Vitest suites (145 tests, 12 files)
 scripts/build-worker.mjs    esbuild Worker bundle + embedded index.html
 runpod/                     optional Runpod Serverless GPU reviewer (not used by the Worker)
 wrangler.local.jsonc        local dev config (local D1, DEV_SIMULATE=1)
@@ -372,7 +374,7 @@ D1 tables: `posts` (uid = channel:message_id, with `images` and `deleted_at`), `
 ## Tests
 
 ```bash
-npm test          # 137 tests in 11 files
+npm test          # 145 tests in 12 files
 npm run typecheck
 ```
 
@@ -389,6 +391,7 @@ npm run typecheck
 | `tests/watch.test.ts` | 6 | message watch: confirmed deletes, hidden-but-existing posts, older-page sweep and page gaps, empty preview page, edit and restore log, sync integration |
 | `tests/auth.test.ts` | 3 | session token sign/verify/expiry, timing-safe compare, cookie helpers |
 | `tests/sync.test.ts` | 2 | sync lock busy handling, background ping bookkeeping |
+| `tests/fill.test.ts` | 8 | market-only entries, AI fill rescue (old pending order: market / wait / cancel; failed live buy: retry / fallback cancel), fill prompt and reply parsing |
 
 ---
 
@@ -413,11 +416,11 @@ Market data comes from Kraken public spot endpoints: `AssetPairs` (pair name, mi
 ## Known limits
 
 - Signals are parsed from the post text. Attached images are shown in the feed and the AI tries to read up to 2 of them. Free vision models can be busy, so reviews often fall back to text only. Image-only posts are never auto-traded.
-- Free AI limits: Kilo's anonymous free models allow about 200 requests per hour per IP (Cloudflare Worker egress IPs are shared) and the free endpoints may log prompts. A gateway 429 sets a backoff; upstream model errors do not stop the next model; two 5xx replies pause Kilo for 60 s. Pollinations allows about one reply per 45 seconds per IP and often refuses Cloudflare regions with 503 or rate-limits shared IPs with 402. Every failure mode ends as `unavailable`; it never blocks a trade. Press **Ask AI again** after the cooldown for a fresh view.
+- Free AI limits: Kilo's anonymous free models allow about 200 requests per hour per IP (Cloudflare Worker egress IPs are shared) and the free endpoints may log prompts. A gateway 429 sets a backoff; upstream model errors do not stop the next model; two 5xx replies pause Kilo for 60 s. Pollinations allows about one reply per 45 seconds per IP and often refuses Cloudflare regions with 503 or rate-limits shared IPs with 402. Every failure mode ends as `unavailable`; it never blocks a trade. Press **Ask AI again** after the cooldown for a fresh view. The AI fill rescue uses the same model list (text models only). When no model answers, the safe fallback is used: a failed live buy is cancelled and an old pending order stays pending (checked again after 15 minutes, expiry after 24 hours).
 - The AI verdict is a filter, not a guarantee. Side checks and reward:risk are computed deterministically in code; the AI weighs clarity, context and images.
 - A post that mentions both LONG and SHORT is flagged for review (first direction is shown).
 - Management replies are linked by Telegram reply id. A management post that is not a reply (for example "Close 50% on this too") has no link and only gets a notice; apply it from the position card.
-- If a post that already opened a position is edited, pending orders are updated to the new levels, but **open positions are not changed automatically** (an event notes the edit). A deleted post also leaves every open position and pending order unchanged; the event and the Message watch panel only flag it.
+- If a post that already opened a position is edited, old pending orders are updated to the new levels, but **open positions are not changed automatically** (an event notes the edit). A deleted post also leaves every open position and old pending order unchanged; the event and the Message watch panel only flag it.
 - **Message watch limits.** It reads only Telegram's public preview and embed pages. Messages removed before a channel's first sync have no saved text; the gap scan can still flag their ids inside the current preview page, without text. It cannot see an edit or delete that happens and is undone between two polls. On every poll it checks the current preview page; about every 10 minutes it also walks up to 4 older preview pages (roughly the newest 100 posts) and checks missing message ids inside the current preview page. Missing ids are confirmed with the embed page before they are logged, but a non-post channel entry (for example a service message) that has no embed page can also look like a deleted message without text. A post hidden from the preview page but still on Telegram is never flagged. A sweep that cannot read an older page tries again after 2 minutes; each sync stops its embed checks after 12 checks or 20 seconds.
 - Paper PnL assumes fills at the observed public price with no slippage beyond fees. Real fills can be worse.
 - Kraken cash account rules: short signals are skipped; coins not listed on Kraken (in USD, USDT or USDC) are skipped; a second signal waits when no cash is free. One trade uses the largest single cash balance (USD, USDT or USDC) times the position size.
