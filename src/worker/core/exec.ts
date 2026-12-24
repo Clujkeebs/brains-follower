@@ -30,11 +30,11 @@ export interface EntryCallInput {
   openPositions: Array<{ pair: string; pnlPct: number | null }>;
 }
 
-function briefBase(input: EntryCallInput, market: ExecBrief['market']): ExecBrief {
-  const risk = Math.abs(input.price - input.stopLoss);
-  const firstTp = input.takeProfits.length > 0 ? input.takeProfits[0] : null;
-  const stopPct = input.price > 0 && risk > 0 ? round((risk / input.price) * 100, 3) : 0;
-  const firstTargetPct = firstTp !== null && input.price > 0 ? round((Math.abs(firstTp - input.price) / input.price) * 100, 3) : 0;
+function briefBase(input: EntryCallInput, price: number, takeProfits: number[], dropped: number, market: ExecBrief['market']): ExecBrief {
+  const risk = Math.abs(price - input.stopLoss);
+  const firstTp = takeProfits.length > 0 ? takeProfits[0] : null;
+  const stopPct = price > 0 && risk > 0 ? round((risk / price) * 100, 3) : 0;
+  const firstTargetPct = firstTp !== null && price > 0 ? round((Math.abs(firstTp - price) / price) * 100, 3) : 0;
   const r = input.sig.ai_review;
   return {
     postText: input.postText,
@@ -44,8 +44,8 @@ function briefBase(input: EntryCallInput, market: ExecBrief['market']): ExecBrie
     signalEntryType: input.sig.entry_type,
     signalEntry: input.sig.entry,
     stopLoss: input.stopLoss,
-    takeProfits: input.takeProfits,
-    droppedTakeProfits: input.droppedTakeProfits,
+    takeProfits,
+    droppedTakeProfits: dropped,
     stopPct,
     firstTargetPct,
     rewardRisk: stopPct > 0 ? round(firstTargetPct / stopPct, 2) : null,
@@ -53,7 +53,7 @@ function briefBase(input: EntryCallInput, market: ExecBrief['market']): ExecBrie
     feePct: input.settings.fee_pct,
     freeCash: input.freeCash,
     orderNotional: input.notional,
-    orderQty: input.qty,
+    orderQty: price > 0 ? round(input.notional / price, 8) : input.qty,
     openPositions: input.openPositions,
     review: r ? { verdict: r.verdict, confidence: r.confidence, summary: r.summary, reasons: r.reasons, imageRead: r.image_read } : null,
     market,
@@ -80,7 +80,7 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
 
   // Lock pass: hourly market facts at the entry price used for sizing.
   const lockHourly = await makePriceContext(env).hourly(input.ref, 30);
-  const lockBrief = briefBase(input, summarizeMarket(lockHourly, input.price));
+  const lockBrief = briefBase(input, input.price, input.takeProfits, input.droppedTakeProfits, summarizeMarket(lockHourly, input.price));
   const first = await completeWithAi(env, buildExecPrompt(lockBrief));
   if (!first.ok) return { ...base, error: first.error || 'No AI model is configured' };
   const locked = parseTradeCall(first.text);
@@ -88,10 +88,17 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
   const lock: AiCallPass = { call: locked.call, confidence: locked.confidence, reason: locked.reason, provider: first.provider, model: first.model };
 
   // Re-check pass: fresh price and fresh hourly facts, then the AI judges its own locked call.
+  // No fresh price = no re-check (and so no trade): the AI must judge the price it will be executed at.
   const reCtx = makePriceContext(env);
   const freshPrice = await reCtx.price(input.ref);
+  if (freshPrice === null || !(freshPrice > 0)) {
+    return { ...base, lock, error: 'AI re-check unavailable: fresh Kraken price unavailable' };
+  }
   const freshHourly = await reCtx.hourly(input.ref, 30);
-  const reBrief = briefBase(input, summarizeMarket(freshHourly, freshPrice ?? input.price));
+  // Every fact in the re-check brief is recomputed at the fresh price, which becomes the entry price.
+  const movedTps = input.takeProfits.filter((tp) => tp > freshPrice);
+  const movedDropped = input.droppedTakeProfits + (input.takeProfits.length - movedTps.length);
+  const reBrief = briefBase(input, freshPrice, movedTps, movedDropped, summarizeMarket(freshHourly, freshPrice));
   const second = await completeWithAi(env, buildRecheckPrompt(reBrief, locked));
   if (!second.ok) return { ...base, lock, recheck_price: freshPrice, error: `AI re-check unavailable: ${second.error || 'No answer'}` };
   const checked = parseTradeCall(second.text);

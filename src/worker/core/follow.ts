@@ -100,11 +100,12 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     await setStatus('skipped_no_price', `No Kraken ${liveCash?.quote ?? 'USD/USDT/USDC'} market found for ${pair}. No trade was taken.`);
     return;
   }
-  const price = await ctx.price(ref);
-  if (price === null || !(price > 0)) {
+  const firstPrice = await ctx.price(ref);
+  if (firstPrice === null || !(firstPrice > 0)) {
     await setStatus('skipped_no_price', `Kraken price unavailable for ${ref.symbol} right now. Try again with Sync now.`);
     return;
   }
+  let price: number = firstPrice;
 
   // Every entry is a market order at the current Kraken price: limit and range signals fill now too.
   const cash = mode === 'live' && liveCash ? liveCash.amount : await paperCash(env, settings);
@@ -115,7 +116,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     );
     return;
   }
-  const size = sizePosition({
+  let size = sizePosition({
     cash,
     entryPrice: price,
     stopLoss,
@@ -137,17 +138,14 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   }
 
   // Keep only targets on the correct side of the market entry.
-  const validTpPrices = sig.take_profits.filter((tp) => (direction === 'long' ? tp > price : tp < price));
-  const dropped = sig.take_profits.length - validTpPrices.length;
+  let validTpPrices = sig.take_profits.filter((tp) => (direction === 'long' ? tp > price : tp < price));
+  let dropped = sig.take_profits.length - validTpPrices.length;
   if (validTpPrices.length === 0) {
     await setStatus('skipped_invalid', 'All take profits are at or below the market entry');
     return;
   }
 
   const now = new Date().toISOString();
-  const noteParts: string[] = [];
-  if (dropped > 0) noteParts.push(`${dropped} take profit(s) at or below the market entry were dropped`);
-  if (sig.entry_type && sig.entry_type !== 'market') noteParts.push(`Signal gave a ${sig.entry_type} entry; filled as a market order`);
 
   // AI trade call (automatic follow): pass 1 locks execute/skip, pass 2 re-checks it with fresh facts.
   // Manual approval by the owner skips the AI call: the owner's press is the call.
@@ -182,8 +180,52 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       await setStatus(call.lock === null ? 'ai_unavailable' : 'ai_skipped', aiCallSummary(call));
       return;
     }
-    noteParts.push(aiCallShort(call));
+    // The re-check answered EXECUTE at the fresh price it saw. Execute at that price, not the
+    // pre-AI price: run every code check again at it, and take no trade if any check fails.
+    const execPrice = call.recheck_price;
+    if (execPrice === null || !(execPrice > 0)) {
+      await setStatus('skipped_invalid', 'AI call EXECUTE, but the fresh price for the re-check was missing. No trade was taken.');
+      return;
+    }
+    if (!(stopLoss < execPrice)) {
+      await setStatus(
+        'skipped_invalid',
+        `AI call EXECUTE, but the price moved to ${execPrice} during the call and the stop loss ${stopLoss} is no longer below the market entry. No trade was taken.`,
+      );
+      return;
+    }
+    const movedTps = sig.take_profits.filter((tp) => tp > execPrice);
+    if (movedTps.length === 0) {
+      await setStatus('skipped_invalid', `AI call EXECUTE, but the price moved to ${execPrice} during the call and no take profit is above it. No trade was taken.`);
+      return;
+    }
+    const execSize = sizePosition({
+      cash,
+      entryPrice: execPrice,
+      stopLoss,
+      direction,
+      feePct: settings.fee_pct,
+      positionSizePct: settings.position_size_pct,
+      riskCapPct: settings.risk_cap_pct,
+    });
+    if (!execSize.ok) {
+      await setStatus('skipped_invalid', `AI call EXECUTE, but sizing failed at the new price ${execPrice}: ${execSize.reason || 'sizing failed'}. No trade was taken.`);
+      return;
+    }
+    if ((ref.costmin > 0 && execSize.notional < ref.costmin) || (ref.ordermin > 0 && execSize.qty < ref.ordermin)) {
+      await setStatus('skipped_invalid', `AI call EXECUTE, but at the new price ${execPrice} the order is below the Kraken minimum. No trade was taken.`);
+      return;
+    }
+    price = execPrice;
+    size = execSize;
+    validTpPrices = movedTps;
+    dropped = sig.take_profits.length - movedTps.length;
   }
+
+  const noteParts: string[] = [];
+  if (dropped > 0) noteParts.push(`${dropped} take profit(s) at or below the market entry were dropped`);
+  if (sig.entry_type && sig.entry_type !== 'market') noteParts.push(`Signal gave a ${sig.entry_type} entry; filled as a market order`);
+  if (call) noteParts.push(aiCallShort(call));
 
   const allocations = allocateTakeProfits(validTpPrices.length, settings.tp_weights);
   const tps: TakeProfit[] = validTpPrices.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));

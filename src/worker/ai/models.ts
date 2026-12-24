@@ -154,7 +154,7 @@ function baseStatus(env: Env, problems: KeylessAiProblems, active: ActiveModel |
     model: kiloModel(env),
     vision: false,
     ready: false,
-    note: `No free AI reviewer is available right now (${kiloDown}; ${pollDown}). Wait for the limit to reset, or add a free KILO_API_KEY (app.kilo.ai/profile) or GEMINI_API_KEY (Google AI Studio, aistudio.google.com/app/apikey) in Sites → Secrets, then deploy again. Trades do not wait for the AI, so this does not block anything.`,
+    note: `No free AI reviewer is available right now (${kiloDown}; ${pollDown}). Wait for the limit to reset, or add a free KILO_API_KEY (app.kilo.ai/profile) or GEMINI_API_KEY (Google AI Studio, aistudio.google.com/app/apikey) in Sites → Secrets, then deploy again. Automatic entries need an AI call: no model means no trade. Manual Approve still works.`,
   };
 }
 
