@@ -1,0 +1,309 @@
+// Settings updates, paper reset, AI re-review and the dashboard state builder.
+
+import { buildEquityCurve, computeStats, feeFor, pnlForQty, round } from '../../lib/engine';
+import type { AiReview, AppState, ChannelStatus, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
+import type { Env } from '../env';
+import { SETTING_LIMITS } from '../../config/settings';
+import { effectiveChannels, sanitizeHandle } from '../../config/channels';
+import { getAiStatus, reviewSignalPost, type KeylessAiProblems } from '../ai';
+import {
+  ensureSchema,
+  getJsonMeta,
+  getMeta,
+  loadSettings,
+  mapEvent,
+  mapLog,
+  mapPosition,
+  mapPost,
+  mapSignal,
+  safeJson,
+  saveSettings,
+} from '../db';
+import { getExchangeInfo } from '../exchange/registry';
+import { loadKrakenCash, paperCash, totalCash } from './cash';
+import { ActionError } from './common';
+import { pollIntervalMs } from './sync';
+
+/** Run (or re-run) the AI review for one signal. The verdict is saved for display only. */
+export async function runAiReviewForSignal(env: Env, signalId: number): Promise<AiReview> {
+  await ensureSchema(env.DB);
+  const raw = await env.DB.prepare(`SELECT s.*, p.text AS post_text, p.images AS post_images FROM signals s JOIN posts p ON p.uid = s.uid WHERE s.id = ?`)
+    .bind(signalId)
+    .first<Record<string, unknown>>();
+  if (!raw) throw new ActionError('Signal not found', 404);
+  const sig = mapSignal(raw);
+  if (sig.kind !== 'signal') throw new ActionError('Only trade signals can be reviewed by AI');
+  const review = await reviewSignalPost(env, sig, {
+    text: String(raw.post_text ?? ''),
+    images: safeJson<string[]>(raw.post_images as string | null, []),
+  });
+  await env.DB.prepare(`UPDATE signals SET ai_review = ? WHERE id = ?`).bind(JSON.stringify(review), sig.id).run();
+  return review;
+}
+
+/**
+ * Save bot settings. Accepts tp_weights, starting_equity, fee_pct, follow_new,
+ * poll_interval_sec, position_size_pct, risk_cap_pct, max_leverage and channels.
+ * `mode` and the live fields never change here (live has its own confirm endpoint).
+ */
+export async function updateSettings(env: Env, patch: Record<string, unknown>): Promise<Settings> {
+  const current = await loadSettings(env);
+  const next: Settings = { ...current, channels: { ...current.channels } };
+  if (patch.tp_weights !== undefined) {
+    const arr = (Array.isArray(patch.tp_weights) ? patch.tp_weights : []).map((x) => Number(x));
+    if (arr.length < SETTING_LIMITS.tp_weights.minCount || arr.length > SETTING_LIMITS.tp_weights.maxCount || arr.some((x) => !Number.isFinite(x) || x <= 0 || x >= 100)) {
+      throw new ActionError('TP split needs 1 to 4 positive numbers below 100, e.g. 50, 30');
+    }
+    const sum = arr.reduce((a, b) => a + b, 0);
+    if (sum >= 100) throw new ActionError('TP split weights must add up to less than 100 (the last target takes the rest)');
+    next.tp_weights = arr.map((x) => round(x, 3));
+  }
+  if (patch.starting_equity !== undefined) {
+    const v = Number(patch.starting_equity);
+    const { min, max } = SETTING_LIMITS.starting_equity;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Paper cash must be between ${min} and ${max.toLocaleString('en-US')}`);
+    next.starting_equity = round(v, 4);
+  }
+  if (patch.fee_pct !== undefined) {
+    const v = Number(patch.fee_pct);
+    const { min, max } = SETTING_LIMITS.fee_pct;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError('Fee per side must be between 0% and 1%');
+    next.fee_pct = round(v, 4);
+  }
+  if (patch.follow_new !== undefined) next.follow_new = !!patch.follow_new;
+  if (patch.poll_interval_sec !== undefined) {
+    const v = Number(patch.poll_interval_sec);
+    const { min, max } = SETTING_LIMITS.poll_interval_sec;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Poll interval must be between ${min} and ${max} seconds`);
+    next.poll_interval_sec = Math.round(v);
+  }
+  if (patch.position_size_pct !== undefined) {
+    const v = Number(patch.position_size_pct);
+    const { min, max } = SETTING_LIMITS.position_size_pct;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Position size must be between ${min}% and ${max}% of free cash`);
+    next.position_size_pct = round(v, 2);
+  }
+  if (patch.risk_cap_pct !== undefined) {
+    const v = Number(patch.risk_cap_pct);
+    const { min, max } = SETTING_LIMITS.risk_cap_pct;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Risk cap must be between ${min}% and ${max}% of free cash`);
+    next.risk_cap_pct = round(v, 2);
+  }
+  if (patch.max_leverage !== undefined) {
+    if (Number(patch.max_leverage) !== 1) throw new ActionError('Max leverage is fixed at 1x: a Kraken spot cash account cannot borrow');
+    next.max_leverage = 1;
+  }
+  if (patch.channels !== undefined) {
+    if (!patch.channels || typeof patch.channels !== 'object' || Array.isArray(patch.channels)) {
+      throw new ActionError('channels must be an object like {"brainssignals": true}');
+    }
+    const known = effectiveChannels(env.CHANNEL, current.channels);
+    const merged: Record<string, boolean> = { ...current.channels };
+    for (const [rawHandle, on] of Object.entries(patch.channels as Record<string, unknown>)) {
+      const handle = sanitizeHandle(rawHandle);
+      const match = known.find((c) => c.handle.toLowerCase() === handle.toLowerCase());
+      if (!match) throw new ActionError(`Unknown channel: ${rawHandle}. Add it in src/config/channels.ts first.`);
+      if (typeof on !== 'boolean') throw new ActionError(`Channel ${match.handle} needs true or false`);
+      merged[match.handle] = on;
+    }
+    next.channels = merged;
+  }
+  // mode and live fields are never changed here. Legacy keys are ignored and dropped on save.
+  return saveSettings(env, next);
+}
+
+/** Delete paper positions, trades and events. Signals and settings are kept. */
+export async function resetPaperAccount(env: Env): Promise<void> {
+  await ensureSchema(env.DB);
+  const ids = (await env.DB.prepare(`SELECT id FROM positions WHERE mode = 'paper'`).all<{ id: number }>()).results.map((r) => r.id);
+  if (ids.length === 0) return;
+  await env.DB.prepare(`UPDATE signals SET follow_status = 'reset', follow_note = 'Paper account was reset by the owner' WHERE id IN (SELECT signal_id FROM positions WHERE mode = 'paper' AND signal_id IS NOT NULL)`).run();
+  await env.DB.prepare(`DELETE FROM events WHERE position_id IN (SELECT id FROM positions WHERE mode = 'paper')`).run();
+  await env.DB.prepare(`DELETE FROM positions WHERE mode = 'paper'`).run();
+  await env.DB.prepare(`UPDATE signals SET follow_status = 'reset', follow_note = 'Paper account was reset by the owner' WHERE follow_status IN ('followed', 'skipped_duplicate') AND follow_note LIKE '%paper position%'`).run();
+}
+
+// ---------------------------------------------------------------------------
+// State for the dashboard
+// ---------------------------------------------------------------------------
+
+export async function buildState(env: Env): Promise<AppState> {
+  await ensureSchema(env.DB);
+  const now = new Date().toISOString();
+  const settings = await loadSettings(env);
+  const mode = settings.mode;
+
+  const signalRows = (
+    await env.DB.prepare(
+      `SELECT s.*, p.channel AS post_channel, p.text AS post_text, p.posted_at AS post_posted_at, p.url AS post_url, p.revision AS post_revision, p.edited_at AS post_edited_at, p.first_seen_at AS post_first_seen_at, p.last_seen_at AS post_last_seen_at, p.reply_to_message_id AS post_reply_to, p.images AS post_images
+       FROM signals s JOIN posts p ON p.uid = s.uid ORDER BY p.posted_at DESC, s.id DESC LIMIT 80`,
+    ).all<Record<string, unknown>>()
+  ).results;
+  const signals: SignalRow[] = signalRows.map((r) => {
+    const sig = mapSignal(r);
+    const post: PostRow = mapPost({
+      message_id: r.message_id,
+      channel: r.post_channel ?? r.channel ?? 'brainssignals',
+      text: r.post_text,
+      posted_at: r.post_posted_at,
+      edited_at: r.post_edited_at,
+      revision: r.post_revision,
+      first_seen_at: r.post_first_seen_at,
+      last_seen_at: r.post_last_seen_at,
+      url: r.post_url,
+      reply_to_message_id: r.post_reply_to ?? null,
+      images: r.post_images ?? null,
+    });
+    sig.post = post;
+    return sig;
+  });
+
+  const allModePositions = (await env.DB.prepare(`SELECT * FROM positions WHERE mode = ? ORDER BY id DESC`).bind(mode).all<Record<string, unknown>>()).results.map(mapPosition);
+  const openPositions = allModePositions.filter((p) => p.status === 'open' || p.status === 'pending');
+  const trades = allModePositions
+    .filter((p) => p.status !== 'open' && p.status !== 'pending')
+    .sort((a, b) => {
+      const ta = a.closed_at ?? a.updated_at;
+      const tb = b.closed_at ?? b.updated_at;
+      return ta < tb ? 1 : ta > tb ? -1 : 0;
+    });
+
+  const baseStats = computeStats(
+    allModePositions.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
+    settings.starting_equity,
+  );
+  let unrealized = 0;
+  for (const p of openPositions) {
+    if (p.status === 'open' && p.entry_price !== null && p.current_price !== null) {
+      unrealized += pnlForQty(p.direction, p.entry_price, p.current_price, p.qty) - feeFor(p.current_price * p.qty, settings.fee_pct);
+    }
+  }
+  const stats = {
+    ...baseStats,
+    unrealizedPnl: round(unrealized, 4),
+    openCount: openPositions.filter((p) => p.status === 'open').length,
+    pendingCount: openPositions.filter((p) => p.status === 'pending').length,
+  };
+  const equityCurve = buildEquityCurve(
+    allModePositions.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
+    settings.starting_equity,
+  );
+
+  const eventRows = (
+    await env.DB.prepare(
+      `SELECT * FROM events WHERE position_id IN (SELECT id FROM positions WHERE mode = ? ORDER BY id DESC LIMIT 150) ORDER BY id DESC LIMIT 600`,
+    )
+      .bind(mode)
+      .all<Record<string, unknown>>()
+  ).results.map(mapEvent);
+  const events: Record<number, typeof eventRows> = {};
+  for (const ev of eventRows) {
+    const list = (events[ev.position_id] ??= []);
+    if (list.length < 10) list.push(ev);
+  }
+  for (const k of Object.keys(events)) events[Number(k)].reverse();
+
+  const logRows = (await env.DB.prepare(`SELECT * FROM live_log ORDER BY id DESC LIMIT 12`).all<Record<string, unknown>>()).results.map(mapLog);
+
+  // Channels: config list + env channels, with saved on/off overrides and last poll status.
+  const configured = effectiveChannels(env.CHANNEL, settings.channels);
+  const signalCounts = (await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM signals GROUP BY channel`).all<{ channel: string; n: number }>()).results;
+  const channels: ChannelStatus[] = [];
+  for (const ch of configured) {
+    const poll = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number }>(env, `channel_poll:${ch.handle}`);
+    channels.push({
+      handle: ch.handle,
+      name: ch.name,
+      enabled: ch.enabled,
+      last_poll_at: poll?.at ? new Date(poll.at).toISOString() : null,
+      last_poll_ok: poll ? !!poll.ok : null,
+      last_poll_error: poll?.error || null,
+      last_poll_new_posts: poll ? Number(poll.newPosts ?? 0) : null,
+      bootstrapped_at: await getMeta(env, `bootstrapped_at:${ch.handle}`),
+      signal_count: Number(signalCounts.find((r) => r.channel === ch.handle)?.n ?? 0),
+    });
+  }
+  const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? 'brainssignals';
+
+  // New single-row poll result first; fall back to the older separate keys on a database that has not polled since the upgrade.
+  const pollResult = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number }>(env, 'last_poll_result');
+  const legacyPoll = pollResult ? null : await getJsonMeta<{ at: number }>(env, 'last_poll');
+  const lastPollAtMs = pollResult?.at ?? legacyPoll?.at ?? null;
+  const legacyOk = pollResult ? null : await getMeta(env, 'last_poll_ok');
+  const lastPositionCheckError = (await getMeta(env, 'last_position_check_error')) || null;
+  const cronResult = await getJsonMeta<{ at: number; ok: boolean; newPosts: number; errors: string[] }>(env, 'last_cron');
+  const sync: SyncStatus = {
+    last_poll_at: lastPollAtMs ? new Date(lastPollAtMs).toISOString() : null,
+    last_poll_ok: pollResult ? !!pollResult.ok : legacyOk === null ? null : legacyOk === '1',
+    last_poll_error: pollResult ? pollResult.error || null : (await getMeta(env, 'last_poll_error')) || null,
+    last_poll_new_posts: pollResult ? Number(pollResult.newPosts ?? 0) : Number((await getMeta(env, 'last_poll_new_posts')) ?? 0),
+    last_position_check_at: await getMeta(env, 'last_position_check_at'),
+    last_position_check_error: lastPositionCheckError,
+    poll_interval_sec: Math.round(pollIntervalMs(env, settings) / 1000),
+    price_source: 'Kraken public cash market (spot)',
+    channel: primaryHandle,
+    bootstrapped_at: (channels.find((c) => c.handle === primaryHandle)?.bootstrapped_at ?? null) || (await getMeta(env, 'bootstrapped_at')),
+    background: {
+      configured: !!(env.CRON_KEY && env.CRON_KEY.trim()),
+      last_ping_at: cronResult?.at ? new Date(cronResult.at).toISOString() : null,
+      last_ok: cronResult ? !!cronResult.ok : null,
+      last_new_posts: cronResult && typeof cronResult.newPosts === 'number' ? cronResult.newPosts : null,
+      last_error: cronResult?.errors && cronResult.errors.length > 0 ? cronResult.errors.join(' | ').slice(0, 300) : null,
+    },
+  };
+
+  const freePaperCash = await paperCash(env, settings);
+
+  let exchange = getExchangeInfo(env);
+  if (exchange.configured) {
+    const read = await loadKrakenCash(env, 20_000);
+    if (read.ok) exchange = { ...exchange, cash: { ...read.cash, total: totalCash(read.cash), at: read.at } };
+    else exchange = { ...exchange, cashError: read.error };
+  }
+
+  return {
+    now,
+    locked: false,
+    needsToken: false,
+    liveAvailable: !!env.OWNER_TOKEN,
+    settings,
+    account: { equity: baseStats.equity, startingEquity: settings.starting_equity, freePaperCash: round(freePaperCash, 4) },
+    stats,
+    equityCurve,
+    signals,
+    positions: openPositions,
+    trades,
+    events,
+    exchange,
+    ai: getAiStatus(env, await keylessAiProblems(env)),
+    sync,
+    channels,
+    liveLog: logRows,
+  };
+}
+
+const REGION_FLAG_TTL_MS = 6 * 60 * 60 * 1000;
+
+/** A region block is remembered for 6 hours, then the provider is retried once in case it changed. */
+export function regionFlagActive(flag: { at?: number } | null, now = Date.now()): boolean {
+  return !!flag && typeof flag.at === 'number' && Number.isFinite(flag.at) && now - flag.at > 0 && now - flag.at < REGION_FLAG_TTL_MS;
+}
+
+/** Why each keyless provider is unusable right now, from the last failures stored in meta. */
+async function keylessAiProblems(env: Env): Promise<KeylessAiProblems> {
+  const now = Date.now();
+  const problems: KeylessAiProblems = {};
+  if (regionFlagActive(await getJsonMeta<{ at: number }>(env, 'ai_kilo_region'), now)) {
+    problems.kilo = 'region';
+  } else {
+    const kiloTemp = await getJsonMeta<{ until: number }>(env, 'ai_kilo_backoff');
+    if (kiloTemp && kiloTemp.until > now) problems.kilo = 'rate_limited';
+  }
+  if (regionFlagActive(await getJsonMeta<{ at: number }>(env, 'ai_poll_region'), now)) {
+    problems.pollinations = 'region';
+  } else {
+    const pollBackoff = await getJsonMeta<{ until: number }>(env, 'ai_poll_backoff');
+    if (pollBackoff && pollBackoff.until > now) problems.pollinations = 'rate_limited';
+  }
+  return problems;
+}
