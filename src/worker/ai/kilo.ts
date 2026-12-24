@@ -145,6 +145,19 @@ async function clearKiloFlags(env: Env): Promise<void> {
   if (await getJsonMeta<{ at: number }>(env, KILO_REGION_META)) await setMeta(env, KILO_REGION_META, '');
 }
 
+/** Why Kilo cannot be called right now (region block or rate-limit cooldown), or null when it can. */
+async function kiloBlockedReason(env: Env, now = Date.now()): Promise<string | null> {
+  const region = await getJsonMeta<{ at: number }>(env, KILO_REGION_META);
+  if (region && typeof region.at === 'number' && now - region.at < REGION_FLAG_TTL_MS) {
+    return 'Kilo free AI is refused from this server region (it will be retried later)';
+  }
+  const backoff = await getJsonMeta<{ until: number }>(env, KILO_BACKOFF_META);
+  if (backoff && backoff.until > now) {
+    return `Kilo free AI is cooling down after a rate limit (${Math.ceil((backoff.until - now) / 1000)}s)`;
+  }
+  return null;
+}
+
 /**
  * Review with one Kilo model entry.
  * Vision entries (spec.vision) read attached images; text entries judge from the text and are told
@@ -161,15 +174,8 @@ export async function reviewWithKilo(
   at: string,
 ): Promise<AiReview> {
   const meta = (m: string, imagesRead: number): AiReviewMeta => ({ provider: 'kilo', model: m, imageCount: images.length, imagesRead, at });
-  const now = Date.now();
-  const region = await getJsonMeta<{ at: number }>(env, KILO_REGION_META);
-  if (region && typeof region.at === 'number' && now - region.at < REGION_FLAG_TTL_MS) {
-    return unavailableReview(meta(model, 0), 'Kilo free AI is refused from this server region (it will be retried later)');
-  }
-  const backoff = await getJsonMeta<{ until: number }>(env, KILO_BACKOFF_META);
-  if (backoff && backoff.until > now) {
-    return unavailableReview(meta(model, 0), `Kilo free AI is cooling down after a rate limit (${Math.ceil((backoff.until - now) / 1000)}s)`);
-  }
+  const blocked = await kiloBlockedReason(env);
+  if (blocked) return unavailableReview(meta(model, 0), blocked);
 
   const checks = computeQuantChecks(parsed, marketPrice);
 
@@ -214,4 +220,21 @@ export async function reviewWithKilo(
   const review = parseAiReview(r.text, meta(model, 0));
   if (review.verdict !== 'unavailable') await clearKiloFlags(env);
   return review;
+}
+
+/** Plain text completion for the AI fill rescue (same backoff and region rules as the reviewer). */
+export async function completeWithKilo(env: Env, model: string, prompt: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const blocked = await kiloBlockedReason(env);
+  if (blocked) return { ok: false, error: blocked };
+  let r = await callKilo(env, model, prompt, [], 30_000);
+  if (!r.ok && r.status >= 500 && !r.region && !r.rateLimited) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    r = await callKilo(env, model, prompt, [], 30_000);
+  }
+  if (!r.ok) {
+    await recordKiloFailure(env, r);
+    return { ok: false, error: r.error };
+  }
+  await clearKiloFlags(env);
+  return { ok: true, text: r.text };
 }

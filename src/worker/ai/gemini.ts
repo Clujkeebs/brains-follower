@@ -90,3 +90,14 @@ export async function reviewWithGemini(
   if (!r.ok) return unavailableReview(meta, r.error);
   return parseAiReview(r.text, meta);
 }
+
+/** Plain text completion for the AI fill rescue (same 404 fallback model). */
+export async function completeWithGemini(env: Env, model: string, prompt: string): Promise<{ ok: true; text: string; model: string } | { ok: false; error: string }> {
+  let usedModel = model;
+  let r = await callGemini(env, usedModel, [{ text: prompt }]);
+  if (!r.ok && r.status === 404 && usedModel !== GEMINI_FALLBACK_MODEL) {
+    usedModel = GEMINI_FALLBACK_MODEL;
+    r = await callGemini(env, usedModel, [{ text: prompt }]);
+  }
+  return r.ok ? { ok: true, text: r.text, model: usedModel } : { ok: false, error: r.error };
+}
