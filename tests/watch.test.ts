@@ -235,6 +235,17 @@ describe('watchDeletedPosts', () => {
     expect(calls.length).toBe(callsBefore);
     expect(beforeCalls).toBe(1);
   });
+
+  it('checks nothing when the preview page comes back empty', async () => {
+    seedPost(501, 'gm');
+    const calls = stubTelegram(() => null); // any fetch would throw
+
+    const watch = await watchDeletedPosts(env, 'brainssignals', [], NOW);
+
+    expect(watch).toEqual({ candidates: 0, deleted: 0, errors: [] });
+    expect(calls).toEqual([]);
+    expect((raw.prepare(`SELECT deleted_at FROM posts WHERE uid = 'brainssignals:501'`).get() as { deleted_at: string | null }).deleted_at).toBeNull();
+  });
 });
 
 describe('message watch edits and restores', () => {
