@@ -11,7 +11,7 @@
 //   live_log        every live Kraken call (visible in Settings)
 
 import type { D1Database, Env } from './env';
-import type { AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
+import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
 import { DEFAULT_BOT_SETTINGS } from '../config/settings';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -71,7 +71,8 @@ const SIGNALS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS signals (
   follow_note TEXT,
   management TEXT,
   parsed_at TEXT NOT NULL,
-  ai_review TEXT
+  ai_review TEXT,
+  ai_call TEXT
 )`;
 
 const SCHEMA = [
@@ -222,6 +223,8 @@ async function migrate(db: D1Database): Promise<void> {
       db.prepare(`DROP TABLE signals_v1`),
     ]);
   }
+  const signalColsNow = await columnNames(db, 'signals');
+  await addColumnIfMissing(db, 'signals', 'ai_call', 'ai_call TEXT', signalColsNow);
 
   const revCols = await columnNames(db, 'post_revisions');
   if (!revCols.has('uid')) {
@@ -351,6 +354,7 @@ export function mapSignal(row: Record<string, unknown>): SignalRow {
     management: safeJson<SignalRow['management']>(row.management as string, null),
     parsed_at: String(row.parsed_at),
     ai_review: safeJson<AiReview | null>(row.ai_review as string | null | undefined, null),
+    ai_call: safeJson<AiCall | null>(row.ai_call as string | null | undefined, null),
   };
 }
 
