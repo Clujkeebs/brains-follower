@@ -1,9 +1,9 @@
 // AI models: research review, the trade call (AI executes every entry), and the fill rescue.
 // The AI never changes parsed prices, size, stops or targets; the desk applies its call.
 //
-// The models come from the list in src/config/models.ts (one line per model, in priority order).
-// Add a better model there; when its key env var is missing it is skipped cleanly and the next
-// model is tried. Supported providers: gemini, kilo, pollinations, openai-compatible.
+// The built-in models come from src/config/models.ts (one line per model, in priority order).
+// Users can also add any OpenAI-compatible model (hosted or local) in the dashboard:
+// those custom models are stored in the database and tried before the built-in list.
 //
 // This file is the entry point. The provider code lives in src/worker/ai/:
 //   prompt.ts       research review prompt text + deterministic pre-checks
@@ -18,10 +18,10 @@
 
 import type { AiProvider, AiReview, SignalRow } from '../lib/types';
 import type { Env } from './env';
-import { AI_MODELS, type AiModelConfig } from '../config/models';
+import { AI_MODELS, normalizeCustomModel, type AiModelConfig } from '../config/models';
 import { makePriceContext } from './prices';
 import { isAllowedTelegramImageUrl } from './telegram';
-import { modelIdFor, modelUsable, kiloModel } from './ai/models';
+import { loadCustomModels, modelIdFor, modelUsable, kiloModel } from './ai/models';
 import { parsedFromSignal, unavailableReview, type AiParsed, type AiPostInput, type AiReviewMeta } from './ai/parse';
 import { completeWithGemini, reviewWithGemini } from './ai/gemini';
 import { completeWithKilo, reviewWithKilo } from './ai/kilo';
@@ -29,7 +29,7 @@ import { completeWithPollinations, reviewWithPollinations } from './ai/pollinati
 import { completeWithOpenAiCompatible, reviewWithOpenAiCompatible } from './ai/openai';
 
 // Model ids and defaults.
-export { DEFAULT_GEMINI_MODEL, DEFAULT_KILO_MODEL, DEFAULT_KILO_VISION_MODEL, AI_MODELS } from '../config/models';
+export { DEFAULT_GEMINI_MODEL, DEFAULT_KILO_MODEL, DEFAULT_KILO_VISION_MODEL, AI_MODELS, normalizeCustomModel } from '../config/models';
 export type { AiModelConfig, ModelProvider } from '../config/models';
 
 // Prompt and deterministic checks.
@@ -49,7 +49,7 @@ export { buildExecPrompt, buildRecheckPrompt, parseTradeCall } from './ai/exec';
 export type { ExecBrief, ExecMarket, ExecReview, TradeCall, TradeCallDecision } from './ai/exec';
 
 // Provider status and helpers.
-export { getAiStatus, isGeminiConfigured, kiloModel, kiloVisionModel, modelIdFor, modelKey, modelUsable } from './ai/models';
+export { getAiStatus, isGeminiConfigured, kiloModel, kiloVisionModel, modelIdFor, modelKey, modelUsable, loadCustomModels, addCustomModel, removeCustomModel } from './ai/models';
 export type { KeylessAiProblem, KeylessAiProblems } from './ai/models';
 export { isKiloRegionBlock, kiloBackoffMs } from './ai/kilo';
 export { isPollinationsRegionBlock, pollinationsRetryMs } from './ai/pollinations';
@@ -111,7 +111,7 @@ export async function reviewSignalPost(env: Env, sig: SignalRow, post: AiPostInp
   const errors: string[] = [];
   let firstMeta: AiReviewMeta | null = null;
 
-  for (const spec of AI_MODELS) {
+  for (const spec of [...(await loadCustomModels(env)), ...AI_MODELS]) {
     if (!modelUsable(env, spec)) continue;
     const model = modelIdFor(env, spec);
     if (!model) continue;
@@ -137,10 +137,7 @@ export async function reviewSignalPost(env: Env, sig: SignalRow, post: AiPostInp
     imagesRead: 0,
     at,
   };
-  const error =
-    errors.length > 0
-      ? errors.join(' | ').slice(0, 420)
-      : 'No AI model is configured. Add a key (for example GEMINI_API_KEY or OPENAI_API_KEY) or keep a free model in the list.';
+  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : NO_MODEL_ERROR;
   return unavailableReview(meta, error);
 }
 
@@ -152,42 +149,81 @@ export interface AiTextResult {
   error: string;
 }
 
+const NO_MODEL_ERROR = 'No AI model is configured. Add a model in Settings → AI models, or add a key (for example GEMINI_API_KEY or OPENAI_API_KEY).';
+
+type ModelText = { ok: true; text: string; model?: string } | { ok: false; error: string };
+
+async function completeWithModel(env: Env, spec: AiModelConfig, model: string, prompt: string): Promise<ModelText> {
+  switch (spec.provider) {
+    case 'gemini':
+      return completeWithGemini(env, model, prompt);
+    case 'kilo':
+      return completeWithKilo(env, model, prompt);
+    case 'pollinations':
+      return completeWithPollinations(env, model, prompt);
+    case 'openai-compatible':
+      return completeWithOpenAiCompatible(env, spec, model, prompt);
+    default:
+      return { ok: false, error: `Unknown provider "${String((spec as { provider?: unknown }).provider)}" for ${spec.name}` };
+  }
+}
+
+/** Models in try order: custom models from the dashboard first, then the built-in list. */
+async function textModelChain(env: Env): Promise<AiModelConfig[]> {
+  return [...(await loadCustomModels(env)), ...AI_MODELS];
+}
+
 /**
  * Plain text completion with the same model list as the reviewer (no images).
- * Used by the AI trade call (lock in + re-check) and by the AI fill rescue. Never throws.
+ * Used by the AI fill rescue. Never throws.
  */
 export async function completeWithAi(env: Env, prompt: string): Promise<AiTextResult> {
   const errors: string[] = [];
   let first: { provider: AiProvider; model: string | null } | null = null;
-  for (const spec of AI_MODELS) {
+  for (const spec of await textModelChain(env)) {
     if (!modelUsable(env, spec)) continue;
     if (spec.visionOnly) continue;
     const model = modelIdFor(env, spec);
     if (!model) continue;
     if (!first) first = { provider: spec.provider, model };
-    let res: { ok: true; text: string; model?: string } | { ok: false; error: string };
-    switch (spec.provider) {
-      case 'gemini':
-        res = await completeWithGemini(env, model, prompt);
-        break;
-      case 'kilo':
-        res = await completeWithKilo(env, model, prompt);
-        break;
-      case 'pollinations':
-        res = await completeWithPollinations(env, model, prompt);
-        break;
-      case 'openai-compatible':
-        res = await completeWithOpenAiCompatible(env, spec, model, prompt);
-        break;
-      default:
-        res = { ok: false, error: `Unknown provider "${String((spec as { provider?: unknown }).provider)}" for ${spec.name}` };
-    }
+    const res = await completeWithModel(env, spec, model, prompt);
     if (res.ok) return { ok: true, text: res.text, provider: spec.provider, model: res.model ?? model, error: '' };
     errors.push(`${spec.name}: ${res.error}`);
   }
-  const error =
-    errors.length > 0
-      ? errors.join(' | ').slice(0, 420)
-      : 'No AI model is configured. Add a key (for example GEMINI_API_KEY or OPENAI_API_KEY) or keep a free model in the list.';
+  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : NO_MODEL_ERROR;
   return { ok: false, text: '', provider: first?.provider ?? 'kilo', model: first?.model ?? null, error };
+}
+
+export type AiJsonResult<T> =
+  | { ok: true; value: T; provider: AiProvider; model: string | null; error: '' }
+  | { ok: false; value: null; provider: AiProvider; model: string | null; error: string };
+
+/**
+ * Completion where the reply must pass `parse`. An API error OR a reply that `parse` rejects
+ * counts as a failure, and the next usable model is tried. Never throws.
+ * Used by the AI trade call (lock in + re-check) and the AI fill rescue.
+ */
+export async function completeJsonWithAi<T>(env: Env, prompt: string, parse: (text: string) => T | null): Promise<AiJsonResult<T>> {
+  const errors: string[] = [];
+  let first: { provider: AiProvider; model: string | null } | null = null;
+  for (const spec of await textModelChain(env)) {
+    if (!modelUsable(env, spec)) continue;
+    if (spec.visionOnly) continue;
+    const model = modelIdFor(env, spec);
+    if (!model) continue;
+    if (!first) first = { provider: spec.provider, model };
+    const res = await completeWithModel(env, spec, model, prompt);
+    if (!res.ok) {
+      errors.push(`${spec.name}: ${res.error}`);
+      continue;
+    }
+    const value = parse(res.text);
+    if (value === null) {
+      errors.push(`${spec.name}: reply was not valid JSON`);
+      continue;
+    }
+    return { ok: true, value, provider: spec.provider, model: res.model ?? model, error: '' };
+  }
+  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : NO_MODEL_ERROR;
+  return { ok: false, value: null, provider: first?.provider ?? 'kilo', model: first?.model ?? null, error };
 }

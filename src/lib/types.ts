@@ -70,6 +70,8 @@ export interface AiModelStatus {
   /** active = used now; ready = usable now; cooldown = rate limited; needs_key = env key missing; disabled = off. */
   status: 'active' | 'ready' | 'cooldown' | 'needs_key' | 'disabled';
   note: string;
+  /** true = added in the dashboard (Settings → AI models) and stored in the database. */
+  custom?: boolean;
 }
 
 export interface AiStatus {
@@ -156,7 +158,7 @@ export interface PostChange {
 export interface SignalRow {
   id: number;
   message_id: number;
-  /** Channel handle this post came from (e.g. brainssignals). */
+  /** Channel handle this post came from (for example mychannel). */
   channel: string;
   kind: PostKind;
   pair: string | null;
@@ -250,8 +252,14 @@ export interface Settings {
   risk_cap_pct: number;
   /** Max leverage. Fixed at 1 for a Kraken spot cash account (no borrowing). */
   max_leverage: number;
-  /** Per-channel on/off overrides: handle -> true/false. Channels not listed use src/config/channels.ts. */
+  /** Per-channel on/off overrides: handle -> true/false. The channel list itself lives in D1 (Settings → Channels). */
   channels: Record<string, boolean>;
+  /** Desk rules (optional; 0 or empty = off). */
+  min_ai_confidence_pct?: number;
+  min_reward_risk?: number;
+  max_open_positions?: number;
+  max_trades_per_day?: number;
+  custom_rules?: string;
   live_confirmed_trade_only: boolean;
   live_confirmed_at: string | null;
   live_enabled_at: string | null;
@@ -375,7 +383,7 @@ export interface AppState {
   exchange: ExchangeInfo;
   ai: AiStatus;
   sync: SyncStatus;
-  /** Every channel from src/config/channels.ts (plus env channels), with on/off and last poll. */
+  /** Every configured channel (Settings → Channels), with on/off and last poll. */
   channels: ChannelStatus[];
   /** Recent edits, deletions and restores of channel messages (message watch), newest first. */
   changes: PostChange[];

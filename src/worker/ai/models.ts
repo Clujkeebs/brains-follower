@@ -1,9 +1,15 @@
 // Model list helpers: which models are usable right now, and the status shown in the dashboard.
-// The list itself lives in src/config/models.ts (one line per model).
+// Built-in models live in src/config/models.ts. Custom models (any OpenAI-compatible endpoint,
+// including a local server) are added in the dashboard and stored in D1 meta (ai_models:custom).
 
 import type { AiModelStatus, AiStatus } from '../../lib/types';
 import type { Env } from '../env';
-import { AI_MODELS, DEFAULT_KILO_MODEL, DEFAULT_KILO_VISION_MODEL, type AiModelConfig } from '../../config/models';
+import { AI_MODELS, DEFAULT_KILO_MODEL, DEFAULT_KILO_VISION_MODEL, normalizeCustomModel, type AiModelConfig, type CustomModelInput } from '../../config/models';
+import { getJsonMeta, setMeta } from '../db';
+import { ActionError } from '../core/common';
+
+export const CUSTOM_MODELS_KEY = 'ai_models:custom';
+const MAX_CUSTOM_MODELS = 20;
 
 export type KeylessAiProblem = 'region' | 'rate_limited';
 
@@ -74,9 +80,52 @@ interface ActiveModel {
   model: string;
 }
 
+/** Custom models added in the dashboard, newest first. Invalid stored rows are skipped. */
+export async function loadCustomModels(env: Env): Promise<AiModelConfig[]> {
+  const raw = await getJsonMeta<unknown>(env, CUSTOM_MODELS_KEY);
+  if (!Array.isArray(raw)) return [];
+  const out: AiModelConfig[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    try {
+      out.push(normalizeCustomModel(item as CustomModelInput));
+    } catch {
+      // Skip a stored row that is no longer valid.
+    }
+  }
+  return out.slice(0, MAX_CUSTOM_MODELS);
+}
+
+/** Add or replace a custom model. The newest custom model is tried first. */
+export async function addCustomModel(env: Env, input: CustomModelInput): Promise<AiModelConfig[]> {
+  let spec: AiModelConfig;
+  try {
+    spec = normalizeCustomModel(input);
+  } catch (e) {
+    throw new ActionError(e instanceof Error ? e.message : 'Invalid model');
+  }
+  const current = await loadCustomModels(env);
+  if (!current.some((m) => m.name.toLowerCase() === spec.name.toLowerCase()) && current.length >= MAX_CUSTOM_MODELS) {
+    throw new ActionError(`Custom model limit reached (${MAX_CUSTOM_MODELS}). Remove one first.`);
+  }
+  const next = [spec, ...current.filter((m) => m.name.toLowerCase() !== spec.name.toLowerCase())];
+  await setMeta(env, CUSTOM_MODELS_KEY, JSON.stringify(next));
+  return next;
+}
+
+/** Remove a custom model by name. */
+export async function removeCustomModel(env: Env, name: unknown): Promise<AiModelConfig[]> {
+  const key = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  if (!key) throw new ActionError('Model name is required');
+  const current = await loadCustomModels(env);
+  const next = current.filter((m) => m.name.toLowerCase() !== key);
+  await setMeta(env, CUSTOM_MODELS_KEY, JSON.stringify(next));
+  return next;
+}
+
 /** First usable model for normal text review (vision-only entries never lead). */
-function pickActiveModel(env: Env, problems: KeylessAiProblems): ActiveModel | null {
-  for (const spec of AI_MODELS) {
+function pickActiveModel(env: Env, problems: KeylessAiProblems, custom: AiModelConfig[] = []): ActiveModel | null {
+  for (const spec of [...custom, ...AI_MODELS]) {
     if (!modelUsable(env, spec)) continue;
     if (spec.visionOnly) continue;
     if (providerProblem(spec, problems)) continue;
@@ -136,7 +185,9 @@ function baseStatus(env: Env, problems: KeylessAiProblems, active: ActiveModel |
       model: active.model,
       vision: !!active.spec.vision,
       ready: true,
-      note: `${active.spec.name} is used now (${active.spec.keyEnv ?? 'no key needed'}).`,
+      note: active.spec.custom
+        ? `Custom model "${active.spec.name}" (Settings → AI models) is used now.${active.spec.keyEnv ? ` Key env: ${active.spec.keyEnv}.` : ' No API key is sent.'}`
+        : `${active.spec.name} is used now (${active.spec.keyEnv ?? 'no key needed'}).`,
     };
   }
   const kiloDown = problems.kilo
@@ -154,7 +205,7 @@ function baseStatus(env: Env, problems: KeylessAiProblems, active: ActiveModel |
     model: kiloModel(env),
     vision: false,
     ready: false,
-    note: `No free AI reviewer is available right now (${kiloDown}; ${pollDown}). Wait for the limit to reset, or add a free KILO_API_KEY (app.kilo.ai/profile) or GEMINI_API_KEY (Google AI Studio, aistudio.google.com/app/apikey) in Sites → Secrets, then deploy again. Automatic entries need an AI call: no model means no trade. Manual Approve still works.`,
+    note: `No free AI reviewer is available right now (${kiloDown}; ${pollDown}). Wait for the limit to reset, add a model in Settings → AI models (local or hosted), or add a free KILO_API_KEY (app.kilo.ai/profile) or GEMINI_API_KEY (Google AI Studio, aistudio.google.com/app/apikey) in Sites → Secrets, then deploy again. Automatic entries need an AI call: no model means no trade. Manual Approve still works.`,
   };
 }
 
@@ -178,7 +229,11 @@ function statusOf(env: Env, spec: AiModelConfig, problems: KeylessAiProblems, ac
     note = problem === 'region' ? 'Region blocked; cooling down' : 'Rate limited; cooling down';
   } else {
     status = 'ready';
-    note = spec.keyOptional && !keySet ? 'Free; no key needed' : spec.keyEnv ? `Ready (${spec.keyEnv} is set)` : 'Ready; no key needed';
+    if (spec.custom) {
+      note = spec.keyEnv ? `Custom model (${spec.keyEnv} is set)` : 'Custom model; no key sent';
+    } else {
+      note = spec.keyOptional && !keySet ? 'Free; no key needed' : spec.keyEnv ? `Ready (${spec.keyEnv} is set)` : 'Ready; no key needed';
+    }
   }
   if (active && active.spec === spec && status === 'ready') {
     status = 'active';
@@ -193,13 +248,14 @@ function statusOf(env: Env, spec: AiModelConfig, problems: KeylessAiProblems, ac
     vision: !!spec.vision,
     status,
     note,
+    ...(spec.custom ? { custom: true } : {}),
   };
 }
 
-/** Status of the AI reviewer: the active model, a plain note, and every model from the list. */
-export function getAiStatus(env: Env, problems: KeylessAiProblems = {}): AiStatus {
-  const active = pickActiveModel(env, problems);
+/** Status of the AI reviewer: the active model, a plain note, and every model (custom first, then built-in). */
+export function getAiStatus(env: Env, problems: KeylessAiProblems = {}, custom: AiModelConfig[] = []): AiStatus {
+  const active = pickActiveModel(env, problems, custom);
   const base = baseStatus(env, problems, active);
-  const models = AI_MODELS.map((spec) => statusOf(env, spec, problems, active));
+  const models = [...custom, ...AI_MODELS].map((spec) => statusOf(env, spec, problems, active));
   return { ...base, models };
 }
