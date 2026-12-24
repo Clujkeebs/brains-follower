@@ -1,4 +1,4 @@
-// AI reviewer models, in priority order.
+// AI models, in priority order. Used for the research review, the trade call (lock in + re-check) and the fill rescue.
 // Add a better model with ONE line:
 //   { name: '...', provider: '...', model: '...', keyEnv: '...' }
 //
