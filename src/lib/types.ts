@@ -306,7 +306,7 @@ export interface ChannelStatus {
   bootstrapped_at: string | null;
   /** Number of stored signals from this channel. */
   signal_count: number;
-  /** Deleted messages seen by the message watch on this channel (all time). */
+  /** Stored messages of this channel that are currently flagged deleted. */
   deleted_count: number;
   /** Edited messages seen by the message watch on this channel (all time). */
   edited_count: number;

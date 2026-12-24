@@ -39,7 +39,7 @@ export function ChangesPanel({
     <section className="panel watch-panel" aria-label="Message watch">
       <div className="panel-head">
         <h2>
-          Message watch <span className="count">{changes.length}</span>
+          Message watch <span className="count" title="Latest changes (newest 40)">{changes.length}</span>
         </h2>
         <span className="panel-meta" title="Since the bot first stored these messages">
           {deletedTotal} deleted · {editedTotal} edited
@@ -47,7 +47,7 @@ export function ChangesPanel({
       </div>
       <div className="watch-body">
         <p className="fine watch-note">
-          Watches each channel for posts the owner edits or deletes. A delete is confirmed with Telegram before it is flagged. Open positions and orders are never changed automatically.
+          Watches each channel for posts the owner edits or deletes. A delete is confirmed with Telegram before it is flagged. Open positions are never changed automatically; pending orders still follow an edited signal as before.
         </p>
         {changes.length === 0 ? (
           <div className="empty">No edits or deleted messages seen yet.</div>
