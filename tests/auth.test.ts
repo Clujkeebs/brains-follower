@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   clearSessionCookie,
+  cronKeyConfigured,
+  cronKeyMatches,
   createSessionToken,
   parseCookies,
   SESSION_COOKIE,
@@ -53,5 +55,15 @@ describe('session tokens', () => {
     expect(timingSafeEqual('test-password-value', 'test-password-value')).toBe(true);
     expect(timingSafeEqual('test-password-value', 'other-password')).toBe(false);
     expect(timingSafeEqual('x', 'xy')).toBe(false);
+  });
+
+  it('accepts either scheduler key and rejects empty or wrong keys', () => {
+    expect(cronKeyConfigured([undefined, '  '])).toBe(false);
+    expect(cronKeyConfigured([undefined, 'second-key'])).toBe(true);
+    expect(cronKeyMatches('first-key', ['first-key', 'second-key'])).toBe(true);
+    expect(cronKeyMatches('second-key', ['first-key', ' second-key '])).toBe(true);
+    expect(cronKeyMatches('third-key', ['first-key', 'second-key'])).toBe(false);
+    expect(cronKeyMatches('', ['first-key'])).toBe(false);
+    expect(cronKeyMatches('anything', [undefined, ''])).toBe(false);
   });
 });

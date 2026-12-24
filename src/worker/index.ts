@@ -28,6 +28,8 @@ import {
   createSessionToken,
   parseCookies,
   sessionCookie,
+  cronKeyConfigured,
+  cronKeyMatches,
   timingSafeEqual,
   verifySessionToken,
 } from './auth';
@@ -120,18 +122,19 @@ async function handleLogin(request: Request, env: Env, url: URL): Promise<Respon
 
 // ---------------------------------------------------------------------------
 // Background sync endpoint for external schedulers (GitHub Actions, cron-job.org, Cloudflare cron...)
-// Open only when CRON_KEY is set. Send the key in the x-cron-key header or in the path: /api/cron/<key>.
+// Open only when CRON_KEY and/or CRON_KEY_2 is set. Send a key in the x-cron-key header or in the
+// path: /api/cron/<key>. The second key lets a backup scheduler run independently of the first one.
 // ---------------------------------------------------------------------------
 
 async function handleCron(request: Request, env: Env, path: string): Promise<Response> {
   const method = request.method.toUpperCase();
   if (method !== 'GET' && method !== 'POST') return json({ error: 'not_found' }, 404);
-  const configured = (env.CRON_KEY || '').trim();
-  if (!configured) return json({ error: 'not_found' }, 404);
+  const keys = [env.CRON_KEY, env.CRON_KEY_2];
+  if (!cronKeyConfigured(keys)) return json({ error: 'not_found' }, 404);
   const fromHeader = request.headers.get('x-cron-key') || '';
   const fromPath = path.startsWith('/api/cron/') ? path.slice('/api/cron/'.length) : '';
   const candidate = fromHeader || fromPath;
-  if (!candidate || !timingSafeEqual(candidate, configured)) return json({ error: 'invalid cron key' }, 401);
+  if (!cronKeyMatches(candidate, keys)) return json({ error: 'invalid cron key' }, 401);
   const result = await runBackgroundSync(env);
   return json({ ok: result.errors.length === 0, result });
 }
