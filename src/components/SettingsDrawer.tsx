@@ -28,6 +28,18 @@ export function SettingsDrawer({
   const [poll, setPoll] = useState(String(s.poll_interval_sec ?? state.sync.poll_interval_sec ?? 45));
   const [sizePct, setSizePct] = useState(String(s.position_size_pct ?? 100));
   const [riskCap, setRiskCap] = useState(String(s.risk_cap_pct ?? 100));
+  const [minConf, setMinConf] = useState(String(s.min_ai_confidence_pct ?? 0));
+  const [minRr, setMinRr] = useState(String(s.min_reward_risk ?? 0));
+  const [maxOpen, setMaxOpen] = useState(String(s.max_open_positions ?? 0));
+  const [maxPerDay, setMaxPerDay] = useState(String(s.max_trades_per_day ?? 0));
+  const [rules, setRules] = useState(s.custom_rules ?? '');
+  const [newChannel, setNewChannel] = useState('');
+  const [newChannelName, setNewChannelName] = useState('');
+  const [mName, setMName] = useState('');
+  const [mUrl, setMUrl] = useState('');
+  const [mModel, setMModel] = useState('');
+  const [mKeyEnv, setMKeyEnv] = useState('');
+  const [mVision, setMVision] = useState(false);
   const [channelOn, setChannelOn] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
     for (const c of channels) init[c.handle] = typeof s.channels?.[c.handle] === 'boolean' ? (s.channels[c.handle] as boolean) : c.enabled;
@@ -63,6 +75,11 @@ export function SettingsDrawer({
         poll_interval_sec: Number(poll),
         position_size_pct: Number(sizePct),
         risk_cap_pct: Number(riskCap),
+        min_ai_confidence_pct: Number(minConf),
+        min_reward_risk: Number(minRr),
+        max_open_positions: Number(maxOpen),
+        max_trades_per_day: Number(maxPerDay),
+        custom_rules: rules,
         channels: allChannels,
       },
       'Settings saved',
@@ -111,6 +128,45 @@ export function SettingsDrawer({
             </span>
           </label>
 
+          <h3 className="sub-h">Desk rules</h3>
+          <p className="fine">
+            Optional rules for automatic entries. 0 = off. Manual Approve &amp; follow skips these rules. The numeric rules are checked by code; custom rules go to the AI trader.
+          </p>
+          <div className="field-grid">
+            <label className="field">
+              <span>Min AI confidence to execute (%)</span>
+              <input className="input num" type="number" min={0} max={100} step={1} value={minConf} onChange={(e) => setMinConf(e.target.value)} />
+              <small>If the final re-check call says EXECUTE with lower confidence, no trade is taken. 0 = off.</small>
+            </label>
+            <label className="field">
+              <span>Min reward:risk to first target</span>
+              <input className="input num" type="number" min={0} max={100} step={0.1} value={minRr} onChange={(e) => setMinRr(e.target.value)} />
+              <small>Checked at the market price before the AI call. Below it = skip. 0 = off.</small>
+            </label>
+            <label className="field">
+              <span>Max open positions</span>
+              <input className="input num" type="number" min={0} max={50} step={1} value={maxOpen} onChange={(e) => setMaxOpen(e.target.value)} />
+              <small>Limit in the current mode. 0 = no limit. Cash and position size still apply.</small>
+            </label>
+            <label className="field">
+              <span>Max new trades per day (UTC)</span>
+              <input className="input num" type="number" min={0} max={100} step={1} value={maxPerDay} onChange={(e) => setMaxPerDay(e.target.value)} />
+              <small>Counts positions opened today (UTC) in the current mode. 0 = no limit.</small>
+            </label>
+          </div>
+          <label className="field">
+            <span>Custom rules for the AI (optional)</span>
+            <textarea
+              className="input"
+              rows={3}
+              maxLength={1000}
+              value={rules}
+              onChange={(e) => setRules(e.target.value)}
+              placeholder="For example: Only trade BTC and ETH. Skip entries when the price is within 2% of the first target."
+            />
+            <small>Sent to the AI on every trade call (lock in + re-check). The AI must skip a trade that breaks these rules. The desk cannot enforce free text by code.</small>
+          </label>
+
           <h3 className="sub-h">Bot settings</h3>
           <div className="field-grid">
             <label className="field">
@@ -140,30 +196,61 @@ export function SettingsDrawer({
 
           <h3 className="sub-h">Channels</h3>
           <p className="fine">
-            One line per channel lives in <code>src/config/channels.ts</code>. Turn a channel on or off here; the saved choice overrides the file default.
+            Add any public Telegram channel by handle, <code>@name</code> or <code>t.me</code> link. The desk reads its public preview page (<code>t.me/s/&lt;handle&gt;</code>): no login, no API key, no private groups, no messages sent. On the first poll a new
+            channel's history is loaded as HISTORY and is not traded. Turn a channel off to stop polling it; Remove deletes it from the list and keeps stored posts and signals.
           </p>
           {channels.length === 0 ? (
-            <p className="fine warn-text">No channels configured yet.</p>
+            <p className="fine warn-text">No channels yet. Add one below, for example <code>@channelname</code>.</p>
           ) : (
             <div className="channel-checks">
               {channels.map((c) => (
-                <label className="check channel-check" key={c.handle}>
-                  <input
-                    type="checkbox"
-                    checked={channelOn[c.handle] ?? c.enabled}
-                    onChange={(e) => setChannelOn({ ...channelOn, [c.handle]: e.target.checked })}
-                  />
-                  <span>
-                    @{c.handle} — {c.name}
-                    <small>
-                      {c.signal_count} signal{c.signal_count === 1 ? '' : 's'} · {c.last_poll_at ? `last poll ${timeAgo(c.last_poll_at)}` : 'not polled yet'}
-                      {c.last_poll_ok === false ? ' · last poll failed' : ''}
-                    </small>
-                  </span>
-                </label>
+                <div key={c.handle} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <label className="check channel-check" style={{ flex: 1 }}>
+                    <input
+                      type="checkbox"
+                      checked={channelOn[c.handle] ?? c.enabled}
+                      onChange={(e) => setChannelOn({ ...channelOn, [c.handle]: e.target.checked })}
+                    />
+                    <span>
+                      @{c.handle} — {c.name}
+                      <small>
+                        {c.signal_count} signal{c.signal_count === 1 ? '' : 's'} · {c.last_poll_at ? `last poll ${timeAgo(c.last_poll_at)}` : 'not polled yet'}
+                        {c.last_poll_ok === false ? ' · last poll failed' : ''}
+                      </small>
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={() => onAct('remove-channel', '/api/channels', { action: 'remove', handle: c.handle }, `Channel @${c.handle} removed`)}
+                    aria-label={`Remove channel @${c.handle}`}
+                  >
+                    Remove
+                  </button>
+                </div>
               ))}
             </div>
           )}
+          <div className="reset-row">
+            <input className="input" placeholder="@channelname or t.me link" value={newChannel} onChange={(e) => setNewChannel(e.target.value)} aria-label="New Telegram channel" />
+            <input className="input" placeholder="Name (optional)" value={newChannelName} onChange={(e) => setNewChannelName(e.target.value)} aria-label="New channel name" />
+            <button
+              className="btn btn-primary btn-sm"
+              type="button"
+              disabled={busy || !newChannel.trim()}
+              onClick={async () => {
+                const ok = await onAct('add-channel', '/api/channels', { action: 'add', handle: newChannel, name: newChannelName }, 'Channel added');
+                if (ok) {
+                  setNewChannel('');
+                  setNewChannelName('');
+                }
+              }}
+            >
+              Add channel
+            </button>
+          </div>
+          <p className="fine">A channel with no posts yet shows “not polled yet” until the next sync. Use Sync now after adding a channel.</p>
           <div className="drawer-actions">
             <button className="btn btn-primary" disabled={busy} onClick={save}>
               Save settings
@@ -209,8 +296,74 @@ export function SettingsDrawer({
             )}
           </ul>
           <p className="fine">
-            Edit the list in <code>src/config/models.ts</code>: one line per model (name, provider, model id, optional key env name). Models are tried in order; a model whose key env is missing is skipped cleanly, and the next usable model
-            answers. <code>openai-compatible</code> works with any OpenAI-style chat endpoint via <code>baseUrl</code>.
+            Custom models below are tried first (newest first), then the built-in list in <code>src/config/models.ts</code>. A model whose key env is missing is skipped cleanly and the next usable model answers.{' '}
+            <code>openai-compatible</code> works with any OpenAI-style chat endpoint.
+          </p>
+          <h4>Add a custom AI model (OpenAI-compatible: hosted or local)</h4>
+          <div className="field-grid">
+            <label className="field">
+              <span>Name</span>
+              <input className="input" value={mName} onChange={(e) => setMName(e.target.value)} placeholder="My local model" />
+              <small>Shown in this list and on trades.</small>
+            </label>
+            <label className="field">
+              <span>Model id</span>
+              <input className="input" value={mModel} onChange={(e) => setMModel(e.target.value)} placeholder="llama3.1" />
+              <small>The model name the server expects, e.g. <code>llama3.1</code>, <code>qwen2.5</code>, <code>gpt-4.1-mini</code>.</small>
+            </label>
+            <label className="field">
+              <span>Base URL</span>
+              <input className="input" value={mUrl} onChange={(e) => setMUrl(e.target.value)} placeholder="http://localhost:11434/v1" />
+              <small>Ollama: <code>http://localhost:11434/v1</code> · LM Studio: <code>http://localhost:1234/v1</code> · hosted: <code>https://api.example.com/v1</code>. <code>/chat/completions</code> is added if missing.</small>
+            </label>
+            <label className="field">
+              <span>API key env name (optional)</span>
+              <input className="input" value={mKeyEnv} onChange={(e) => setMKeyEnv(e.target.value)} placeholder="MY_MODEL_API_KEY" />
+              <small>Name of the secret to send as a Bearer key; must end in <code>_KEY</code> or <code>_API_KEY</code> (desk secrets like Kraken keys are rejected). Leave empty for local models that need no key.</small>
+            </label>
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={mVision} onChange={(e) => setMVision(e.target.checked)} />
+            <span>
+              Model can read images
+              <small>Only for vision models (e.g. llava, qwen2.5-vl). Images are sent as data URLs in the prompt.</small>
+            </span>
+          </label>
+          <div className="drawer-actions">
+            <button
+              className="btn btn-primary btn-sm"
+              type="button"
+              disabled={busy || !mName.trim() || !mUrl.trim() || !mModel.trim()}
+              onClick={async () => {
+                const ok = await onAct('add-model', '/api/ai/models', { action: 'add', name: mName, baseUrl: mUrl, model: mModel, keyEnv: mKeyEnv, vision: mVision }, 'AI model added');
+                if (ok) {
+                  setMName('');
+                  setMUrl('');
+                  setMModel('');
+                  setMKeyEnv('');
+                  setMVision(false);
+                }
+              }}
+            >
+              Add model
+            </button>
+            {models
+              .filter((m) => m.custom)
+              .map((m) => (
+                <button
+                  key={m.name}
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onClick={() => onAct('remove-model', '/api/ai/models', { action: 'remove', name: m.name }, 'AI model removed')}
+                >
+                  Remove {m.name}
+                </button>
+              ))}
+          </div>
+          <p className="fine">
+            A local model works only when the desk server can reach that address: run the worker on the same machine (<code>npm run worker:dev</code>) with the dashboard on <code>http://localhost</code>, or use a reachable URL or tunnel. A hosted model needs
+            its key in the site secrets (or <code>.dev.vars</code> locally) under the env name you type here. If a model errors or does not return valid JSON, the desk tries the next model. The AI never changes the stop loss, the targets or the size.
           </p>
           <p className="fine">
             <b>The AI trader makes the call.</b> On every clean LONG signal the AI works in two passes: pass 1 locks EXECUTE or SKIP, pass 2 re-checks that call with fresh Kraken market facts (price, 1h and 24h change, 24h range, stop distance,
@@ -229,7 +382,7 @@ export function SettingsDrawer({
               <b>1. Make a Kraken API key.</b> Give it Query Funds and Create &amp; modify orders permission. Never enable withdrawals.
             </li>
             <li className={state.exchange.configured ? 'done' : ''}>
-              <b>2. Save the keys in Sites.</b> Freebuff → Sites → BrainsFollower → Secrets: add <code>KRAKEN_API_KEY</code> and <code>KRAKEN_API_SECRET</code>.
+              <b>2. Save the keys in Sites.</b> Freebuff → Sites → SignalDesk → Secrets: add <code>KRAKEN_API_KEY</code> and <code>KRAKEN_API_SECRET</code>.
             </li>
             <li className={state.ai.ready ? 'done' : ''}>
               <b>3. Check the AI trader.</b> A free AI (Kilo, no key needed) makes the trade call on every clean long signal: it locks a call, re-checks it, then the desk executes or skips. It also works in paper mode. Optional upgrades:{' '}
