@@ -221,7 +221,7 @@ export default function App() {
             <span className={`sync-dot ${state.sync.last_poll_ok === false ? 'bad' : 'ok'}`} />
             <div>
               <div className="sync-main">Synced {timeAgo(state.sync.last_poll_at, now)}</div>
-              <div className="sync-sub" title={`AI reviewer: ${providerLabel(state.ai.provider)} · ${state.ai.model}`}>
+              <div className="sync-sub" title={`AI trader: ${providerLabel(state.ai.provider)} · ${state.ai.model}`}>
                 every {state.sync.poll_interval_sec}s · price: Kraken · AI: {shortModel(state.ai.model)}
               </div>
             </div>
@@ -249,7 +249,7 @@ export default function App() {
             <strong>LIVE MODE IS ON.</strong> New clean LONG signals place REAL market buys on Kraken with the cash in your account. Cash account only: buys, no borrowing, max leverage 1x, no shorting. Each trade uses{' '}
             {sizePct >= 100 ? 'all free USD/USDT/USDC cash' : `${sizePct}% of the largest free USD/USDT/USDC cash balance`} minus its fee.{' '}
             {state.exchange.cash ? `Kraken cash now: ${fmtUsd(state.exchange.cash.total)}. ` : ''}The desk sends a Kraken market sell when a stop or target is hit. Short signals, signals with no free cash, and coins not listed on Kraken
-            are skipped. The AI verdict is information only.
+            are skipped. The AI trader makes each call: it locks EXECUTE or SKIP, re-checks the call with fresh Kraken facts, and the desk applies the final call (no AI answer = no trade).
           </div>
           <button className="btn btn-danger" disabled={busy !== null} onClick={() => act('disableLive', '/api/live/disable', {}, 'Live mode is OFF. Back to paper mode.')}>
             Switch to paper
@@ -282,7 +282,7 @@ export default function App() {
           <span className="rule-pill">Buys only</span>
           <span className="rule-pill">Max leverage 1x (cash)</span>
           <span className="rule-pill">{sizePct >= 100 ? 'All free cash per trade' : `Position size ${sizePct}% of cash`}</span>
-          <span className="rule-pill">AI verdict = information only</span>
+          <span className="rule-pill">AI executes: lock in + re-check</span>
           {isLive
             ? state.exchange.cash && <span className="rule-pill cash live">Kraken cash {fmtUsd(state.exchange.cash.total)}</span>
             : <span className="rule-pill cash" title="Paper cash minus open positions and pending limit orders">Free paper cash {fmtUsd(state.account.freePaperCash)}</span>}
@@ -338,7 +338,7 @@ export default function App() {
               </div>
               {state.positions.length === 0 ? (
                 <div className="empty">
-                  No open positions. A clean long signal opens a trade here when cash is free.
+                  No open positions. A clean long signal opens a trade here when the AI call is EXECUTE and cash is free.
                 </div>
               ) : (
                 <div className="pos-list">
@@ -450,14 +450,18 @@ export default function App() {
                       onApprove={() => {
                         if (isLive) {
                           const ai = s.ai_review;
+                          const prev = s.ai_call;
                           const aiLine = !ai
-                            ? 'AI has not reviewed this signal.'
+                            ? 'AI research has not reviewed this signal.'
                             : ai.verdict === 'take'
-                              ? `AI says TAKE (${Math.round(ai.confidence * 100)}%).`
+                              ? `AI research says TAKE (${Math.round(ai.confidence * 100)}%).`
                               : ai.verdict === 'skip'
-                                ? `AI says SKIP: ${ai.summary}`
-                                : `AI is unavailable: ${ai.error || 'no review'}.`;
-                          if (!window.confirm(`LIVE MODE: this sends a real market buy to Kraken with the free cash size set in Settings (default: all free cash; max leverage 1x). ${aiLine} Continue?`)) return;
+                                ? `AI research says SKIP: ${ai.summary}`
+                                : `AI research was unavailable: ${ai.error || 'no review'}.`;
+                          const callLine = prev
+                            ? ` Earlier AI call: ${prev.final.toUpperCase()}${prev.reversed ? ' (re-check reversed the locked call)' : ''}.`
+                            : ' No AI call ran on this signal yet.';
+                          if (!window.confirm(`LIVE MODE: this sends a real market buy to Kraken with the free cash size set in Settings (default: all free cash; max leverage 1x). ${aiLine}${callLine} Continue?`)) return;
                         }
                         act(`follow-${s.id}`, `/api/signals/${s.id}/follow`, {}, `Signal #${s.message_id} followed`);
                       }}
@@ -494,7 +498,7 @@ export default function App() {
           <div className="foot-dim">
             Paper mode needs no keys. It buys at the Kraken price after the signal and walks 1-minute Kraken candles for stop and target hits. Kraken cash account rules: buys only, no shorting, max leverage 1x (a spot cash account cannot borrow). Every new long
             trade uses the position size from Settings (default 100% = all free cash): notional = cash used ÷ (1 + fee). Short signals, coins not listed on Kraken, and signals without free cash are skipped. Signals flagged for review are never auto-followed.
-            Management posts ("close 50%", "break even") are shown but not applied automatically. The AI reviewer (model and channel are shown on every card and trade) is information only: it never blocks or triggers a trade.
+            Management posts ("close 50%", "break even") are shown but not applied automatically. The AI trader makes the call on every clean long signal: pass 1 locks EXECUTE or SKIP, pass 2 re-checks that call with fresh Kraken market facts, and the desk applies the final call (EXECUTE = market order, SKIP = no trade). If no AI model answers, no trade is taken. Manual Approve is your override. Paper mode runs the same AI calls with paper cash until you add Kraken keys and enable live.
           </div>
         </footer>
       </main>
