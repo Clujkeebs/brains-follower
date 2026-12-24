@@ -125,6 +125,7 @@ export async function fetchPreview(channel: string, before?: number | null): Pro
     headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml' },
     redirect: 'follow',
     cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) throw new Error(`Telegram preview returned HTTP ${res.status}`);
   const html = await res.text();
