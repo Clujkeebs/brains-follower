@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AI_MODELS, DEFAULT_KILO_MODEL, getAiStatus, modelIdFor, modelUsable, reviewSignalPost, type AiModelConfig } from '../src/worker/ai';
+import {
+  AI_MODELS,
+  DEFAULT_KILO_MODEL,
+  addCustomModel,
+  completeWithAi,
+  getAiStatus,
+  loadCustomModels,
+  modelIdFor,
+  modelUsable,
+  normalizeCustomModel,
+  removeCustomModel,
+  reviewSignalPost,
+  type AiModelConfig,
+} from '../src/worker/ai';
 import type { SignalRow } from '../src/lib/types';
 import type { Env } from '../src/worker/env';
 
@@ -285,5 +298,96 @@ describe('getAiStatus model list', () => {
     expect(modelIdFor(custom, spec)).toBe('gemini-custom');
     expect(modelUsable(custom, spec)).toBe(true);
     expect(modelUsable({} as Env, spec)).toBe(false);
+  });
+});
+
+describe('custom AI models (any OpenAI-compatible endpoint, including local)', () => {
+  it('normalizes model input and adds /chat/completions to a base URL', () => {
+    const local = normalizeCustomModel({ name: 'Ollama local', baseUrl: 'http://localhost:11434/v1', model: ' llama3.1 ' });
+    expect(local).toEqual({
+      name: 'Ollama local',
+      provider: 'openai-compatible',
+      baseUrl: 'http://localhost:11434/v1/chat/completions',
+      model: 'llama3.1',
+      vision: false,
+      custom: true,
+    });
+    expect(normalizeCustomModel({ name: 'Full', baseUrl: 'https://api.example.com/v1/chat/completions', model: 'm' }).baseUrl).toBe('https://api.example.com/v1/chat/completions');
+    expect(normalizeCustomModel({ name: 'Bare', baseUrl: 'localhost:11434/v1', model: 'm' }).baseUrl).toBe('http://localhost:11434/v1/chat/completions');
+    expect(normalizeCustomModel({ name: 'Keyed', baseUrl: 'https://x.test/v1', model: 'm', keyEnv: 'my_model_api_key', vision: true })).toMatchObject({ keyEnv: 'MY_MODEL_API_KEY', vision: true });
+    // Desk secrets can never be used as a model key env name.
+    for (const bad of ['OWNER_TOKEN', 'KRAKEN_API_SECRET', 'KRAKEN_API_KEY', 'CRON_KEY', 'MY_SECRET', 'MY_TOKEN']) {
+      expect(() => normalizeCustomModel({ name: 'X', baseUrl: 'https://x.test/v1', model: 'm', keyEnv: bad })).toThrow(/Key env/);
+    }
+
+    expect(() => normalizeCustomModel({ name: '', baseUrl: 'http://localhost:11434/v1', model: 'm' })).toThrow(/name/);
+    expect(() => normalizeCustomModel({ name: 'X', baseUrl: 'ftp://x.test', model: 'm' })).toThrow(/Base URL/);
+    expect(() => normalizeCustomModel({ name: 'X', baseUrl: 'http://localhost:11434/v1', model: '' })).toThrow(/Model id/);
+    expect(() => normalizeCustomModel({ name: 'X', baseUrl: 'http://localhost:11434/v1', model: 'm', keyEnv: 'bad-key' })).toThrow(/Key env/);
+  });
+
+  it('stores custom models, tries them before built-in models and shows them first in the status list', async () => {
+    const { env, meta } = makeEnv();
+    expect(await loadCustomModels(env)).toEqual([]);
+    await addCustomModel(env, { name: 'Local Llama', baseUrl: 'http://localhost:11434/v1', model: 'llama3.1' });
+    await addCustomModel(env, { name: 'Second', baseUrl: 'https://second.test/v1', model: 'second-model', keyEnv: 'SECOND_KEY' });
+    expect(JSON.parse(meta['ai_models:custom'])).toHaveLength(2);
+    expect((await loadCustomModels(env)).map((m) => m.name)).toEqual(['Second', 'Local Llama']);
+
+    const st = getAiStatus(env, {}, await loadCustomModels(env));
+    expect(st.ready).toBe(true);
+    expect(st.models[0].name).toBe('Second');
+    expect(st.models[0].status).toBe('needs_key');
+    expect(st.models[1].name).toBe('Local Llama');
+    expect(st.models[1].status).toBe('active');
+    expect(st.models[1].custom).toBe(true);
+    expect(st.models[2].name).toBe(AI_MODELS[0].name);
+    expect(st.model).toBe('llama3.1');
+
+    // Remove the keyed one: the local model becomes active.
+    await removeCustomModel(env, 'second');
+    const st2 = getAiStatus(env, {}, await loadCustomModels(env));
+    expect(st2.ready).toBe(true);
+    expect(st2.model).toBe('llama3.1');
+    expect(st2.provider).toBe('openai-compatible');
+    expect(st2.models[0].status).toBe('active');
+    expect(st2.note).toContain('Local Llama');
+
+    await expect(addCustomModel(env, { name: 'Bad', baseUrl: 'ftp://x', model: 'm' })).rejects.toThrow(/Base URL/);
+    await removeCustomModel(env, 'Local Llama');
+    expect(await loadCustomModels(env)).toEqual([]);
+  });
+
+  it('calls a local model first with no Authorization header and uses the next model on a bad reply', async () => {
+    const { env } = makeEnv({ OPENAI_API_KEY: 'sk-openai' });
+    await addCustomModel(env, { name: 'Local Llama', baseUrl: 'http://localhost:11434/v1', model: 'llama3.1' });
+    const calls = stubFetch((url) => {
+      if (url.startsWith('http://localhost:11434')) return verdictReply('take');
+      return verdictReply('skip');
+    });
+    const review = await reviewSignalPost(env, signal(), { text: '#BTC long cmp', images: [] });
+    expect(review.verdict).toBe('take');
+    expect(review.model).toBe('llama3.1');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('http://localhost:11434/v1/chat/completions');
+    expect(calls[0].headers.authorization).toBeUndefined();
+
+    // Plain text completion (AI trade call) uses the custom model first too.
+    vi.unstubAllGlobals();
+    const textCalls = stubFetch(() => jsonReply({ choices: [{ message: { content: 'plain reply' } }] }));
+    const text = await completeWithAi(env, 'hello');
+    expect(text).toMatchObject({ ok: true, text: 'plain reply', provider: 'openai-compatible', model: 'llama3.1' });
+    expect(textCalls.map((c) => c.url)).toEqual(['http://localhost:11434/v1/chat/completions']);
+
+    // A custom model with a key env name is skipped cleanly when that secret is missing; the local model answers instead.
+    vi.unstubAllGlobals();
+    await addCustomModel(env, { name: 'Hosted', baseUrl: 'https://hosted.test/v1', model: 'hosted-m', keyEnv: 'HOSTED_MISSING_KEY' });
+    const hostedCalls = stubFetch(() => verdictReply('take'));
+    const r2 = await reviewSignalPost(env, signal(), { text: 'signal', images: [] });
+    expect(r2.model).toBe('llama3.1');
+    expect(hostedCalls.map((c) => c.url)).toEqual(['http://localhost:11434/v1/chat/completions']);
+    const st = getAiStatus(env, {}, await loadCustomModels(env));
+    expect(st.models[0]).toMatchObject({ name: 'Hosted', status: 'needs_key' });
+    expect(st.models[0].note).toContain('HOSTED_MISSING_KEY');
   });
 });
