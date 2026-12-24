@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { D1Database, D1Result, Env } from '../src/worker/env';
 import { ensureSchema, loadSettings, mapSignal, setMeta } from '../src/worker/db';
 import { checkPositions, followSignal } from '../src/worker/core';
-import { buildFillPrompt, parseFillDecision, LIVE_FILL_ACTIONS, PENDING_FILL_ACTIONS } from '../src/worker/ai';
+import { buildFillPrompt, buildFillRecheckPrompt, parseFillDecision, LIVE_FILL_ACTIONS, PENDING_FILL_ACTIONS } from '../src/worker/ai';
 import { makePriceContext } from '../src/worker/prices';
 
 /** Minimal D1-compatible wrapper around Node's built-in SQLite. */
@@ -135,6 +135,20 @@ const PAIR_XBTUSD = {
   XXBTZUSD: { altname: 'XBTUSD', wsname: 'XBT/USD', base: 'XXBT', quote: 'ZUSD', status: 'online', ordermin: '0.00006', costmin: '0.5', lot_decimals: 8, pair_decimals: 1 },
 };
 
+/** 30 hourly candles that end at the fixed price (for the AI market facts). */
+function hourlyRows(price: number): unknown[][] {
+  const hour = Math.floor(Date.now() / 3_600_000) * 3600;
+  const rows: unknown[][] = [];
+  for (let i = 0; i < 30; i++) {
+    const close = Math.round(price * (1 + (0.05 * (i - 29)) / 29) * 100) / 100;
+    const open = i === 0 ? Math.round(close * 0.999 * 100) / 100 : (rows[i - 1][4] as number);
+    const high = Math.round(Math.max(open, close) * 1.004 * 100) / 100;
+    const low = Math.round(Math.min(open, close) * 0.996 * 100) / 100;
+    rows.push([hour - (29 - i) * 3600, open, high, low, close, close, 100 + i, 10 + i]);
+  }
+  return rows;
+}
+
 /** Mock Kraken public market data with a fixed last price. */
 function krakenPublic(url: URL, price: number): Response | undefined {
   if (url.hostname !== 'api.kraken.com') return undefined;
@@ -144,6 +158,15 @@ function krakenPublic(url: URL, price: number): Response | undefined {
     return jsonRes({ error: ['EQuery:Unknown asset pair'], result: {} });
   }
   if (url.pathname === '/0/public/Ticker') return jsonRes({ error: [], result: { XBTUSD: { c: [String(price), '1'] } } });
+  if (url.pathname === '/0/public/OHLC') {
+    const interval = url.searchParams.get('interval');
+    const now = Math.floor(Date.now() / 1000);
+    const rows =
+      interval === '60'
+        ? hourlyRows(price)
+        : [1, 2, 3].map((i) => [now - (4 - i) * 60, price, price * 1.001, price * 0.999, price, price, 1, 1]);
+    return jsonRes({ error: [], result: { XBTUSD: rows, last: 0 } });
+  }
   return undefined;
 }
 
@@ -151,12 +174,21 @@ const isKilo = (url: URL) => url.hostname === 'ai-gateway.kilo.ai';
 const isPoll = (url: URL) => url.hostname === 'text.pollinations.ai';
 const kiloReply = (action: string, confidence = 80, reason = 'test reason') =>
   jsonRes({ choices: [{ message: { content: JSON.stringify({ action, confidence, reason }) } }] });
+/** Trade-call reply (lock in / re-check pass of the AI executor). */
+const kiloCallReply = (call: 'execute' | 'skip', confidence = 80, reason = 'test call') =>
+  jsonRes({ choices: [{ message: { content: JSON.stringify({ call, confidence, reason }) } }] });
+const isExecLock = (body: string) => body.includes('You are the trader of an automated crypto signal desk');
+const isRecheckPrompt = (body: string) => body.includes('RE-CHECK PASS');
+const isFillPrompt = (body: string) => body.includes('You are the fill rescue');
 
 describe('market-only entries', () => {
   it('fills a limit signal at the first Kraken price as a market position (no pending order)', async () => {
     const sigId = seedSignal({ message_id: 11, entry_type: 'limit', entry: 100 });
     seedPost(11, '#BTC long\nEntry 100\nSL 90\nTP 110, 120');
-    stubFetch((url) => krakenPublic(url, 105));
+    const calls = stubFetch((url) => {
+      if (isKilo(url)) return kiloCallReply('execute', 82, 'Setup holds at 105.');
+      return krakenPublic(url, 105);
+    });
     const settings = await loadSettings(env);
     const row = raw.prepare(`SELECT * FROM signals WHERE id = ?`).get(sigId) as Record<string, unknown>;
 
@@ -171,13 +203,46 @@ describe('market-only entries', () => {
     expect(Number(pos.qty)).toBeCloseTo(50 / 1.0026 / 105, 8);
     expect((JSON.parse(String(pos.take_profits)) as Array<{ price: number }>).map((t) => t.price)).toEqual([110, 120]);
     expect(String(pos.note)).toContain('Signal gave a limit entry; filled as a market order');
-    const sig = raw.prepare(`SELECT follow_status FROM signals WHERE id = ?`).get(sigId) as { follow_status: string };
+    expect(String(pos.note)).toContain('AI call: execute (re-check 82%)');
+    expect(pos.ai_provider).toBe('kilo');
+    expect(String(pos.ai_model).length).toBeGreaterThan(0);
+    const sig = raw.prepare(`SELECT follow_status, ai_call FROM signals WHERE id = ?`).get(sigId) as { follow_status: string; ai_call: string };
     expect(sig.follow_status).toBe('followed');
+    const call = JSON.parse(sig.ai_call) as {
+      final: string;
+      reversed: boolean;
+      error: string | null;
+      lock: { call: string; confidence: number; provider: string; model: string; reason: string };
+      recheck: { call: string; confidence: number; provider: string; reason: string };
+      price: number;
+      recheck_price: number;
+      mode: string;
+    };
+    expect(call.final).toBe('execute');
+    expect(call.reversed).toBe(false);
+    expect(call.error).toBeNull();
+    expect(call.lock).toMatchObject({ call: 'execute', confidence: 0.82, provider: 'kilo', reason: 'Setup holds at 105.' });
+    expect(call.recheck).toMatchObject({ call: 'execute', confidence: 0.82, provider: 'kilo' });
+    expect(call.price).toBe(105);
+    expect(call.recheck_price).toBe(105);
+    expect(call.mode).toBe('paper');
     const ev = raw.prepare(`SELECT type, message FROM events WHERE position_id = ?`).get(Number(pos.id)) as { type: string; message: string };
     expect(ev.type).toBe('opened');
     expect(ev.message).toContain('at market 105');
+    expect(ev.message).toContain('Trader AI: EXECUTE, re-check confirmed (82%).');
     const pending = raw.prepare(`SELECT COUNT(*) AS n FROM positions WHERE status = 'pending'`).get() as { n: number };
     expect(pending.n).toBe(0);
+    // Two AI calls: pass 1 locks the call, pass 2 re-checks it with fresh market facts.
+    const kiloCalls = calls.filter((c) => isKilo(new URL(c.url)));
+    expect(kiloCalls).toHaveLength(2);
+    expect(isExecLock(kiloCalls[0].body)).toBe(true);
+    expect(kiloCalls[0].body).toContain('#BTC long');
+    expect(kiloCalls[0].body).toContain('Kraken market facts at price 105');
+    expect(kiloCalls[0].body).toContain('Stop loss (fixed): 90');
+    expect(isRecheckPrompt(kiloCalls[1].body)).toBe(true);
+    expect(kiloCalls[1].body).toContain('You already locked this call: EXECUTE (confidence 82%).');
+    expect(kiloCalls[1].body).toContain('Your reason was: Setup holds at 105.');
+    expect(calls.some((c) => c.url.includes('/0/private/'))).toBe(false);
   });
 });
 
@@ -214,10 +279,13 @@ describe('AI fill rescue for old pending orders', () => {
     const sig = raw.prepare(`SELECT follow_note FROM signals WHERE id = ?`).get(sigId) as { follow_note: string };
     expect(sig.follow_note).toContain('filled at market 105');
 
-    const kiloCall = calls.find((c) => c.url.includes('ai-gateway.kilo.ai'));
-    expect(kiloCall?.body).toContain('OLD PENDING ORDER NOT FILLED');
-    expect(kiloCall?.body).toContain('#BTC long');
-    expect(kiloCall?.body).toContain('The action must be one of: market, wait, cancel.');
+    const kiloCalls = calls.filter((c) => c.url.includes('ai-gateway.kilo.ai'));
+    expect(kiloCalls).toHaveLength(2);
+    expect(kiloCalls[0].body).toContain('OLD PENDING ORDER NOT FILLED');
+    expect(kiloCalls[0].body).toContain('#BTC long');
+    expect(kiloCalls[0].body).toContain('The action must be one of: market, wait, cancel.');
+    expect(kiloCalls[1].body).toContain('RE-CHECK PASS');
+    expect(kiloCalls[1].body).toContain('Locked action: MARKET (confidence 86%)');
   });
 
   it('does not offer a market fill when price is at or below the stop, and cancels when the AI says cancel', async () => {
@@ -313,10 +381,11 @@ describe('AI fill rescue for old pending orders', () => {
     expect(sig.follow_note).toContain('Order kept');
 
     const aiCalls = () => calls.filter((c) => c.url.includes('ai-gateway.kilo.ai')).length;
-    expect(aiCalls()).toBe(1);
+    // Two calls: pass 1 locks WAIT, pass 2 re-checks it.
+    expect(aiCalls()).toBe(2);
     // A check before the retry time leaves the order alone and does not call the AI again.
     await checkPositions(env, settings);
-    expect(aiCalls()).toBe(1);
+    expect(aiCalls()).toBe(2);
     pos = raw.prepare(`SELECT * FROM positions WHERE id = ?`).get(posId) as Record<string, unknown>;
     expect(pos.status).toBe('pending');
   });
@@ -347,6 +416,37 @@ describe('AI fill rescue for old pending orders', () => {
     const state = JSON.parse(String((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`fill_rescue:${posId}`) as { value: string }).value)) as { lastAction: string };
     expect(state.lastAction).toBe('market');
   });
+
+  it('re-checks a locked action: a locked market fill becomes wait when the re-check changes its mind', async () => {
+    const sigId = seedSignal({ message_id: 23 });
+    seedPost(23, '#BTC long\nEntry 100\nSL 90\nTP 110, 120');
+    const posId = seedPending(sigId, 23);
+    const calls = stubFetch((url, body) => {
+      if (isKilo(url)) {
+        return isRecheckPrompt(body)
+          ? kiloReply('wait', 70, 'Momentum is weak; check again later.')
+          : kiloReply('market', 88, 'Setup is valid at 105.');
+      }
+      return krakenPublic(url, 105);
+    });
+
+    await checkPositions(env, await loadSettings(env));
+
+    const pos = raw.prepare(`SELECT * FROM positions WHERE id = ?`).get(posId) as Record<string, unknown>;
+    expect(pos.status).toBe('pending');
+    expect(pos.entry_price).toBeNull();
+    expect(String(pos.note)).toContain('WAIT (70% · kilo');
+    const state = JSON.parse(String((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`fill_rescue:${posId}`) as { value: string }).value)) as { waits: number; lastAction: string };
+    expect(state.waits).toBe(1);
+    expect(state.lastAction).toBe('wait');
+    const kiloCalls = calls.filter((c) => c.url.includes('ai-gateway.kilo.ai'));
+    expect(kiloCalls).toHaveLength(2);
+    expect(kiloCalls[1].body).toContain('RE-CHECK PASS');
+    expect(kiloCalls[1].body).toContain('Locked action: MARKET (confidence 88%) — Setup is valid at 105.');
+    const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(posId) as Array<{ type: string; message: string }>;
+    expect(evs.map((e) => e.type)).toEqual(['ai_fill_rescue']);
+    expect(evs[0].message).toContain('WAIT (70% · kilo');
+  });
 });
 
 describe('AI fill rescue for failed live market buys', () => {
@@ -360,7 +460,7 @@ describe('AI fill rescue for failed live market buys', () => {
     const sigId = seedSignal({ message_id: 51, entry_type: 'limit', entry: 100 });
     seedPost(51, '#BTC long\nEntry 100\nSL 90\nTP 110, 120');
     let addCalls = 0;
-    const calls = stubFetch((url) => {
+    const calls = stubFetch((url, body) => {
       if (url.hostname === 'api.kraken.com') {
         if (url.pathname === '/0/private/BalanceEx') return jsonRes({ error: [], result: { ZUSD: { balance: '100', hold_trade: '0' } } });
         if (url.pathname === '/0/private/AddOrder') {
@@ -371,7 +471,11 @@ describe('AI fill rescue for failed live market buys', () => {
         }
         return krakenPublic(url, 105);
       }
-      if (isKilo(url)) return kiloReply('retry', 80, 'The balance may have changed; try the market buy again.');
+      if (isKilo(url)) {
+        return isFillPrompt(body)
+          ? kiloReply('retry', 80, 'The balance may have changed; try the market buy again.')
+          : kiloCallReply('execute', 84, 'Setup holds at 105.');
+      }
       return undefined;
     });
     const settings = await loadSettings(lenv);
@@ -413,10 +517,16 @@ describe('AI fill rescue for failed live market buys', () => {
       { action: 'rescue BTC', ok: 1 },
     ]);
 
-    const kiloCall = calls.find((c) => c.url.includes('ai-gateway.kilo.ai'));
-    expect(kiloCall?.body).toContain('LIVE MARKET BUY FAILED');
-    expect(kiloCall?.body).toContain('EOrder:Insufficient funds');
-    expect(kiloCall?.body).toContain('The action must be one of: retry, cancel.');
+    const kiloCalls = calls.filter((c) => c.url.includes('ai-gateway.kilo.ai'));
+    expect(kiloCalls).toHaveLength(4); // trade call lock + re-check, then fill rescue lock + re-check
+    expect(isExecLock(kiloCalls[0].body)).toBe(true);
+    expect(isRecheckPrompt(kiloCalls[1].body)).toBe(true);
+    const fillCalls = kiloCalls.filter((c) => c.body.includes('LIVE MARKET BUY FAILED'));
+    expect(fillCalls).toHaveLength(2);
+    expect(fillCalls[0].body).toContain('EOrder:Insufficient funds');
+    expect(fillCalls[0].body).toContain('The action must be one of: retry, cancel.');
+    expect(fillCalls[1].body).toContain('RE-CHECK PASS');
+    expect(fillCalls[1].body).toContain('Locked action: RETRY (confidence 80%)');
   });
 
   it('rejects a failed live market buy when the AI is unavailable, without sending a second buy', async () => {
@@ -424,7 +534,7 @@ describe('AI fill rescue for failed live market buys', () => {
     await setMeta(lenv, 'settings', JSON.stringify({ mode: 'live', live_confirmed_trade_only: true, live_enabled_at: nowIso() }));
     const sigId = seedSignal({ message_id: 61, entry_type: 'market', entry: null });
     let addCalls = 0;
-    const calls = stubFetch((url) => {
+    const calls = stubFetch((url, body) => {
       if (url.hostname === 'api.kraken.com') {
         if (url.pathname === '/0/private/BalanceEx') return jsonRes({ error: [], result: { ZUSD: { balance: '100', hold_trade: '0' } } });
         if (url.pathname === '/0/private/AddOrder') {
@@ -433,7 +543,11 @@ describe('AI fill rescue for failed live market buys', () => {
         }
         return krakenPublic(url, 105);
       }
-      if (isKilo(url) || isPoll(url)) return jsonRes({ error: { message: 'not available' } }, 400);
+      if (isKilo(url) || isPoll(url)) {
+        // The trade call works, then the AI goes down before the fill rescue runs.
+        if (isFillPrompt(body)) return jsonRes({ error: { message: 'not available' } }, 400);
+        return isKilo(url) ? kiloCallReply('execute', 80, 'Setup holds at 105.') : undefined;
+      }
       return undefined;
     });
     const settings = await loadSettings(lenv);
@@ -466,7 +580,7 @@ describe('AI fill rescue for failed live market buys', () => {
     await setMeta(lenv, 'settings', JSON.stringify({ mode: 'live', live_confirmed_trade_only: true, live_enabled_at: nowIso() }));
     const sigId = seedSignal({ message_id: 91, entry_type: 'market', entry: null });
     let addCalls = 0;
-    const calls = stubFetch((url) => {
+    const calls = stubFetch((url, body) => {
       if (url.hostname === 'api.kraken.com') {
         if (url.pathname === '/0/private/BalanceEx') return jsonRes({ error: [], result: { ZUSD: { balance: '100', hold_trade: '0' } } });
         if (url.pathname === '/0/private/AddOrder') {
@@ -475,7 +589,7 @@ describe('AI fill rescue for failed live market buys', () => {
         }
         return krakenPublic(url, 105);
       }
-      if (isKilo(url)) return kiloReply('retry', 90, 'Try again.');
+      if (isKilo(url)) return isFillPrompt(body) ? kiloReply('retry', 90, 'Try again.') : kiloCallReply('execute', 80, 'Setup holds at 105.');
       return undefined;
     });
     const settings = await loadSettings(lenv);
@@ -484,7 +598,8 @@ describe('AI fill rescue for failed live market buys', () => {
     await followSignal(lenv, settings, mapSignal(row), makePriceContext(lenv));
 
     expect(addCalls).toBe(1);
-    expect(calls.some((c) => isKilo(new URL(c.url)))).toBe(false);
+    expect(calls.some((c) => isKilo(new URL(c.url)) && isFillPrompt(c.body))).toBe(false);
+    expect(calls.filter((c) => isKilo(new URL(c.url)))).toHaveLength(2);
     const pos = raw.prepare(`SELECT * FROM positions WHERE signal_id = ?`).get(sigId) as Record<string, unknown>;
     expect(pos.status).toBe('rejected');
     expect(pos.close_reason).toBe('live_rejected');
@@ -544,5 +659,14 @@ describe('fill rescue prompt and reply parsing', () => {
     expect(live).not.toContain('"market": fill the old pending order');
     expect(live).not.toContain('"wait": leave the order pending');
     expect(live).toContain('no borrowing');
+
+    const locked = { action: 'market' as const, confidence: 0.88, reason: 'Price is above the stop.', raw: '' };
+    const recheck = buildFillRecheckPrompt(base, PENDING_FILL_ACTIONS, locked);
+    expect(recheck).toContain('OLD PENDING ORDER NOT FILLED');
+    expect(recheck).toContain('RE-CHECK PASS');
+    expect(recheck).toContain('Locked action: MARKET (confidence 88%) — Price is above the stop.');
+    expect(recheck).toContain('The action must be one of: market, wait, cancel.');
+    expect(recheck).toContain('Current Kraken market price: 105');
+    expect(recheck.indexOf('RE-CHECK PASS')).toBeGreaterThan(recheck.indexOf('The action must be one of: market, wait, cancel.'));
   });
 });
