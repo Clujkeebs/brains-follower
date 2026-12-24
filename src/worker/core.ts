@@ -2,6 +2,7 @@
 //   common.ts     error type + constants
 //   cash.ts       paper cash ledger + free Kraken cash
 //   sync.ts       Telegram poll -> posts -> parse -> AI review -> follow; background sync
+//   watch.ts      message watch: edits, deletes confirmed with Telegram, channel gaps
 //   follow.ts     signal -> position decision and sizing (Kraken cash rules)
 //   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
 //   positions.ts  pending fills, stop/target checks, manual actions
@@ -13,6 +14,8 @@ export { ActionError, PENDING_TTL_MS, SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './co
 export { paperCash, totalCash, loadKrakenCash, pickCash } from './core/cash';
 export { runSync, runBackgroundSync, ingestSimulatedPosts, pollIntervalMs } from './core/sync';
 export type { SyncOptions, SyncResult } from './core/sync';
+export { watchDeletedPosts } from './core/watch';
+export type { WatchResult } from './core/watch';
 export { followSignal } from './core/follow';
 export { enableLive, disableLive, executeLiveEntry, processLiveExitQueue } from './core/live';
 export {

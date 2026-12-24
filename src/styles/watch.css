@@ -1,0 +1,146 @@
+/* ---------- Message watch (edits, deletions, restores) ---------- */
+
+.pill.watch {
+  font-size: 10px;
+}
+.pill.watch.deleted {
+  color: #ffc7c3;
+  background: rgba(255, 98, 89, 0.14);
+  border-color: rgba(255, 98, 89, 0.5);
+}
+.pill.watch.edited {
+  color: var(--amber);
+  background: rgba(255, 178, 36, 0.1);
+  border-color: rgba(255, 178, 36, 0.45);
+}
+.pill.watch.restored {
+  color: var(--dim);
+  background: rgba(141, 154, 172, 0.08);
+  border-color: var(--line-2);
+}
+
+.sig.deleted {
+  border-left-color: var(--red);
+}
+.sig-deleted {
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #ffc7c3;
+  background: rgba(255, 98, 89, 0.09);
+  border: 1px solid rgba(255, 98, 89, 0.32);
+  border-radius: 3px;
+}
+.sig-deleted b {
+  color: var(--red);
+}
+.sig-raw-meta .deleted {
+  color: #ff8a82;
+}
+
+.watch-panel .panel-head {
+  border-bottom: 1px solid var(--line);
+}
+.watch-body {
+  padding: 10px 14px 14px;
+}
+.watch-note {
+  margin: 0 0 9px;
+}
+.watch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 430px;
+  overflow-y: auto;
+}
+.watch-item {
+  padding: 8px 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--line-2);
+  border-radius: 3px;
+  font-size: 11.5px;
+}
+.watch-item.deleted {
+  border-left-color: var(--red);
+}
+.watch-item.edited {
+  border-left-color: var(--amber);
+}
+.watch-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+.watch-msg {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.watch-time {
+  margin-left: auto;
+  color: var(--dim-2);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.watch-fields {
+  margin-top: 3px;
+  color: var(--dim);
+  font-size: 10.5px;
+}
+.watch-text {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.watch-text span {
+  display: inline-block;
+  margin-right: 5px;
+  font-family: var(--sans);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--dim-2);
+}
+.watch-text.old {
+  color: #ffb3ae;
+}
+.watch-text.new {
+  color: #c4d0de;
+}
+.watch-links {
+  margin-top: 4px;
+  text-align: right;
+  font-size: 10.5px;
+}
+.watch-links a {
+  color: var(--dim);
+  text-decoration: none;
+}
+.watch-links a:hover {
+  color: var(--lime);
+}
+.watch-more {
+  margin-top: 8px;
+}
+
+.bot-item-meta .watch-deleted {
+  color: #ff8a82;
+}
+.bot-item-meta .watch-edited {
+  color: var(--amber);
+}
+.watch-meta {
+  margin-top: 2px;
+}
