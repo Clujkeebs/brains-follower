@@ -1,7 +1,8 @@
 // AI fill rescue prompt + reply parser.
-// Separate from the signal reviewer (whose take/skip verdict stays information only).
-// The AI only picks one action from the list the caller allows; the worker applies it and
-// keeps every Kraken cash-account rule (buys only, long only, max 1x, no borrowing).
+// Separate from the research review and the entry trade call (ai/exec.ts).
+// The AI picks one action from the list the caller allows, first as a locked action and then
+// again in a re-check pass (core/rescue.ts); the worker applies the final action and keeps
+// every Kraken cash-account rule (buys only, long only, max 1x, no borrowing).
 
 export type FillTrigger = 'live_buy_failed' | 'pending_unfilled';
 export type FillAction = 'retry' | 'market' | 'wait' | 'cancel';
@@ -85,6 +86,20 @@ export function buildFillPrompt(ctx: FillContext, allowed: FillAction[]): string
     `The action must be one of: ${allowed.join(', ')}. confidence is 0-100.`,
   ];
   return lines.join('\n');
+}
+
+/** Re-check pass: the AI reviews the action it locked in and picks the final action. */
+export function buildFillRecheckPrompt(ctx: FillContext, allowed: FillAction[], locked: FillDecision): string {
+  return [
+    buildFillPrompt(ctx, allowed),
+    '',
+    'RE-CHECK PASS. You already locked the action below.',
+    `Locked action: ${locked.action.toUpperCase()} (confidence ${Math.round(locked.confidence * 100)}%) — ${locked.reason.replace(/[.\s]+$/, '')}.`,
+    'Re-check your own decision with the facts above. Look for a mistake, changed conditions or a safer action. Keep the locked action only if it still holds; otherwise pick a different allowed action.',
+    'Answer with JSON only, no code fences:',
+    `{"action":"${allowed[0]}","confidence":0,"reason":"one short sentence: why the locked action stands or what changed"}`,
+    `The action must be one of: ${allowed.join(', ')}. confidence is 0-100.`,
+  ].join('\n');
 }
 
 /** Parse the reply. Anything that is not valid JSON with an allowed action returns null. */
