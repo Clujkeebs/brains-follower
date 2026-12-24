@@ -1,0 +1,28 @@
+// Worker core entry point. The code is split by job under src/worker/core/:
+//   common.ts     error type + constants
+//   cash.ts       paper cash ledger + free Kraken cash
+//   sync.ts       Telegram poll -> posts -> parse -> AI review -> follow; background sync
+//   follow.ts     signal -> position decision and sizing (Kraken cash rules)
+//   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
+//   positions.ts  pending fills, stop/target checks, manual actions
+//   state.ts      settings, paper reset, AI re-review, dashboard state
+//
+// index.ts and the tests import from this file, so this stays the single public surface.
+
+export { ActionError, PENDING_TTL_MS, SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './core/common';
+export { paperCash, totalCash, loadKrakenCash, pickCash } from './core/cash';
+export { runSync, runBackgroundSync, ingestSimulatedPosts, pollIntervalMs } from './core/sync';
+export type { SyncOptions, SyncResult } from './core/sync';
+export { followSignal } from './core/follow';
+export { enableLive, disableLive, executeLiveEntry, processLiveExitQueue } from './core/live';
+export {
+  checkPositions,
+  closePositionManual,
+  editPositionManual,
+  cancelPositionManual,
+  approveSignal,
+  applyManagementSignal,
+  ignoreSignal,
+} from './core/positions';
+export { buildState, updateSettings, resetPaperAccount, runAiReviewForSignal, regionFlagActive } from './core/state';
+export { safeJson } from './db';
