@@ -7,6 +7,9 @@
 //   2. An old pending order (from before entries became market-only) is still unfilled.
 //      The AI picks "market" (fill now), "wait" (check again later) or "cancel".
 //
+// The AI works in two passes like the entry trade call: pass 1 locks an action, pass 2 re-checks
+// it with the same facts. The final action is applied. If no model answers either pass, the
+// caller's safe fallback is used (live: cancel; pending: wait when allowed, else cancel).
 // The AI only picks the action. This module applies it and keeps every cash-account rule:
 // buys only, long only, max 1x, no borrowing, no invented prices, and the stop loss and take
 // profits from the signal (only targets already at or below the market price are dropped).
@@ -16,6 +19,7 @@ import type { AiProvider, PositionRow, Settings, TakeProfit } from '../../lib/ty
 import {
   LIVE_FILL_ACTIONS,
   buildFillPrompt,
+  buildFillRecheckPrompt,
   completeWithAi,
   parseFillDecision,
   type FillAction,
@@ -54,15 +58,25 @@ interface RescueDecision {
 }
 
 async function askFillAi(env: Env, ctx: FillContext, allowed: FillAction[], fallback: FillAction): Promise<RescueDecision> {
+  // Pass 1: lock in an action.
   const r = await completeWithAi(env, buildFillPrompt(ctx, allowed));
-  if (r.ok) {
-    const parsed = parseFillDecision(r.text, allowed);
-    if (parsed) {
-      return { action: parsed.action, confidence: parsed.confidence, reason: parsed.reason, provider: r.provider, model: r.model, aiAvailable: true, error: null };
-    }
+  if (!r.ok) {
+    return { action: fallback, confidence: 0, reason: 'AI unavailable', provider: r.provider, model: r.model, aiAvailable: false, error: r.error || 'No AI model is configured' };
+  }
+  const locked = parseFillDecision(r.text, allowed);
+  if (!locked) {
     return { action: fallback, confidence: 0, reason: 'AI reply was not a valid action', provider: r.provider, model: r.model, aiAvailable: false, error: 'AI reply was not a valid action' };
   }
-  return { action: fallback, confidence: 0, reason: 'AI unavailable', provider: r.provider, model: r.model, aiAvailable: false, error: r.error || 'No AI model is configured' };
+  // Pass 2: re-check the locked action.
+  const r2 = await completeWithAi(env, buildFillRecheckPrompt(ctx, allowed, locked));
+  if (!r2.ok) {
+    return { action: fallback, confidence: 0, reason: 'AI re-check unavailable', provider: r.provider, model: r.model, aiAvailable: false, error: `AI re-check unavailable: ${r2.error || 'No answer'}` };
+  }
+  const checked = parseFillDecision(r2.text, allowed);
+  if (!checked) {
+    return { action: fallback, confidence: 0, reason: 'AI re-check reply was not a valid action', provider: r.provider, model: r.model, aiAvailable: false, error: 'AI re-check reply was not a valid action' };
+  }
+  return { action: checked.action, confidence: checked.confidence, reason: checked.reason, provider: r2.provider, model: r2.model, aiAvailable: true, error: null };
 }
 
 function decisionLabel(d: RescueDecision): string {
