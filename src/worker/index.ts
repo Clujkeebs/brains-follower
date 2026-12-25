@@ -15,6 +15,7 @@ import {
   ignoreSignal,
   ingestSimulatedPosts,
   resetPaperAccount,
+  setPaperBalance,
   runAiReviewForSignal,
   removeDeskChannel,
   runBackgroundSync,
@@ -41,12 +42,21 @@ import {
   memberFollow,
   memberIgnore,
   memberReset,
+  setMemberBalance,
   signupStatus,
   updateMemberSettings,
   updatePeople,
+  agentOn,
   askAgent,
   clearChat,
   loadChat,
+  listAutomations,
+  createAutomation,
+  updateAutomation,
+  deleteAutomation,
+  listAgentRuns,
+  runAutomationNow,
+  runDueAutomations,
   updateAlerts,
   updateBoard,
   OWNER_ID,
@@ -79,6 +89,11 @@ const JSON_HEADERS = {
 
 function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), { status, headers: { ...JSON_HEADERS, ...extra } });
+}
+
+/** "$2,500" or "$2,500.50" for messages. */
+function balanceText(n: number): string {
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -181,9 +196,11 @@ async function handleCron(request: Request, env: Env, path: string): Promise<Res
   const candidate = fromHeader || fromPath;
   if (!cronKeyMatches(candidate, keys)) return json({ error: 'invalid cron key' }, 401);
   const result = await runBackgroundSync(env);
+  // Automations run after the sync. A problem here never fails the sync answer.
+  const automations = await runDueAutomations(env).catch(() => ({ ran: 0, ok: 0 }));
   const ok = result.errors.length === 0;
   // A failing sync answers 503 so scheduler logs show the failure; the JSON still holds details.
-  return json({ ok, result }, ok ? 200 : 503);
+  return json({ ok, result, automations }, ok ? 200 : 503);
 }
 
 // ---------------------------------------------------------------------------
@@ -240,10 +257,40 @@ async function handleAgent(request: Request, env: Env, method: string, userId: s
   return json(await askAgent(env, userId, body, state));
 }
 
+/** Automations of one desk. `userId` decides whose automations are listed or changed. */
+async function handleAutomations(request: Request, env: Env, method: string, userId: string, state: () => Promise<AppState>): Promise<Response> {
+  if (method === 'GET') return json({ automations: await listAutomations(env, userId), runs: await listAgentRuns(env, userId) });
+  if (method !== 'POST') return json({ error: 'not_found' }, 404);
+  const body = await readJson(request);
+  const action = String(body.action || '');
+  const id = Number(body.id);
+  const answer = async (extra: Record<string, unknown> = {}) =>
+    json({ ok: true, ...extra, automations: await listAutomations(env, userId), runs: await listAgentRuns(env, userId), state: await state() });
+  if (action === 'create') {
+    const saved = await createAutomation(env, userId, body);
+    return answer({ message: `Automation "${saved.name}" added` });
+  }
+  if (action === 'update') {
+    const saved = await updateAutomation(env, userId, id, body);
+    return answer({ message: `Automation "${saved.name}" saved` });
+  }
+  if (action === 'delete') {
+    await deleteAutomation(env, userId, id);
+    return answer({ message: 'Automation deleted' });
+  }
+  if (action === 'run') {
+    const run = await runAutomationNow(env, userId, id, { manual: true });
+    const ok = run.status !== 'error';
+    const message = run.status === 'error' ? `Automation failed: ${run.summary}` : run.status === 'skipped' ? run.summary : `${run.title}: ${run.summary}`;
+    return answer({ ok, message });
+  }
+  return json({ error: 'Send {"action":"create"|"update"|"delete"|"run", ...}' }, 400);
+}
+
 async function handleMemberApi(request: Request, env: Env, url: URL, path: string, method: string, user: FreebuffUser): Promise<Response> {
   if (method !== 'GET' && !isSameOriginRequest(request, env.APP_ORIGIN as string)) return json({ error: 'This request came from another site' }, 403);
 
-  if (path === '/api/join' && method === 'POST') await joinDesk(env, user);
+  if (path === '/api/join' && method === 'POST') await joinDesk(env, user, await readJson(request));
   const member = await loadMember(env, user.sub);
   if (!member) return json({ error: 'join', name: user.name ?? '', signup: await signupStatus(env) }, 403);
   const state = async () => buildMemberState(env, (await loadMember(env, user.sub)) ?? member);
@@ -257,12 +304,21 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
     return path === '/api/state' ? json(await state()) : done();
   }
   if (path === '/api/agent') return handleAgent(request, env, method, member.user_id, state);
+  if (path === '/api/automations') {
+    if (method === 'POST') {
+      // When the owner has switched the agent off, members cannot add, change or run automations.
+      if (!(await agentOn(env, member.user_id))) throw new ActionError('The owner of this site has switched the agent off.', 403);
+      // Automations are a normal member change; "Run now" counts as one too.
+      await countMemberAction(env, member);
+    }
+    return handleAutomations(request, env, method, member.user_id, state);
+  }
   if (method !== 'POST') return json({ error: 'not_found' }, 404);
   if (path === '/api/analytics/view') return json({ ok: true });
 
   const pos = path.match(/^\/api\/positions\/(\d+)\/(close|edit)$/);
   const sig = path.match(/^\/api\/signals\/(\d+)\/(follow|ignore|apply)$/);
-  if (!pos && !sig && !['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/account/delete'].includes(path)) return json({ error: 'not_found' }, 404);
+  if (!pos && !sig && !['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/paper/balance', '/api/account/delete'].includes(path)) return json({ error: 'not_found' }, 404);
   const body = await readJson(request);
   // Leaving is always possible, also after the daily limit.
   if (path !== '/api/account/delete') await countMemberAction(env, member);
@@ -273,6 +329,10 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
   else if (path === '/api/paper/reset') {
     if (body.confirm !== 'RESET') return json({ error: 'Type RESET to start over' }, 400);
     await memberReset(env, member);
+  } else if (path === '/api/paper/balance') {
+    // Changing the practice balance starts the practice account again with the chosen amount.
+    const next = await setMemberBalance(env, member, body.amount, { reset: body.reset !== false });
+    return done({ message: `Practice balance set to ${balanceText(next.starting_equity)}` });
   } else if (path === '/api/account/delete') {
     if (body.confirm !== 'DELETE') return json({ error: 'Type DELETE to remove your account' }, 400);
     await leaveDesk(env, member);
@@ -335,6 +395,7 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       });
     }
     if (path === '/api/agent') return await handleAgent(request, env, method, OWNER_ID, () => buildState(env));
+    if (path === '/api/automations') return await handleAutomations(request, env, method, OWNER_ID, () => buildState(env));
     if (method !== 'POST') return json({ error: 'not_found' }, 404);
 
     // Writes in live mode need the password set, because live mode can move real funds.
@@ -362,13 +423,15 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
     if (path === '/api/background/run') {
       // Owner-triggered background check from the dashboard. Same work as /api/cron, without a scheduler key.
       const result = await runBackgroundSync(env);
+      const automations = await runDueAutomations(env).catch(() => ({ ran: 0, ok: 0 }));
       const ok = result.errors.length === 0;
-      const message = ok
+      const base = ok
         ? result.polled
           ? `Background sync ok: ${result.newPosts} new item${result.newPosts === 1 ? '' : 's'}`
           : 'Background sync ok: checks are already current'
         : `Background sync finished with errors: ${result.errors.join(' | ')}`;
-      return json({ ok, result, message, state: await buildState(env) });
+      const message = automations.ran > 0 ? `${base}. Automations ran: ${automations.ran}` : base;
+      return json({ ok, result, automations, message, state: await buildState(env) });
     }
     if (path === '/api/settings') {
       const body = await readJson(request);
@@ -445,6 +508,11 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       if (settings.mode === 'live') return json({ error: 'Switch back to paper mode before resetting the paper account' }, 400);
       await resetPaperAccount(env);
       return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/paper/balance') {
+      const body = await readJson(request);
+      const next = await setPaperBalance(env, body.amount, { reset: body.reset !== false });
+      return json({ ok: true, message: `Practice balance set to ${balanceText(next.starting_equity)}`, state: await buildState(env) });
     }
 
     const aiMatch = path.match(/^\/api\/signals\/(\d+)\/ai-review$/);
@@ -574,6 +642,11 @@ export default {
   // own, so deployed sites there use an external scheduler that calls POST/GET /api/cron, plus the
   // dashboard's own checks while a tab is open.
   async scheduled(_controller: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runBackgroundSync(env).catch(() => undefined));
+    ctx.waitUntil(
+      (async () => {
+        await runBackgroundSync(env).catch(() => undefined);
+        await runDueAutomations(env).catch(() => undefined);
+      })(),
+    );
   },
 };

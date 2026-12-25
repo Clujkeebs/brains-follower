@@ -4,6 +4,8 @@ import { api, type ApiError } from './lib/api';
 import { fmtPrice, fmtSignedUsd, timeAgo } from './lib/format';
 import { BrandMark } from './components/BrandMark';
 import { signOut, Welcome, type Gate } from './components/Welcome';
+import { markSignalsSeen, resetFirstSteps } from './components/FirstSteps';
+import type { SetupChoices } from './components/Setup';
 import { totalOpenPnl } from './components/shared';
 import { Icon, type IconName } from './components/ui';
 import { AgentView } from './views/AgentView';
@@ -94,6 +96,10 @@ export default function App() {
     fetch('/api/analytics/view', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
   }, [state]);
 
+  useEffect(() => {
+    if (member && route.view === 'signals') markSignalsSeen();
+  }, [member, route.view]);
+
   // Say it once when a price alert is reached while the page is open.
   const reached = useRef<Set<number> | null>(null);
   useEffect(() => {
@@ -153,9 +159,10 @@ export default function App() {
     return null;
   };
 
-  const onJoin = async (): Promise<string | null> => {
+  const onJoin = async (choices: SetupChoices): Promise<string | null> => {
     try {
-      const res = await api<{ state: AppState }>('/api/join', { method: 'POST', body: {} });
+      const res = await api<{ state: AppState }>('/api/join', { method: 'POST', body: choices });
+      resetFirstSteps();
       setState(res.state);
       setGate(null);
       window.location.hash = '/desk';
@@ -260,7 +267,7 @@ export default function App() {
           </div>
         )}
         {view === 'desk' && <DeskView {...common} />}
-        {view === 'agent' && <AgentView {...common} />}
+        {view === 'agent' && <AgentView {...common} refresh={refresh} />}
         {view === 'signals' && <SignalsView {...common} />}
         {view === 'trades' && <TradesView {...common} />}
         {view === 'system' && <SystemView {...common} />}

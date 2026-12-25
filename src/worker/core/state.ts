@@ -161,6 +161,32 @@ export function patchSettings(current: Settings, patch: Record<string, unknown>)
   return next;
 }
 
+/** Parse a practice balance in dollars. Throws a readable error for bad values. */
+export function parsePracticeBalance(amountRaw: unknown): number {
+  const { min, max } = SETTING_LIMITS.starting_equity;
+  const empty = amountRaw === '' || amountRaw === null || amountRaw === undefined || typeof amountRaw === 'boolean';
+  const amount = empty ? NaN : Math.round(Number(amountRaw) * 100) / 100;
+  if (!Number.isFinite(amount)) throw new ActionError('Enter a practice balance in dollars');
+  if (amount < min || amount > max) {
+    throw new ActionError(`Practice balance must be between $${min.toLocaleString('en-US')} and $${max.toLocaleString('en-US')}`);
+  }
+  return amount;
+}
+
+/**
+ * Set the paper balance. With `reset`, every paper trade is cleared first, so the paper account
+ * starts again with exactly this amount. Where live trading is on, the paper balance waits.
+ */
+export async function setPaperBalance(env: Env, amountRaw: unknown, opts: { reset?: boolean } = {}): Promise<Settings> {
+  await ensureSchema(env.DB);
+  const current = await loadSettings(env);
+  if (current.mode === 'live') throw new ActionError('Switch back to paper mode before changing the practice balance');
+  const amount = parsePracticeBalance(amountRaw);
+  const next = patchSettings(current, { starting_equity: amount });
+  if (opts.reset) await resetPaperAccount(env);
+  return saveSettings(env, next);
+}
+
 /** Delete paper positions, trades and events. Signals and settings are kept. */
 export async function resetPaperAccount(env: Env): Promise<void> {
   await ensureSchema(env.DB);
@@ -376,6 +402,7 @@ export async function buildState(env: Env): Promise<AppState> {
     alerts: await loadAlerts(env, OWNER_ID),
     board: await loadBoard(env, OWNER_ID),
     agent: true,
+    asked_agent: true,
   };
 }
 

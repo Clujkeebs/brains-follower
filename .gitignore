@@ -16,4 +16,5 @@ __pycache__/
 # Private deployment details and dev screenshots
 site-id.txt
 shots/
+.shots/
 *.log

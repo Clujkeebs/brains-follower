@@ -223,6 +223,39 @@ const SCHEMA = [
     day TEXT NOT NULL,
     n INTEGER NOT NULL DEFAULT 0
   )`,
+  // Automations: scheduled tasks the desk agent runs by itself. Always scoped by user_id.
+  `CREATE TABLE IF NOT EXISTS agent_automations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    every_minutes INTEGER NOT NULL DEFAULT 0,
+    daily_at TEXT NOT NULL DEFAULT '',
+    weekdays_only INTEGER NOT NULL DEFAULT 0,
+    allow_changes INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT NOT NULL,
+    last_run_at TEXT,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_summary TEXT NOT NULL DEFAULT '',
+    run_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_automations_due ON agent_automations(enabled, next_run_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_automations_user ON agent_automations(user_id)`,
+  // Recent automation runs, newest first. Steps hold the tools the agent used.
+  `CREATE TABLE IF NOT EXISTS agent_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    automation_id INTEGER,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    steps TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_user ON agent_runs(user_id, id)`,
 ];
 
 let schemaReady = false;

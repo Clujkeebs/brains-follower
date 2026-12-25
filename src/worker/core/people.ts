@@ -4,8 +4,11 @@
 // identified only by `sub`, the stable id Freebuff gives this site. No email is stored.
 
 import type { PeopleStatus, Settings, SignupStatus } from '../../lib/types';
+import { PRESETS } from '../../config/presets';
+import { SETTING_LIMITS } from '../../config/settings';
 import type { Env } from '../env';
 import { cleanSettings, getJsonMeta, safeJson, setMeta } from '../db';
+import { OWNER_ID } from './alerts';
 import { ActionError } from './common';
 
 export const SIGNUP_KEY = 'signup';
@@ -44,6 +47,11 @@ async function limits(env: Env): Promise<{ open: boolean; max: number; chat: boo
   return { open: saved?.open !== false, max: Number.isFinite(max) ? max : DEFAULT_MAX_MEMBERS, chat: saved?.chat !== false };
 }
 
+/** True when the desk agent (chat and automations) may be used. The owner can switch it off for members. */
+export async function agentOn(env: Env, userId: string): Promise<boolean> {
+  return userId === OWNER_ID || (await getJsonMeta<{ chat?: boolean }>(env, SIGNUP_KEY))?.chat !== false;
+}
+
 export async function signupStatus(env: Env): Promise<SignupStatus> {
   if (!authConfigured(env)) return 'off';
   const { open, max } = await limits(env);
@@ -71,7 +79,30 @@ export function mapMember(env: Env, row: Record<string, unknown>): Member {
   };
 }
 
-export async function joinDesk(env: Env, user: { sub: string; name?: string }): Promise<void> {
+/** Settings from the sign-up questions. Anything not answered keeps the default. */
+function setupChoices(body: Record<string, unknown>): Partial<Settings> {
+  const chosen: Partial<Settings> = { ...MEMBER_DEFAULTS };
+  if (body.starting_equity !== undefined) {
+    const { min, max } = SETTING_LIMITS.starting_equity;
+    const cash = body.starting_equity;
+    if (typeof cash !== 'number' || !(cash >= min && cash <= max)) throw new ActionError(`Practice money must be between $${min} and $${max.toLocaleString('en-US')}`);
+    chosen.starting_equity = cash;
+  }
+  if (body.preset !== undefined) {
+    const preset = PRESETS.find((p) => p.name === body.preset);
+    if (!preset) throw new ActionError('Choose how much to risk');
+    Object.assign(chosen, Object.fromEntries(Object.entries(preset.values).map(([k, v]) => [k, Number(v)])));
+  }
+  if (body.follow_new !== undefined) {
+    if (typeof body.follow_new !== 'boolean') throw new ActionError('Choose who opens the trades');
+    chosen.follow_new = body.follow_new;
+  }
+  return chosen;
+}
+
+/** Make a desk. Joining twice keeps the first desk and its settings. */
+export async function joinDesk(env: Env, user: { sub: string; name?: string }, body: Record<string, unknown> = {}): Promise<void> {
+  const settings = setupChoices(body);
   const { open, max } = await limits(env);
   if (!open) throw new ActionError('New sign-ups are closed right now.', 403);
   const name = (user.name ?? '').trim().slice(0, 60) || 'Member';
@@ -81,7 +112,7 @@ export async function joinDesk(env: Env, user: { sub: string; name?: string }): 
      SELECT ?, ?, 'active', ?, ? WHERE (SELECT COUNT(*) FROM members WHERE status = 'active') < ?
      ON CONFLICT(user_id) DO NOTHING`,
   )
-    .bind(user.sub, name, JSON.stringify(MEMBER_DEFAULTS), new Date().toISOString(), max)
+    .bind(user.sub, name, JSON.stringify(settings), new Date().toISOString(), max)
     .run();
   if (Number(res.meta?.changes ?? 0) === 0 && !(await loadMember(env, user.sub))) throw new ActionError('Every place is taken right now. Ask the owner to add more.', 403);
 }
@@ -101,7 +132,7 @@ export async function countMemberAction(env: Env, member: Member): Promise<void>
 /** Remove a member's account and everything stored about them. */
 export async function leaveDesk(env: Env, member: Member): Promise<void> {
   await env.DB.batch(
-    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
+    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'agent_automations', 'agent_runs', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
   );
 }
 

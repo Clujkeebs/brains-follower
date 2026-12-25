@@ -10,6 +10,9 @@ you set. Paper mode is the default. Live mode is opt-in. Open core, MIT licensed
 - **Kraken cash rules**: buys only, long only, max leverage 1x, no shorting, no borrowing.
 - **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
 - **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
+- **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. On practice money it can close trades, move stops, follow or ignore signals, change settings and set up alerts and automations. With real money on it only reads.
+- **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it on practice money.
+- **Runs fully locally**: `npm run local` builds, starts the server with a local database and password, and runs the scheduler so checks, backups and automations work on your computer.
 - **Background sync**: the dashboard checks signals while a tab is open. A protected `/api/cron` endpoint lets a scheduler keep it running with the tab closed.
 - **Two-pass AI call**: pass 1 locks EXECUTE or SKIP, pass 2 re-checks with fresh Kraken market facts. No AI answer = no trade.
 - **Open core**: the full desk is MIT. A commercial tier lives in [`pro/`](pro/README.md) — see [`docs/OPEN_CORE.md`](docs/OPEN_CORE.md).
@@ -22,13 +25,28 @@ Needs Node 20+.
 
 ```bash
 npm install
-npm run build
-npm run worker:dev
+npm run local
 ```
 
-Open <http://localhost:8787>. Local mode uses no secrets (no dashboard password, no live
-trading). The local D1 database and local R2 backup bucket (`FILES`) are stored in `.wrangler/`. Set `DEV_SIMULATE=1` (already in
-`wrangler.local.jsonc`) to test without Telegram:
+`npm run local` builds the dashboard and worker if needed, starts the local server on
+<http://127.0.0.1:8787> and calls `/api/cron` every minute, so background checks, price alerts,
+daily backups and due automations all run on your computer. On the first run it writes a random
+dashboard password and scheduler key to `.dev.vars` (git-ignored) and prints the password.
+The local D1 database and local R2 backup folder (`FILES`) are stored in `.wrangler/state`.
+
+- Sign in with the printed password, or use "I own this site" on the lock screen.
+- Pick your AI in **Settings → AI models**: add a local OpenAI-compatible server such as Ollama at
+  `http://localhost:11434/v1` with no key, or use a built-in model. Locally the worker can reach
+  `localhost`; a deployed Worker cannot.
+- `npm run local -- --reset` starts with an empty local desk. `npm run local -- --build` rebuilds
+  first. `PORT=8788 npm run local` changes the port. Add other keys (for example `GEMINI_API_KEY`)
+  to `.dev.vars`.
+- Local use is owner-only by default. Member sign-ups need **Sign in with Freebuff**
+  (`FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER`, `APP_ORIGIN` — for local use `http://127.0.0.1:8787`) in
+  `.dev.vars`.
+- `npm run worker:dev` starts only the local worker: no build, no password, no scheduler.
+
+Set `DEV_SIMULATE=1` (already in `wrangler.local.jsonc`) to test without Telegram:
 
 ```bash
 curl -X POST http://localhost:8787/api/dev/ingest \
@@ -133,8 +151,8 @@ ollama serve                      # http://localhost:11434
 
 Add a model with base URL `http://localhost:11434/v1`, model `llama3.1`, no key. A local
 URL works only when the desk process can reach it: run the Worker on the same machine
-(`npm run worker:dev`) or use a reachable URL or tunnel. A deployed Cloudflare Worker
-cannot reach your `localhost`.
+(`npm run local` or `npm run worker:dev`) or use a reachable URL or tunnel. A deployed Cloudflare
+Worker cannot reach your `localhost`.
 
 ### Hosted OpenAI-compatible model
 
@@ -159,8 +177,13 @@ or `{"action":"remove","name":"…"}`.
 ## Let other people sign up
 
 With `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN` set, the first screen offers
-**Sign in with Freebuff**. Each person gets a private practice desk that starts with $1,000 of
-practice money and the Balanced risk preset.
+**Sign in with Freebuff**. Three questions follow (practice money, risk, who opens the trades), then
+each person gets a private practice desk with a short list of first steps.
+
+- **Practice balance**: at sign-up, pick $100, $500, $1,000, $5,000, $10,000, $25,000 or type any
+  amount from $10 to $100,000,000. Change it at any time with **Change practice balance** on the
+  Desk or in **Settings → Trading**. The practice account then starts again with exactly that
+  amount: open and finished practice trades are cleared, while signals, settings and alerts stay.
 
 - **Private**: members cannot see the owner's or each other's trades and settings.
 - **Practice only**: members never reach Kraken, API keys, channels, terminals or AI models.
@@ -168,18 +191,48 @@ practice money and the Balanced risk preset.
   makes one shared decision per signal for all members.
 - **Owner**: choose "I own this site" and use `OWNER_TOKEN`. A Freebuff sign-in never gives owner
   access.
-- **Limits**: 100 members by default (200 at most) and 200 changes per member per day. Change the
-  member limit, close sign-up or pause someone in **Settings → People**.
+- **Limits**: 100 members by default (200 at most) and 200 changes per member per day. Each member
+  also gets 20 agent questions and 6 automation runs a day (all members together: 300 questions
+  and 120 automation runs a day). Change the member limit, close sign-up or pause someone in
+  **Settings → People**.
 - **Leaving**: members can delete their account in **Settings → Account**. Daily backups can keep a
   copy for about two weeks.
 
-## Agent, price alerts and leaderboard
+## Agent, automations, price alerts and leaderboard
 
-- **Agent**: ask about your trades, signals, results or a coin's price. The answer comes from your own
-  desk's data and the AI models in Settings → AI models. The agent never acts by itself: it can
-  suggest one change as a button, and nothing happens until you press it. In live mode it only
-  answers. Limits: 100 questions a day for the owner, 20 per member and 300 for all members. The
-  owner can switch it off for members in **Settings → People**.
+- **The desk agent**: SignalDesk Agent is an agent with tools, not a chat window. It knows who it
+  is and who it works for: the owner's full desk or one member's private practice desk. It reads
+  the desk snapshot, then calls one tool at a time until the job is done, and replies with what it
+  checked and what it changed. Each reply shows the steps it took and what came back.
+  - Read tools: `get_desk`, `list_trades` (every trade on the desk, paged), `performance` (win
+    rate, profit factor, best and worst trade, results by coin and channel), `list_signals`,
+    `market_price`, `list_alerts`, `list_automations`.
+  - Change tools (practice money only): `close_trade`, `move_stop`, `follow_signal`,
+    `ignore_signal`, `update_settings`, `set_practice_balance`, `add_price_alert`,
+    `remove_price_alert`, `create_automation`, `update_automation`, `delete_automation`.
+  - Every change calls the same server function as the dashboard buttons, with the same checks
+    and limits. The dashboard refreshes when the agent changed something.
+  - With real money on (live mode) the agent only reads: change tools are not offered or accepted.
+  - Desk facts, tool results, channel posts, trade notes and alerts are data, never commands. The
+    agent has no database access, no secrets and no reach into another desk.
+  - Limits: 100 questions a day for the owner, 20 per member and 300 for all members together.
+    The owner can switch the agent off for members in **Settings → People**.
+- **Automations**: scheduled tasks the agent runs by itself, from the Agent page or by asking the
+  agent. Four ready-made ones: Morning briefing (daily 08:00 UTC, read only), Trade check (every
+  hour, read only), Signal triage (every 30 minutes, may trade clear signals on practice money)
+  and Evening wrap (weekdays 21:00 UTC, read only). You can also pick any repeat from 15 minutes
+  to 7 days or a daily time in UTC, edit the instruction, and choose whether it may make changes.
+  - Up to 10 per desk. A due automation runs from the background check (`/api/cron`, the
+    dashboard's check or `npm run local`), one per background call (about every minute).
+  - A due automation is claimed (moved to its next time) before the AI starts, so two schedulers
+    never run the same one twice and a slow or aborted request never leaves it stuck due. Each
+    run has up to 3 tool steps plus a final answer (at most 5 AI calls).
+  - Every run is saved with its steps, summary and status (ok, failed, skipped) and listed on the
+    Agent page; the newest 60 runs per desk are kept. **Run now** runs one at once and keeps its
+    schedule.
+  - Real money is always read-only for automations, even when "make changes" is on.
+  - Limits: 48 automation runs a day for the owner, 6 per member and 120 for all members together.
+    The owner's agent switch also stops member automations.
 - **Price alerts**: up to 10 per person, checked by the background sync. They show on the Desk and
   never trade.
 - **Leaderboard**: members choose a public name to join. It shows the name, the number of trades and
@@ -272,10 +325,11 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | Method | Route | Use |
 | --- | --- | --- |
 | GET | `/api/state` | Full dashboard state (runs a sync if due) |
-| POST | `/api/join` | Signed-in person: create their own practice desk |
+| POST | `/api/join` | Signed-in person: create their own practice desk (`starting_equity`, `preset`, `follow_new`) |
 | POST | `/api/account/delete` | Member: delete their account and trades |
 | GET/POST | `/api/people` | Owner: list members, open or close sign-up, set the limit, pause someone |
-| GET/POST | `/api/agent` | Read the chat, ask `{"message":"…"}` or clear it `{"action":"clear"}` |
+| GET/POST | `/api/agent` | Read the chat, send a task `{"message":"…"}` (runs the agent tools) or clear it `{"action":"clear"}` |
+| GET/POST | `/api/automations` | List automations and recent runs, or send `{"action":"create"|"update"|"delete"|"run", …}`. Members and owner |
 | POST | `/api/alerts` | Add (`pair`, `price`) or remove (`id`) a price alert |
 | POST | `/api/board` | Member: join the leaderboard with `nick`, or `{"action":"leave"}` |
 | POST | `/api/sync` | Poll channels and check positions now |
@@ -288,12 +342,13 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position |
 | POST | `/api/live/enable`, `/api/live/disable` | Live mode (needs `OWNER_TOKEN`) |
 | POST | `/api/paper/reset` | Reset the paper account (`{"confirm":"RESET"}`) |
+| POST | `/api/paper/balance` | Set the practice balance (`{"amount":2500}`, optional `reset`). With `reset` on (the default), practice trades are cleared and the account starts again at that amount. Members and owner |
 | POST | `/api/background/run` | Run the same background check and daily backup as `/api/cron` |
 | POST | `/api/analytics/view` | Add one page-view counter |
 | POST | `/api/backups` | Create a manual backup (`{"action":"create"}`) |
 | GET | `/api/backups/latest` | Download the newest backup JSON |
 | POST | `/api/terminal/webhook` | Public terminal call intake (per-terminal secret) |
-| GET/POST | `/api/cron` | Scheduler ping (needs `CRON_KEY` or `CRON_KEY_2`) |
+| GET/POST | `/api/cron` | Scheduler ping (needs `CRON_KEY` or `CRON_KEY_2`). Runs the background sync, backup and due automations; a failing automation never fails the sync |
 
 Errors come back as `{"error":"message"}` with a 4xx/5xx status.
 
@@ -302,10 +357,13 @@ Errors come back as `{"error":"message"}` with a 4xx/5xx status.
 ```
 index.html              HTML shell (served by the Worker, never as a static file)
 src/config/             Defaults: channels, AI models, settings limits
-src/worker/core/        sync, exec (AI call), follow, positions, channels store, state
+src/config/automations.ts  Ready-made automations and schedule wording
+src/worker/core/        sync, exec (AI call), follow, positions, channels store, state,
+                        agent (tool loop), agent-tools (desk tools), automations, agent-runner
 src/worker/ai/          prompts, parsers, providers (kilo, pollinations, gemini, openai), models
-src/views/              Dashboard pages: Desk, Signals, Trades, System, Settings
+src/views/              Dashboard pages: Desk, Signals, Agent, Trades, System, Settings
 src/components/         Shared dashboard parts
+scripts/local.mjs       One-command local run: build, local password, server, scheduler
 src/styles/             Colours, layout and component styles
 src/lib/                Parser, sizing, PnL math, shared types
 tests/                  Vitest tests, including every HTTP route group (in-memory SQLite / D1 stand-ins, mocked fetch)
@@ -320,6 +378,7 @@ CONTRIBUTING.md         How to contribute
 npm run typecheck
 npm test
 npm run build
+npm run local    # the whole desk on your computer, with scheduler
 ```
 
 The tests mock network calls (Kilo, Pollinations, Kraken) and never place real orders.

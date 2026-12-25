@@ -11,15 +11,14 @@ import { getAiStatus, loadCustomModels } from '../ai';
 import { cronKeyConfigured } from '../auth';
 import { getJsonMeta, getMeta, loadSettings, mapPosition, mapPostChange, mapSignal, safeJson } from '../db';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
-import { agentOn } from './agent';
 import { loadAlerts } from './alerts';
 import { loadBoard } from './board';
 import { loadChannels } from './channels';
 import { ActionError } from './common';
 import { aiCallShort, aiCallSummary, runEntryCall } from './exec';
-import { mapMember, type Member } from './people';
+import { agentOn, mapMember, type Member } from './people';
 import { evaluatePosition, planClose, planEdit, type LogEntry } from './positions';
-import { buildLedger, keylessAiProblems, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
+import { buildLedger, keylessAiProblems, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
 import { pollIntervalMs } from './sync';
 
 /** Terminal feeds are the owner's own connections. Members only see public Telegram channels. */
@@ -337,6 +336,14 @@ export async function memberReset(env: Env, member: Member): Promise<void> {
   await env.DB.batch(['member_positions', 'member_signals'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)));
 }
 
+/** Set a member's practice balance. With `reset`, their practice trades are cleared first. */
+export async function setMemberBalance(env: Env, member: Member, amountRaw: unknown, opts: { reset?: boolean } = {}): Promise<Settings> {
+  const amount = parsePracticeBalance(amountRaw);
+  const next = await updateMemberSettings(env, member, { starting_equity: amount });
+  if (opts.reset) await memberReset(env, member);
+  return next;
+}
+
 // ---------------------------------------------------------------------------
 // Member dashboard
 // ---------------------------------------------------------------------------
@@ -471,5 +478,6 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     alerts: await loadAlerts(env, id),
     board: await loadBoard(env, id),
     agent: await agentOn(env, id),
+    asked_agent: (await env.DB.prepare(`SELECT user_id FROM agent_chats WHERE user_id = ?`).bind(id).first()) !== null,
   };
 }

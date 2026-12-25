@@ -7,6 +7,7 @@ import { Empty, Section, Switch } from '../components/ui';
 /** Owner only: who can sign up, how many, and who has access. */
 export function PeopleSettings({ state, busy, onAct }: { state: AppState; busy: boolean; onAct: Act }) {
   const people = state.people;
+  const [copied, setCopied] = useState<boolean | null>(null);
   const [max, setMax] = useState(String(people?.max ?? ''));
   if (!people) return null;
   const active = people.members.filter((m) => m.active).length;
@@ -19,6 +20,25 @@ export function PeopleSettings({ state, busy, onAct }: { state: AppState; busy: 
           <p>Sign-up is not switched on for this site yet. Turn on Sign in with Freebuff in Sites, then deploy again.</p>
         </div>
       )}
+      <Section title="Invite people">
+        <p className="note">Send this address. The site guides them through sign-in and three short questions.</p>
+        <span className="input-row">
+          <input className="input" readOnly value={window.location.origin} aria-label="Address to share" onFocus={(e) => e.target.select()} />
+          <button
+            className="btn"
+            type="button"
+            onClick={() =>
+              navigator.clipboard
+                .writeText(window.location.origin)
+                .then(() => setCopied(true))
+                .catch(() => setCopied(false))
+            }
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </span>
+        {copied === false && <p className="meta">Copying is blocked here. Select the address and copy it yourself.</p>}
+      </Section>
       <ul className="rows">
         <li>
           <Switch checked={people.open} disabled={busy} label="New people can sign up" onChange={(open) => void save(open, people.max, open ? 'Sign-up is open' : 'Sign-up is closed')} />
@@ -36,7 +56,7 @@ export function PeopleSettings({ state, busy, onAct }: { state: AppState; busy: 
           />
           <div>
             <b>People can use the agent</b>
-            <span className="meta">Each person gets 20 questions a day. They use the same AI as your trades.</span>
+            <span className="meta">Each person gets 20 questions and 6 automation runs a day. They use the same AI as your trades.</span>
           </div>
         </li>
       </ul>
@@ -58,7 +78,7 @@ export function PeopleSettings({ state, busy, onAct }: { state: AppState; busy: 
       </form>
       <Section title={`People (${active} of ${people.max})`}>
         {people.members.length === 0 ? (
-          <Empty title="Nobody has joined yet">Share the address of this site to invite people.</Empty>
+          <Empty title="Nobody has joined yet">Copy the address above and send it to someone.</Empty>
         ) : (
           <ul className="rows">
             {people.members.map((m) => (

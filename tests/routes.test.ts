@@ -114,7 +114,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   raw.exec(
-    `DELETE FROM post_changes; DELETE FROM post_revisions; DELETE FROM events; DELETE FROM live_log; DELETE FROM positions; DELETE FROM signals; DELETE FROM posts; DELETE FROM analytics_daily; DELETE FROM meta;`,
+    `DELETE FROM post_changes; DELETE FROM post_revisions; DELETE FROM events; DELETE FROM live_log; DELETE FROM positions; DELETE FROM signals; DELETE FROM posts; DELETE FROM analytics_daily; DELETE FROM agent_chats; DELETE FROM agent_automations; DELETE FROM agent_runs; DELETE FROM meta;`,
   );
   bucket = new MemoryR2();
   env = { DB: db, FILES: bucket as unknown as R2Bucket, OWNER_TOKEN: OWNER, SECRET_PATH: GATE, CRON_KEY: KEY_1, CRON_KEY_2: KEY_2 } as Env;
@@ -142,6 +142,8 @@ describe('owner lock', () => {
     ['POST', '/api/settings'],
     ['POST', '/api/live/enable'],
     ['POST', '/api/paper/reset'],
+    ['GET', '/api/automations'],
+    ['POST', '/api/automations'],
   ];
 
   it.each(PRIVATE)('%s %s answers 401 without the password and does no work', async (method, path) => {
@@ -320,6 +322,61 @@ describe('/api/terminals and /api/terminal/webhook', () => {
   });
 });
 
+describe('POST /api/paper/balance', () => {
+  const now = () => new Date().toISOString();
+  const addPaperPosition = (status: 'open' | 'closed', realized = 0) =>
+    raw
+      .prepare(
+        `INSERT INTO positions (mode, pair, direction, status, entry_type, entry_price, stop_loss, initial_stop_loss, take_profits, leverage, qty, initial_qty, risk_amount, realized_pnl, fees, created_at, updated_at)
+         VALUES ('paper', 'BTC', 'long', ?, 'market', 100, 90, 90, '[]', 1, 1, 1, 10, ?, 0, ?, ?)`,
+      )
+      .run(status, realized, now(), now());
+
+  it('sets the paper balance and, with reset, starts the paper account again at that amount', async () => {
+    expect((await post('/api/settings', { position_size_pct: 42 }, { owner: true })).status).toBe(200);
+    addPaperPosition('closed', 25);
+    addPaperPosition('open');
+    const res = await post('/api/paper/balance', { amount: 2500, reset: true }, { owner: true });
+    expect(res.status).toBe(200);
+    const body = await read(res);
+    expect(body.message).toBe('Practice balance set to $2,500');
+    expect(body.state.settings).toMatchObject({ starting_equity: 2500, position_size_pct: 42 });
+    expect(body.state.account).toMatchObject({ equity: 2500, startingEquity: 2500, freePaperCash: 2500 });
+    expect(body.state.positions).toEqual([]);
+    expect(body.state.trades).toEqual([]);
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM positions`).get()).toEqual({ n: 0 });
+    expect((await read(await call('/api/state', { owner: true }))).settings.starting_equity).toBe(2500);
+  });
+
+  it('keeps trades when reset is false, and takes any amount from $10 to $100,000,000', async () => {
+    addPaperPosition('open');
+    const res = await post('/api/paper/balance', { amount: 12345.67, reset: false }, { owner: true });
+    expect(res.status).toBe(200);
+    const body = await read(res);
+    expect(body.message).toBe('Practice balance set to $12,345.67');
+    expect(body.state.positions).toHaveLength(1);
+    expect(body.state.account.startingEquity).toBe(12345.67);
+    expect(body.state.account.freePaperCash).toBeCloseTo(12345.67 - 100, 6);
+    expect((await post('/api/paper/balance', { amount: 100_000_000, reset: false }, { owner: true })).status).toBe(200);
+    expect((await post('/api/paper/balance', { amount: 10, reset: false }, { owner: true })).status).toBe(200);
+  });
+
+  it('refuses bad amounts and is off while live trading is on', async () => {
+    for (const amount of [9.99, 100_000_001, 'abc', '', null, undefined, true]) {
+      const res = await post('/api/paper/balance', { amount }, { owner: true });
+      expect(res.status, JSON.stringify(amount)).toBe(400);
+    }
+    expect((await read(await call('/api/state', { owner: true }))).settings.starting_equity).toBe(50);
+    await setMeta(env, 'settings', JSON.stringify({ mode: 'live', starting_equity: 50 }));
+    const live = await post('/api/paper/balance', { amount: 1000 }, { owner: true });
+    expect(live.status).toBe(400);
+    expect((await read(live)).error).toContain('paper mode');
+    expect((await read(await call('/api/state', { owner: true }))).settings.starting_equity).toBe(50);
+    // A member's call can never change the owner's balance.
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM positions`).get()).toEqual({ n: 0 });
+  });
+});
+
 describe('live mode guard', () => {
   it('starts in paper mode and refuses live mode without Kraken keys', async () => {
     await addWebhookTerminal();
@@ -359,5 +416,60 @@ describe('errors and page gate', () => {
     expect((await call('/', { env: { ...env, OWNER_TOKEN: undefined } as Env })).status).toBe(404);
     for (const path of ['/s/', '/s/wrong/', '/index.html']) expect((await call(path)).status).toBe(404);
     expect((await call('/', { owner: true })).status).toBe(200);
+  });
+});
+
+describe('/api/automations', () => {
+  it('lets the owner add, change, run and delete automations, and runs due ones from cron', async () => {
+    expect(await read(await call('/api/automations', { owner: true }))).toEqual({ automations: [], runs: [] });
+
+    const add = await post('/api/automations', { action: 'create', name: 'Trade check', instruction: 'Check my open trades.', every_minutes: 60 }, { owner: true });
+    expect(add.status).toBe(200);
+    const body = await read(add);
+    expect(body.message).toBe('Automation "Trade check" added');
+    expect(body.automations).toMatchObject([{ name: 'Trade check', instruction: 'Check my open trades.', every_minutes: 60, daily_at: '', enabled: true, allow_changes: false }]);
+    expect(body.state.viewer.role).toBe('owner');
+    const a = body.automations[0];
+
+    const upd = await read(await post('/api/automations', { action: 'update', id: a.id, enabled: false, allow_changes: true }, { owner: true }));
+    expect(upd.automations[0]).toMatchObject({ id: a.id, enabled: false, allow_changes: true, every_minutes: 60 });
+    const bad: Array<[Record<string, unknown>, number]> = [
+      [{ action: 'create', name: 'Bad', instruction: 'x', every_minutes: 5 }, 400],
+      [{ action: 'create', name: 'Bad', instruction: 'x', daily_at: '9pm' }, 400],
+      [{ action: 'update', id: 999, enabled: false }, 404],
+      [{ action: 'delete', id: 999 }, 404],
+      [{ action: 'run', id: 999 }, 404],
+      [{ action: 'nope' }, 400],
+    ];
+    for (const [payload, status] of bad) expect((await post('/api/automations', payload, { owner: true })).status, JSON.stringify(payload)).toBe(status);
+
+    // With no AI reachable in tests, a manual run records the failure and says so; the route does not crash.
+    const ran = await read(await post('/api/automations', { action: 'run', id: a.id }, { owner: true }));
+    expect(ran.ok).toBe(false);
+    expect(ran.message).toBe('Automation failed: The AI is not answering right now. Try again in a minute.');
+    expect(ran.runs[0]).toMatchObject({ automation_id: a.id, title: 'Trade check', status: 'error', summary: 'The AI is not answering right now. Try again in a minute.' });
+    expect(ran.automations[0]).toMatchObject({ last_status: 'error', last_summary: 'The AI is not answering right now. Try again in a minute.' });
+
+    const del = await read(await post('/api/automations', { action: 'delete', id: a.id }, { owner: true }));
+    expect(del.message).toBe('Automation deleted');
+    expect(del.automations).toEqual([]);
+    expect(del.runs).toHaveLength(1);
+
+    // A due automation runs from cron. Its AI failure is saved on the run and never fails the sync answer.
+    const due = await read(await post('/api/automations', { action: 'create', name: 'Due check', instruction: 'Check my trades.', daily_at: '08:00' }, { owner: true }));
+    const dueId = due.automations[0].id;
+    raw.prepare(`UPDATE agent_automations SET next_run_at = ? WHERE id = ?`).run(new Date(Date.now() - 60_000).toISOString(), dueId);
+    await addWebhookTerminal();
+    const cron = await post('/api/cron', {}, { headers: { 'x-cron-key': KEY_1 } });
+    expect(cron.status).toBe(200);
+    const cronBody = await read(cron);
+    expect(cronBody.ok).toBe(true);
+    expect(cronBody.automations).toEqual({ ran: 1, ok: 0 });
+    const after = raw.prepare(`SELECT last_status, next_run_at FROM agent_automations WHERE id = ?`).get(dueId) as { last_status: string; next_run_at: string };
+    expect(after.last_status).toBe('error');
+    expect(Date.parse(after.next_run_at)).toBeGreaterThan(Date.now());
+    const again = await read(await post('/api/cron', {}, { headers: { 'x-cron-key': KEY_1 } }));
+    expect(again.ok).toBe(true);
+    expect(again.automations).toEqual({ ran: 0, ok: 0 });
   });
 });

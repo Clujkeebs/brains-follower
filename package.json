@@ -12,7 +12,8 @@
     "build": "vite build && node scripts/build-worker.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "worker:dev": "wrangler dev --config wrangler.local.jsonc --port 8787"
+    "worker:dev": "wrangler dev --config wrangler.local.jsonc --port 8787",
+    "local": "node scripts/local.mjs"
   },
   "dependencies": {
     "@freebuff/auth": "^0.1.0",

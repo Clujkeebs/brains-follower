@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import type { AppState } from '../lib/types';
 import type { Act } from '../lib/api';
 import { fmtPct, fmtR, fmtSignedPct, fmtSignedUsd, fmtUsd } from '../lib/format';
 import { Alerts } from '../components/Alerts';
+import { BalanceDialog } from '../components/BalanceDialog';
 import { EquityChart } from '../components/EquityChart';
+import { FirstSteps } from '../components/FirstSteps';
 import { PositionCard } from '../components/PositionCard';
 import { Relay } from '../components/Relay';
 import { SignalCard } from '../components/SignalCard';
@@ -30,6 +33,7 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
   const review = state.signals.filter((s) => s.follow_status === 'needs_review');
   const latest = state.signals.filter((s) => s.kind === 'signal' && s.follow_status !== 'needs_review').slice(0, 2);
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
+  const [balanceOpen, setBalanceOpen] = useState(false);
 
   return (
     <div className="desk">
@@ -43,6 +47,11 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
             </span>{' '}
             since {fmtUsd(stats.startingEquity)}
           </p>
+          {!live && (
+            <button className="text-btn hero-balance" type="button" onClick={() => setBalanceOpen(true)}>
+              Change practice balance
+            </button>
+          )}
           <p className="hero-line">{headline(state)}</p>
         </div>
         <dl className="scores">
@@ -64,6 +73,8 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
           </div>
         </dl>
       </div>
+
+      {state.viewer.role === 'member' && <FirstSteps state={state} go={go} />}
 
       <Relay state={state} now={now} />
 
@@ -122,6 +133,7 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
         <Alerts state={state} busy={busy} onAct={onAct} />
         </div>
       </div>
+      {balanceOpen && <BalanceDialog state={state} busy={busy} onAct={onAct} onClose={() => setBalanceOpen(false)} />}
     </div>
   );
 }

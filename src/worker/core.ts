@@ -13,7 +13,10 @@
 //   backups.ts    private R2 database backups (manual + daily)
 //   people.ts     sign-up limits, joining, leaving, owner controls
 //   members.ts    private paper desks of people who signed up
-//   agent.ts      desk agent chat: answers from one desk, suggests actions, never acts
+//   agent.ts      desk agent: prompt, JSON tool loop, chat with step traces
+//   agent-tools.ts  tools the agent may use (read + paper changes), scoped to one desk
+//   automations.ts  scheduled agent tasks: storage, checks, schedules
+//   agent-runner.ts runs due automations and manual runs from the background sync
 //   alerts.ts     price alerts
 //   board.ts      opt-in leaderboard of practice results
 //   state.ts      settings, paper reset, AI re-review, dashboard state
@@ -39,11 +42,14 @@ export {
   applyManagementSignal,
   ignoreSignal,
 } from './core/positions';
-export { buildState, updateSettings, resetPaperAccount, runAiReviewForSignal, regionFlagActive } from './core/state';
-export { signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, MEMBER_ACTIONS_PER_DAY } from './core/people';
+export { buildState, updateSettings, resetPaperAccount, setPaperBalance, parsePracticeBalance, runAiReviewForSignal, regionFlagActive } from './core/state';
+export { agentOn, signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, MEMBER_ACTIONS_PER_DAY } from './core/people';
 export type { Member } from './core/people';
-export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberReset } from './core/members';
-export { askAgent, loadChat, clearChat, checkAction, coinsIn, parseAgentReply, AGENT_PER_DAY, AGENT_MEMBERS_PER_DAY } from './core/agent';
+export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberReset, setMemberBalance } from './core/members';
+export { askAgent, loadChat, clearChat, runAgentLoop, AGENT_PER_DAY, AGENT_MEMBERS_PER_DAY, AGENT_MAX_STEPS } from './core/agent';
+export { AGENT_TOOL_SPECS, CHANGE_TOOL_NAMES } from './core/agent-tools';
+export { listAutomations, createAutomation, updateAutomation, deleteAutomation, listAgentRuns, AUTOMATION_RUNS_PER_DAY, AUTOMATION_MEMBER_RUNS_PER_DAY, MAX_AUTOMATIONS } from './core/automations';
+export { runAutomationNow, runDueAutomations, AUTOMATION_MAX_STEPS, AUTOMATION_BATCH } from './core/agent-runner';
 export { checkAlerts, updateAlerts, MAX_ALERTS, OWNER_ID } from './core/alerts';
 export { updateBoard } from './core/board';
 export { loadChannels, activeChannelList, addDeskChannel, removeDeskChannel, setDeskChannelEnabled, applyChannelToggleMap } from './core/channels';

@@ -466,18 +466,57 @@ export interface Leaderboard {
   rows: Array<{ nick: string; trades: number; wins: number; total_r: number; you: boolean }>;
 }
 
+/** One tool the agent used while it worked on a reply or an automation. */
+export interface AgentStep {
+  /** Tool name, for example close_trade or list_trades. */
+  tool: string;
+  /** Short plain label of what the step did, for example "Close BTC trade". */
+  label: string;
+  ok: boolean;
+  /** What came back, in a few words. Errors are shown here too. */
+  detail: string;
+}
+
 export interface AgentMessage {
   role: 'user' | 'agent';
   text: string;
   at: string;
+  /** Tools the agent used for this reply. Empty for a plain answer. */
+  steps?: AgentStep[];
 }
 
-/** A button the agent suggests. It calls a normal route, and only when the person presses it. */
-export interface AgentAction {
-  label: string;
-  path: string;
-  body: Record<string, unknown>;
-  done: string;
+/** A scheduled task the desk agent runs on its own (briefing, trade check, signal triage...). */
+export interface Automation {
+  id: number;
+  name: string;
+  /** What the agent is asked to do, in plain words. */
+  instruction: string;
+  /** Minutes between runs. 0 means it runs at daily_at instead. */
+  every_minutes: number;
+  /** Time of day in UTC, HH:MM. Empty when every_minutes is set. */
+  daily_at: string;
+  weekdays_only: boolean;
+  /** The agent may use change tools during this automation (practice money only). */
+  allow_changes: boolean;
+  enabled: boolean;
+  /** Next run, ISO time. */
+  next_run_at: string;
+  last_run_at: string | null;
+  last_status: 'ok' | 'error' | 'skipped' | null;
+  last_summary: string;
+  run_count: number;
+  created_at: string;
+}
+
+/** One recorded run of an automation. */
+export interface AgentRun {
+  id: number;
+  automation_id: number | null;
+  title: string;
+  status: 'ok' | 'error' | 'skipped';
+  summary: string;
+  steps: AgentStep[];
+  created_at: string;
 }
 
 export interface AppState {
@@ -516,4 +555,6 @@ export interface AppState {
   board: Leaderboard;
   /** False when the owner switched the agent off for members. */
   agent: boolean;
+  /** True after the first question to the agent. */
+  asked_agent: boolean;
 }

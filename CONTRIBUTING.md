@@ -19,7 +19,8 @@ npm install
 npm run typecheck
 npm test
 npm run build
-npm run worker:dev   # local Worker + D1 on http://localhost:8787
+npm run local        # build if needed, local password, server + scheduler on http://127.0.0.1:8787
+npm run worker:dev   # local Worker + D1 only
 ```
 
 For the dashboard UI with hot reload, keep `npm run worker:dev` running and start

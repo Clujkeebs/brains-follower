@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { SignupStatus } from '../lib/types';
 import { BrandMark } from './BrandMark';
 import { LockScreen } from './LockScreen';
+import { Setup, type SetupChoices } from './Setup';
 
 export type Gate = { kind: 'signed-out'; signup: SignupStatus } | { kind: 'join'; signup: SignupStatus; name: string };
 
@@ -15,56 +16,25 @@ export async function signOut(): Promise<void> {
 }
 
 /** First screen for anyone who is not signed in. */
-export function Welcome({ gate, onPassword, onJoin, onSignedOut }: { gate: Gate; onPassword: (password: string, remember: boolean) => Promise<string | null>; onJoin: () => Promise<string | null>; onSignedOut: () => void }) {
+export function Welcome({ gate, onPassword, onJoin, onSignedOut }: { gate: Gate; onPassword: (password: string, remember: boolean) => Promise<string | null>; onJoin: (choices: SetupChoices) => Promise<string | null>; onSignedOut: () => void }) {
   const [owner, setOwner] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   if (gate.kind === 'signed-out' && (owner || gate.signup === 'off')) return <LockScreen onSubmit={onPassword} onBack={gate.signup === 'off' ? undefined : () => setOwner(false)} />;
 
   if (gate.kind === 'join') {
     const first = gate.name.trim().split(/\s+/)[0];
-    const room = gate.signup === 'open';
+    const leave = async () => {
+      await signOut();
+      onSignedOut();
+    };
+    if (gate.signup === 'open') return <Setup name={first} onJoin={onJoin} onSignOut={() => void leave()} />;
     return (
       <main className="boot">
         <div className="welcome">
           <BrandMark />
-          <h1>{room ? `Welcome${first ? `, ${first}` : ''}` : 'No places left'}</h1>
-          {room ? (
-            <>
-              <p className="lede">Your desk starts with $1,000 of practice money. It opens trades at real Kraken prices when the AI agrees with a signal.</p>
-              <ul className="points">
-                <li>No real money can be used here.</li>
-                <li>Practice results do not promise real profits. This is not financial advice.</li>
-                <li>The site owner can see your name and how many trades you have open.</li>
-              </ul>
-              <button
-                className="btn primary block"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  setError(await onJoin());
-                  setBusy(false);
-                }}
-              >
-                {busy ? 'Creating…' : 'Create my desk'}
-              </button>
-            </>
-          ) : (
-            <p className="lede">{gate.signup === 'full' ? 'Every place is taken right now. Ask the owner to add more, then come back.' : 'New sign-ups are closed right now.'}</p>
-          )}
-          {error && (
-            <p className="error-text" role="alert">
-              {error}
-            </p>
-          )}
-          <button
-            className="text-btn"
-            onClick={async () => {
-              await signOut();
-              onSignedOut();
-            }}
-          >
+          <h1>{gate.signup === 'full' ? 'No places left' : 'Sign-ups are closed'}</h1>
+          <p className="lede">{gate.signup === 'full' ? 'Every place is taken right now. Ask the owner to add more, then come back.' : 'The owner is not taking new people right now.'}</p>
+          <button className="text-btn" onClick={() => void leave()}>
             Sign out
           </button>
         </div>
@@ -77,12 +47,26 @@ export function Welcome({ gate, onPassword, onJoin, onSignedOut }: { gate: Gate;
       <div className="welcome">
         <BrandMark />
         <h1>Practice trading Telegram signals</h1>
-        <p className="lede">SignalDesk reads public crypto channels, asks an AI about each signal, and trades it with practice money at real prices.</p>
+        <p className="lede">Learn how signals really turn out, without risking your money.</p>
+        <ol className="how">
+          <li>
+            <b>A channel posts a signal</b>
+            <span>SignalDesk reads public crypto channels day and night.</span>
+          </li>
+          <li>
+            <b>An AI checks it</b>
+            <span>It says buy or skip, and tells you why.</span>
+          </li>
+          <li>
+            <b>You practice the trade</b>
+            <span>Your practice money buys at the real Kraken price.</span>
+          </li>
+        </ol>
         {NO_ROOM[gate.signup] && <p className="notice warn">{NO_ROOM[gate.signup]}</p>}
         <a className="btn primary block" href="/auth/freebuff/signin?returnTo=/">
           Sign in with Freebuff
         </a>
-        <p className="meta">New here? The same button makes your account. You can use Google, GitHub or Apple.</p>
+        <p className="meta">New here? The same button makes your account. Then three quick questions, and your desk is ready.</p>
         <button className="text-btn" onClick={() => setOwner(true)}>
           I own this site
         </button>

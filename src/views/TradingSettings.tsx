@@ -1,5 +1,7 @@
+import { useState } from 'react';
 import type { AppState, Settings } from '../lib/types';
 import type { Act } from '../lib/api';
+import { BalanceDialog } from '../components/BalanceDialog';
 import { PRESETS, type RiskPreset } from '../config/presets';
 import { allocateTakeProfits } from '../lib/engine';
 import { fmtUsd } from '../lib/format';
@@ -15,7 +17,6 @@ export interface Draft {
   max_trades_per_day: string;
   tp_weights: string;
   custom_rules: string;
-  starting_equity: string;
   fee_pct: string;
   poll_interval_sec: string;
 }
@@ -31,7 +32,6 @@ export function toDraft(s: Settings): Draft {
     max_trades_per_day: String(s.max_trades_per_day ?? 0),
     tp_weights: s.tp_weights.join(', '),
     custom_rules: s.custom_rules ?? '',
-    starting_equity: String(s.starting_equity),
     fee_pct: String(s.fee_pct),
     poll_interval_sec: String(s.poll_interval_sec),
   };
@@ -57,7 +57,6 @@ export function fromDraft(d: Draft): Record<string, unknown> {
     max_trades_per_day: num(d.max_trades_per_day),
     tp_weights: parseWeights(d.tp_weights),
     custom_rules: d.custom_rules,
-    starting_equity: num(d.starting_equity),
     fee_pct: num(d.fee_pct),
     poll_interval_sec: num(d.poll_interval_sec),
   };
@@ -83,6 +82,7 @@ function NumField({ label, help, unit, value, onChange, min, max, step = 1 }: { 
 }
 
 export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state: AppState; busy: boolean; onAct: Act; draft: Draft | null; setDraft: (d: Draft | null) => void }) {
+  const [balanceOpen, setBalanceOpen] = useState(false);
   const saved = toDraft(state.settings);
   const d = draft ?? saved;
   const dirty = JSON.stringify(d) !== JSON.stringify(saved);
@@ -96,6 +96,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
   const weights = parseWeights(d.tp_weights).filter((x) => Number.isFinite(x) && x > 0);
 
   return (
+    <>
     <form
       className="form"
       onSubmit={async (e) => {
@@ -163,7 +164,18 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           </label>
           {!member && <NumField label="Read channels every" unit="seconds" min={30} max={3600} value={d.poll_interval_sec} onChange={(v) => set({ poll_interval_sec: v })} help="120 stays inside the free database limit." />}
           <NumField label="Kraken fee per side" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account.' : 'Taken from paper results. Check your own Kraken fee level.'} />
-          <NumField label={member ? 'Practice money to start with' : 'Paper starting cash'} unit="$" min={10} max={100000000} step={0.01} value={d.starting_equity} onChange={(v) => set({ starting_equity: v })} help={member ? 'Changing this moves your balance up or down.' : 'Live trading uses your Kraken balance instead.'} />
+          <div className="field balance-field">
+            <span>Practice balance</span>
+            <div className="input-row">
+              <b className="balance-now num">{fmtUsd(state.settings.starting_equity)}</b>
+              <button className="btn" type="button" disabled={live} onClick={() => setBalanceOpen(true)} aria-describedby="practice-balance-help">
+                Change balance
+              </button>
+            </div>
+            <small id="practice-balance-help">
+              {live ? 'Live trading uses your Kraken balance. Switch to paper mode to change this.' : 'Choose any amount. It starts your practice account again with that balance, so open and finished trades are cleared.'}
+            </small>
+          </div>
         </div>
       </fieldset>
 
@@ -179,5 +191,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
         </div>
       )}
     </form>
+    {balanceOpen && <BalanceDialog state={state} busy={busy} onAct={onAct} onClose={() => setBalanceOpen(false)} />}
+    </>
   );
 }

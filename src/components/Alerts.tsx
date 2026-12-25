@@ -44,7 +44,7 @@ export function Alerts({ state, busy, onAct }: { state: AppState; busy: boolean;
       >
         <label className="field">
           <span>Coin</span>
-          <input className="input" value={coin} maxLength={15} autoCapitalize="characters" autoComplete="off" placeholder="BTC" onChange={(e) => setCoin(e.target.value)} />
+          <input id="alert-coin" className="input" value={coin} maxLength={15} autoCapitalize="characters" autoComplete="off" placeholder="BTC" onChange={(e) => setCoin(e.target.value)} />
         </label>
         <label className="field">
           <span>Price in $</span>

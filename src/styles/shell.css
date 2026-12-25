@@ -246,3 +246,101 @@
     clip-path: inset(50%);
   }
 }
+
+/* ---------- Sign-up ---------- */
+.how {
+  display: grid;
+  gap: 14px;
+  counter-reset: how;
+}
+.how li {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  column-gap: 12px;
+  counter-increment: how;
+}
+.how li::before {
+  content: counter(how);
+  grid-row: span 2;
+  width: 28px;
+  height: 28px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 28px;
+  text-align: center;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) var(--wash), transparent);
+  border-radius: 50%;
+}
+.how span {
+  font-size: 14px;
+  color: var(--ink-2);
+}
+.setup {
+  justify-items: stretch;
+  width: min(460px, calc(100vw - 40px));
+}
+.setup h1:focus {
+  outline: none;
+}
+.setup-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.setup-bar {
+  height: 4px;
+  background: var(--line);
+  border-radius: 2px;
+}
+.setup-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: width 0.2s ease-out;
+}
+.setup .presets {
+  grid-template-columns: repeat(3, 1fr);
+}
+.setup .presets.one {
+  grid-template-columns: 1fr;
+}
+.setup-nav {
+  display: flex;
+  gap: 8px;
+}
+.setup-nav .primary {
+  flex: 1;
+}
+.setup > .text-btn {
+  justify-self: start;
+}
+
+/* ---------- First steps ---------- */
+.tick {
+  display: grid;
+  flex: none;
+  place-content: center;
+  width: 24px;
+  height: 24px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  border: 2px solid var(--line);
+  border-radius: 50%;
+}
+.first-steps .done .tick {
+  color: var(--ground);
+  background: var(--up);
+  border-color: var(--up);
+}
+.first-steps .done b {
+  font-weight: 500;
+  color: var(--ink-3);
+}
+/* Every question starts at the same height, so the page does not jump between steps. */
+.boot:has(.setup) {
+  align-content: start;
+  padding-top: max(24px, 10vh);
+}
