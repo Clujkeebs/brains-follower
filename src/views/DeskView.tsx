@@ -1,6 +1,7 @@
 import type { AppState } from '../lib/types';
 import type { Act } from '../lib/api';
 import { fmtPct, fmtR, fmtSignedPct, fmtSignedUsd, fmtUsd } from '../lib/format';
+import { Alerts } from '../components/Alerts';
 import { EquityChart } from '../components/EquityChart';
 import { PositionCard } from '../components/PositionCard';
 import { Relay } from '../components/Relay';
@@ -34,7 +35,7 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
     <div className="desk">
       <div className="hero">
         <div className="hero-figure">
-          <p className="hero-label">{live ? 'Live results' : 'Paper account'}</p>
+          <p className="hero-label">{live ? 'Live results' : state.viewer.role === 'member' ? 'Practice account' : 'Paper account'}</p>
           <p className="hero-value num">{fmtUsd(equity)}</p>
           <p className="hero-change num">
             <span className={signTone(change)}>
@@ -99,6 +100,7 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
           )}
         </Section>
 
+        <div className="stack-sections">
         <Section
           title="Latest signals"
           aside={
@@ -117,6 +119,8 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
             </div>
           )}
         </Section>
+        <Alerts state={state} busy={busy} onAct={onAct} />
+        </div>
       </div>
     </div>
   );

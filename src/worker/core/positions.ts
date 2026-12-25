@@ -1,6 +1,6 @@
 // Position tracking (stop / target hits, AI fill rescue for old pending orders) and manual actions on positions and signals.
 
-import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type PositionLike } from '../../lib/engine';
+import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type Candle, type PositionLike } from '../../lib/engine';
 import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, addLiveLog, ensureSchema, getJsonMeta, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
@@ -84,6 +84,68 @@ async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: 
   await rescuePendingEntry(env, settings, pos, ref, ctx, now);
 }
 
+export interface LogEntry {
+  ts: string;
+  type: string;
+  price: number | null;
+  qty: number | null;
+  pnl: number | null;
+  message: string;
+}
+
+/** Run the unseen candles over one open trade. Changes nothing itself: the caller saves the result. */
+export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: number, feePct: number, now: number) {
+  const nowIso = new Date(now).toISOString();
+  const state: PositionLike = {
+    direction: pos.direction,
+    entryPrice: pos.entry_price as number,
+    stopLoss: pos.stop_loss,
+    qty: pos.qty,
+    initialQty: pos.initial_qty,
+    takeProfits: pos.take_profits.map((t) => ({ ...t })),
+    realizedPnl: pos.realized_pnl,
+    fees: pos.fees,
+    initialRisk: pos.risk_amount,
+  };
+  const events: LogEntry[] = [];
+  const exits: Array<{ qty: number; reason: string }> = [];
+  let slHit = false;
+  let tpHit = false;
+  for (const candle of candles) {
+    if (candle.time + 60_000 <= sinceMs) continue;
+    for (const ev of evaluateCandle(state, candle, feePct)) {
+      const n = (ev.tpIndex ?? 0) + 1;
+      const base = { ts: new Date(Math.min(ev.ts, now)).toISOString(), price: ev.price, qty: ev.qty, pnl: round(ev.pnl, 6) };
+      if (ev.type === 'sl') {
+        slHit = true;
+        exits.push({ qty: ev.qty, reason: 'stop_loss' });
+        events.push({ ...base, type: 'sl_hit', message: `Stop loss hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} for ${round(ev.pnl, 4)}.` });
+      } else {
+        tpHit = true;
+        exits.push({ qty: ev.qty, reason: `tp${n}` });
+        events.push({ ...base, type: 'tp_hit', message: `TP${n} hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} (${state.takeProfits[n - 1]?.allocation ?? 0}%) for ${round(ev.pnl, 4)}.` });
+      }
+    }
+  }
+  const last = candles[candles.length - 1];
+  const currentPrice = last ? last.close : pos.current_price;
+  const closed = state.qty <= Math.max(1e-12, pos.initial_qty * 1e-9);
+  let closeReason: string | null = null;
+  if (closed) {
+    state.qty = 0;
+    closeReason = slHit ? (tpHit ? 'stop_after_partial' : 'stop_loss') : tpHit ? 'take_profit' : 'closed';
+    events.push({
+      ts: nowIso,
+      type: 'closed',
+      price: currentPrice ?? null,
+      qty: null,
+      pnl: round(state.realizedPnl, 6),
+      message: `Position closed (${closeReason.replace(/_/g, ' ')}). Total PnL ${round(state.realizedPnl, 4)}.`,
+    });
+  }
+  return { state, events, exits, hit: slHit || tpHit, closed, closedAt: closed ? nowIso : null, closeReason, currentPrice };
+}
+
 async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number, background: boolean): Promise<void> {
   if (pos.entry_price === null || pos.qty <= 0) return;
   const ref = await refForPosition(env, pos, ctx);
@@ -100,66 +162,11 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
     if (price === null) throw new Error('price unavailable');
     candles = [{ time: now, open: price, high: price, low: price, close: price }];
   }
-  const state: PositionLike = {
-    direction: pos.direction,
-    entryPrice: pos.entry_price,
-    stopLoss: pos.stop_loss,
-    qty: pos.qty,
-    initialQty: pos.initial_qty,
-    takeProfits: pos.take_profits.map((t) => ({ ...t })),
-    realizedPnl: pos.realized_pnl,
-    fees: pos.fees,
-    initialRisk: pos.risk_amount,
-  };
-  let closedAt: string | null = null;
-  let closeReason: string | null = null;
-  let slHit = false;
-  let tpHit = false;
-  const liveExits: Array<{ qty: number; reason: string }> = [];
-  for (const candle of candles) {
-    if (candle.time + 60_000 <= sinceMs) continue;
-    const events = evaluateCandle(state, candle, settings.fee_pct);
-    for (const ev of events) {
-      const ts = new Date(Math.min(ev.ts, now)).toISOString();
-      if (ev.type === 'sl') {
-        slHit = true;
-        liveExits.push({ qty: ev.qty, reason: 'stop_loss' });
-        await addEvent(env, pos.id, 'sl_hit', {
-          ts,
-          price: ev.price,
-          qty: ev.qty,
-          pnl: round(ev.pnl, 6),
-          message: `Stop loss hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} for ${round(ev.pnl, 4)}.`,
-        });
-      } else {
-        tpHit = true;
-        liveExits.push({ qty: ev.qty, reason: `tp${(ev.tpIndex ?? 0) + 1}` });
-        await addEvent(env, pos.id, 'tp_hit', {
-          ts,
-          price: ev.price,
-          qty: ev.qty,
-          pnl: round(ev.pnl, 6),
-          message: `TP${(ev.tpIndex ?? 0) + 1} hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} (${state.takeProfits[ev.tpIndex ?? 0]?.allocation ?? 0}%) for ${round(ev.pnl, 4)}.`,
-        });
-      }
-    }
-  }
-  const last = candles[candles.length - 1];
-  const currentPrice = last ? last.close : pos.current_price;
-  const closed = state.qty <= Math.max(1e-12, pos.initial_qty * 1e-9);
-  if (closed) {
-    state.qty = 0;
-    closedAt = nowIso;
-    closeReason = slHit ? (tpHit ? 'stop_after_partial' : 'stop_loss') : tpHit ? 'take_profit' : 'closed';
-    await addEvent(env, pos.id, 'closed', {
-      ts: nowIso,
-      price: currentPrice ?? null,
-      pnl: round(state.realizedPnl, 6),
-      message: `Position closed (${closeReason.replace(/_/g, ' ')}). Total PnL ${round(state.realizedPnl, 4)}.`,
-    });
-  }
+  const r = evaluatePosition(pos, candles, sinceMs, settings.fee_pct, now);
+  const { state, closed, closedAt, closeReason, currentPrice, hit } = r;
+  for (const ev of r.events) await addEvent(env, pos.id, ev.type, ev);
   // Nothing happened: the next check starts from the same saved time and sees these candles again.
-  if (background && !slHit && !tpHit && Number.isFinite(lastMs) && now - lastMs < QUIET_SAVE_MS) return;
+  if (background && !hit && Number.isFinite(lastMs) && now - lastMs < QUIET_SAVE_MS) return;
   await env.DB.prepare(
     `UPDATE positions SET stop_loss = ?, take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ? WHERE id = ?`,
   )
@@ -181,7 +188,7 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
   if (pos.mode === 'live') {
     // The desk owns the exits on a cash account: sell the tracked quantity on Kraken at market.
     // The adapter caps every sell at the free balance, so other coins in the account are never sold.
-    for (const x of liveExits) {
+    for (const x of r.exits) {
       await queueLiveExit(env, {
         posId: pos.id,
         pair: pos.pair,
@@ -205,6 +212,16 @@ async function getPosition(env: Env, id: number): Promise<PositionRow> {
   const raw = await env.DB.prepare(`SELECT * FROM positions WHERE id = ?`).bind(id).first<Record<string, unknown>>();
   if (!raw) throw new ActionError(`Position #${id} not found`, 404);
   return mapPosition(raw);
+}
+
+/** What closing part of a trade at one price does to it. */
+export function planClose(pos: PositionRow, pct: number, price: number, feePct: number) {
+  const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
+  const fee = feeFor(price * closeQty, feePct);
+  const pnl = round(pnlForQty(pos.direction, pos.entry_price as number, price, closeQty) - fee, 8);
+  const remaining = round(pos.qty - closeQty, 12);
+  const fully = remaining <= Math.max(1e-12, pos.initial_qty * 1e-9) || pct >= 100;
+  return { closeQty, pnl, fee, remaining, fully };
 }
 
 export async function closePositionManual(env: Env, id: number, percent = 100, reason = 'manual'): Promise<PositionRow> {
@@ -231,11 +248,7 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
   }
   const ref = await refForPosition(env, pos, ctx);
   const price = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
-  const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
-  const pnl = round(pnlForQty(pos.direction, pos.entry_price, price, closeQty) - feeFor(price * closeQty, settings.fee_pct), 8);
-  const fee = feeFor(price * closeQty, settings.fee_pct);
-  const remaining = round(pos.qty - closeQty, 12);
-  const fully = remaining <= Math.max(1e-12, pos.initial_qty * 1e-9) || pct >= 100;
+  const { closeQty, pnl, fee, remaining, fully } = planClose(pos, pct, price, settings.fee_pct);
   await env.DB.prepare(
     `UPDATE positions SET qty = ?, realized_pnl = ?, fees = ?, current_price = ?, status = ?, closed_at = ?, close_reason = ?, updated_at = ? WHERE id = ?`,
   )
@@ -261,11 +274,9 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
   return getPosition(env, id);
 }
 
-export async function editPositionManual(env: Env, id: number, patch: { stopLoss?: unknown; takeProfits?: unknown }): Promise<PositionRow> {
-  const pos = await getPosition(env, id);
-  // Live exits are market sells sent by the desk, so editing a live position's levels works the same way.
+/** Check new levels for an open trade and work out its targets. Throws a readable error. */
+export function planEdit(pos: PositionRow, patch: { stopLoss?: unknown; takeProfits?: unknown }, weights: number[]): { stopLoss: number; takeProfits: TakeProfit[] } {
   if (pos.status !== 'open' || pos.entry_price === null) throw new ActionError('Only open positions can be edited');
-  const now = new Date().toISOString();
   const long = pos.direction === 'long';
   const entry = pos.entry_price;
   let newSl = pos.stop_loss;
@@ -283,8 +294,7 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
     const valid = prices.filter((p) => (long ? p > entry && p > newSl : p < entry && p < newSl)).filter((p) => (long ? p > newSl : p < newSl));
     if (valid.length !== prices.length) throw new ActionError('Each take profit must be on the correct side of entry and stop');
     const sorted = [...new Set(valid)].sort((a, b) => (long ? a - b : b - a));
-    const settings = await loadSettings(env);
-    const alloc = allocateTakeProfits(sorted.length, settings.tp_weights);
+    const alloc = allocateTakeProfits(sorted.length, weights);
     tps = sorted.map((price, i) => {
       const old = pos.take_profits.find((t) => t.price === price);
       return old ? { ...old, allocation: old.hitAt ? old.allocation : alloc[i] } : { price, allocation: alloc[i], hitAt: null, hitPrice: null };
@@ -292,7 +302,7 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
     // Keep allocations consistent if some targets were already hit.
     const openTps = tps.filter((t) => !t.hitAt);
     if (openTps.length > 0) {
-      const openAlloc = allocateTakeProfits(openTps.length, settings.tp_weights);
+      const openAlloc = allocateTakeProfits(openTps.length, weights);
       let k = 0;
       tps = tps.map((t) => (t.hitAt ? t : { ...t, allocation: openAlloc[k++] }));
     }
@@ -300,6 +310,14 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
   if (newSl === pos.stop_loss && JSON.stringify(tps) === JSON.stringify(pos.take_profits)) {
     throw new ActionError('Nothing changed');
   }
+  return { stopLoss: newSl, takeProfits: tps };
+}
+
+export async function editPositionManual(env: Env, id: number, patch: { stopLoss?: unknown; takeProfits?: unknown }): Promise<PositionRow> {
+  const pos = await getPosition(env, id);
+  // Live exits are market sells sent by the desk, so editing a live position's levels works the same way.
+  const { stopLoss: newSl, takeProfits: tps } = planEdit(pos, patch, (await loadSettings(env)).tp_weights);
+  const now = new Date().toISOString();
   // Restart the candle window at the edit, so older candles are not judged against the new levels.
   await env.DB.prepare(`UPDATE positions SET stop_loss = ?, take_profits = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`).bind(newSl, JSON.stringify(tps), now, now, pos.id).run();
   await addEvent(env, pos.id, 'edited', {

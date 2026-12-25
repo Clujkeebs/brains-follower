@@ -1,5 +1,6 @@
 import type { AppState, Settings } from '../lib/types';
 import type { Act } from '../lib/api';
+import { PRESETS, type RiskPreset } from '../config/presets';
 import { allocateTakeProfits } from '../lib/engine';
 import { fmtUsd } from '../lib/format';
 
@@ -62,25 +63,7 @@ export function fromDraft(d: Draft): Record<string, unknown> {
   };
 }
 
-type RiskFields = Pick<Draft, 'position_size_pct' | 'risk_cap_pct' | 'min_ai_confidence_pct' | 'min_reward_risk' | 'max_open_positions' | 'max_trades_per_day'>;
-
-export const PRESETS: Array<{ name: string; text: string; values: RiskFields }> = [
-  {
-    name: 'Careful',
-    text: 'Small trades. A stop loses about 1% of your cash.',
-    values: { position_size_pct: '20', risk_cap_pct: '1', min_ai_confidence_pct: '70', min_reward_risk: '1.5', max_open_positions: '3', max_trades_per_day: '3' },
-  },
-  {
-    name: 'Balanced',
-    text: 'Medium trades. A stop loses about 2.5% of your cash.',
-    values: { position_size_pct: '35', risk_cap_pct: '2.5', min_ai_confidence_pct: '60', min_reward_risk: '1', max_open_positions: '3', max_trades_per_day: '5' },
-  },
-  {
-    name: 'All in',
-    text: 'Every trade uses all your cash. No limits.',
-    values: { position_size_pct: '100', risk_cap_pct: '100', min_ai_confidence_pct: '0', min_reward_risk: '0', max_open_positions: '0', max_trades_per_day: '0' },
-  },
-];
+type RiskFields = RiskPreset['values'];
 
 export function matchPreset(d: Draft): string | null {
   return PRESETS.find((p) => (Object.keys(p.values) as Array<keyof RiskFields>).every((k) => Number(d[k]) === Number(p.values[k])))?.name ?? null;
@@ -105,6 +88,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
   const dirty = JSON.stringify(d) !== JSON.stringify(saved);
   const set = (patch: Partial<Draft>) => setDraft({ ...d, ...patch });
   const preset = matchPreset(d);
+  const member = state.viewer.role === 'member';
   const live = state.settings.mode === 'live';
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
   const spend = free === null ? null : (free * Math.min(100, Math.max(0, Number(d.position_size_pct) || 0))) / 100;
@@ -160,26 +144,26 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
         <p className="meta">Trades you approve by hand skip the AI and most limits here. They still follow your trade size and stop-loss limit.</p>
       </fieldset>
 
-      <fieldset>
+      {!member && <fieldset>
         <legend>Your own rules for the AI</legend>
         <label className="field">
           <span className="sr-only">Rules in your own words</span>
           <textarea className="input" rows={4} maxLength={1000} value={d.custom_rules} onChange={(e) => set({ custom_rules: e.target.value })} placeholder="Only trade BTC and ETH. Skip if the price has already moved most of the way to the first target." />
           <small>The AI reads this before every decision. It can misjudge, so use the limits above for anything strict.</small>
         </label>
-      </fieldset>
+      </fieldset>}
 
       <fieldset>
-        <legend>Selling, fees and timing</legend>
+        <legend>{member ? 'Selling, fees and cash' : 'Selling, fees and timing'}</legend>
         <div className="grid">
           <label className="field">
             <span>Sold at each target (%)</span>
             <input className="input num" value={d.tp_weights} onChange={(e) => set({ tp_weights: e.target.value })} placeholder="50, 30" />
             <small>With 3 targets: {allocateTakeProfits(3, weights).join('%, ')}%. The last target sells the rest.</small>
           </label>
-          <NumField label="Read channels every" unit="seconds" min={30} max={3600} value={d.poll_interval_sec} onChange={(v) => set({ poll_interval_sec: v })} help="120 stays inside the free database limit." />
-          <NumField label="Kraken fee per side" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help="Taken from paper results. Check your own Kraken fee level." />
-          <NumField label="Paper starting cash" unit="$" min={10} max={100000000} step={0.01} value={d.starting_equity} onChange={(v) => set({ starting_equity: v })} help="Live trading uses your Kraken balance instead." />
+          {!member && <NumField label="Read channels every" unit="seconds" min={30} max={3600} value={d.poll_interval_sec} onChange={(v) => set({ poll_interval_sec: v })} help="120 stays inside the free database limit." />}
+          <NumField label="Kraken fee per side" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account.' : 'Taken from paper results. Check your own Kraken fee level.'} />
+          <NumField label={member ? 'Practice money to start with' : 'Paper starting cash'} unit="$" min={10} max={100000000} step={0.01} value={d.starting_equity} onChange={(v) => set({ starting_equity: v })} help={member ? 'Changing this moves your balance up or down.' : 'Live trading uses your Kraken balance instead.'} />
         </div>
       </fieldset>
 

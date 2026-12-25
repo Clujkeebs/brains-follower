@@ -33,6 +33,8 @@ model, start Ollama (`ollama serve`, `ollama pull llama3.1`) and add
 | --- | --- |
 | `src/config/` | Defaults: channels, AI models, settings limits |
 | `src/worker/core/` | Sync, parsing, AI trade call, follow, positions, channels store, state |
+| `src/worker/core/people.ts`, `members.ts` | Sign-up and members' private practice desks. Scope every query by `user_id` |
+| `src/worker/core/agent.ts` | Desk agent. It may only suggest actions; `checkAction` turns a valid one into a button |
 | `src/worker/ai/` | Prompts, reply parsers, model providers, model status |
 | `src/views/` | Dashboard pages: Desk, Signals, Trades, System, Settings |
 | `src/components/` | Shared dashboard parts (React) |

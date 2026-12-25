@@ -2,6 +2,7 @@ import type { AppState } from '../lib/types';
 import type { Act } from '../lib/api';
 import { tradesCsv } from '../lib/csv';
 import { fmtPct, fmtR, fmtSignedUsd, fmtUsd } from '../lib/format';
+import { Board } from '../components/Board';
 import { EquityChart } from '../components/EquityChart';
 import { PositionCard } from '../components/PositionCard';
 import { TradeRow } from '../components/TradeRow';
@@ -40,6 +41,7 @@ export function TradesView({ state, busy, onAct }: { state: AppState; busy: bool
             <p className="meta">R compares a result with the amount risked: +2R means the trade made twice what it could have lost.</p>
           </>
         )}
+        {(state.viewer.role === 'member' || state.people?.available) && <Board state={state} busy={busy} onAct={onAct} />}
       </div>
       <div className="ledger-main">
         {positions.length > 0 && (

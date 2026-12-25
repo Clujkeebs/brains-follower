@@ -5,6 +5,7 @@ import { loadTheme, saveTheme, type ThemeChoice } from '../lib/theme';
 import { fmtTime, fmtUsd, timeAgo } from '../lib/format';
 import { bgStatus, MODEL_STATUS_LABEL, shortModel } from '../components/shared';
 import { Badge, Dot, Empty, Section, Switch } from '../components/ui';
+import { PeopleSettings } from './PeopleSettings';
 import { matchPreset, toDraft, TradingSettings, type Draft } from './TradingSettings';
 
 const TABS = [
@@ -12,9 +13,12 @@ const TABS = [
   ['channels', 'Channels'],
   ['terminals', 'Terminals'],
   ['ai', 'AI models'],
+  ['people', 'People'],
   ['live', 'Go live'],
   ['desk', 'This desk'],
 ] as const;
+/** Everything else belongs to the owner. The server refuses it for members too. */
+const MEMBER_TABS = ['trading', 'desk'];
 export type SettingsTab = (typeof TABS)[number][0];
 
 interface TabProps {
@@ -362,6 +366,8 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
 function DeskSettings({ state, busy, onAct, onLock }: TabProps & { onLock: () => void }) {
   const [theme, setTheme] = useState<ThemeChoice>(loadTheme);
   const [reset, setReset] = useState('');
+  const [remove, setRemove] = useState('');
+  const member = state.viewer.role === 'member';
   return (
     <>
       <Section title="Appearance">
@@ -387,8 +393,15 @@ function DeskSettings({ state, busy, onAct, onLock }: TabProps & { onLock: () =>
           ))}
         </div>
       </Section>
-      <Section title="Lock">
-        {state.liveAvailable ? (
+      <Section title={member ? 'Your account' : 'Lock'}>
+        {member ? (
+          <>
+            <p className="lede">Signed in as {state.viewer.name}. Your trades keep being checked while you are signed out.</p>
+            <button className="btn" onClick={onLock}>
+              Sign out
+            </button>
+          </>
+        ) : state.liveAvailable ? (
           <>
             <p className="lede">Locking asks for the password again on this device.</p>
             <button className="btn" onClick={onLock}>
@@ -399,8 +412,8 @@ function DeskSettings({ state, busy, onAct, onLock }: TabProps & { onLock: () =>
           <p className="warn">No password is set. Add the OWNER_TOKEN secret in Sites, Secrets.</p>
         )}
       </Section>
-      <Section title="Start paper trading over">
-        <p className="lede">Deletes every paper trade and its history. Signals and settings stay. You cannot undo this.</p>
+      <Section title={member ? 'Start over' : 'Start paper trading over'}>
+        <p className="lede">Deletes every {member ? 'practice' : 'paper'} trade and its history. Signals and settings stay. You cannot undo this.</p>
         <form
           className="input-row"
           onSubmit={async (e) => {
@@ -410,25 +423,44 @@ function DeskSettings({ state, busy, onAct, onLock }: TabProps & { onLock: () =>
         >
           <input className="input" value={reset} onChange={(e) => setReset(e.target.value)} placeholder="Type RESET" aria-label="Type RESET to confirm" autoComplete="off" />
           <button className="btn danger" type="submit" disabled={busy || reset !== 'RESET' || state.settings.mode === 'live'}>
-            Delete paper trades
+            Delete {member ? 'my' : 'paper'} trades
           </button>
         </form>
       </Section>
+      {member && (
+        <Section title="Delete my account">
+          <p className="lede">Removes your name, settings and trades from this site at once. The owner's daily backups can keep a copy for about two weeks. You cannot undo this.</p>
+          <form
+            className="input-row"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (await onAct('leave', '/api/account/delete', { confirm: 'DELETE' }, 'Your account is deleted')) onLock();
+            }}
+          >
+            <input className="input" value={remove} onChange={(e) => setRemove(e.target.value)} placeholder="Type DELETE" aria-label="Type DELETE to confirm" autoComplete="off" />
+            <button className="btn danger" type="submit" disabled={busy || remove !== 'DELETE'}>
+              Delete account
+            </button>
+          </form>
+        </Section>
+      )}
     </>
   );
 }
 
 export function SettingsView(props: TabProps & { tab: SettingsTab; draft: Draft | null; setDraft: (d: Draft | null) => void; onLock: () => void; go: (to: string) => void }) {
-  const tab = TABS.some(([k]) => k === props.tab) ? props.tab : 'trading';
+  const member = props.state.viewer.role === 'member';
+  const tabs = TABS.filter(([k]) => !member || MEMBER_TABS.includes(k));
+  const tab = tabs.some(([k]) => k === props.tab) ? props.tab : 'trading';
   const { state, now, busy, onAct, draft, setDraft, onLock, go } = props;
   const p = { state, now, busy, onAct };
   return (
     <div className="reading">
       <h1>Settings</h1>
       <nav className="tabs" aria-label="Settings sections">
-        {TABS.map(([key, label]) => (
+        {tabs.map(([key, label]) => (
           <a key={key} className="tab" href={`#/settings/${key}`} aria-current={tab === key ? 'page' : undefined}>
-            {label}
+            {member && key === 'desk' ? 'Account' : label}
           </a>
         ))}
       </nav>
@@ -436,6 +468,7 @@ export function SettingsView(props: TabProps & { tab: SettingsTab; draft: Draft 
       {tab === 'channels' && <ChannelSettings {...p} />}
       {tab === 'terminals' && <TerminalSettings {...p} />}
       {tab === 'ai' && <AiSettings {...p} />}
+      {tab === 'people' && <PeopleSettings {...p} />}
       {tab === 'live' && <LiveSettings {...p} go={go} />}
       {tab === 'desk' && <DeskSettings {...p} onLock={onLock} />}
     </div>

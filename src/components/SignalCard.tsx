@@ -220,7 +220,7 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
           <div className="actions">
             {canApprove && (
               <button className={`btn ${live ? 'danger' : sig.follow_status === 'needs_review' ? 'primary' : ''}`} disabled={busy} onClick={approve}>
-                {live ? 'Buy with real money' : sig.follow_status === 'ai_skipped' ? 'Open it anyway' : 'Open paper trade'}
+                {live ? 'Buy with real money' : sig.follow_status === 'ai_skipped' ? 'Open it anyway' : state.viewer.role === 'member' ? 'Open practice trade' : 'Open paper trade'}
               </button>
             )}
             {canIgnore && (
@@ -266,9 +266,9 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
         ) : (
           <p className="note">{ai ? `Research failed: ${ai.error || 'no model answered'}.` : 'The AI has not looked at this signal.'}</p>
         )}
-        <button className="btn" disabled={busy} onClick={() => onAct(`ai-${sig.id}`, `/api/signals/${sig.id}/ai-review`, {}, 'AI research updated')}>
+        {state.viewer.role === 'owner' && <button className="btn" disabled={busy} onClick={() => onAct(`ai-${sig.id}`, `/api/signals/${sig.id}/ai-review`, {}, 'AI research updated')}>
           {ai ? 'Research it again' : 'Ask the AI to research it'}
-        </button>
+        </button>}
       </details>
     </article>
   );

@@ -48,6 +48,10 @@ export interface Env {
   OWNER_TOKEN?: string;
   /** Secret URL path segment. Extra dashboard address at /s/<SECRET_PATH>/. Without OWNER_TOKEN it is the only one. */
   SECRET_PATH?: string;
+  /** Sign in with Freebuff. All three are added by Freebuff Sites. Without them nobody can sign up. */
+  FREEBUFF_CLIENT_ID?: string;
+  FREEBUFF_ISSUER?: string;
+  APP_ORIGIN?: string;
   /** Telegram channel usernames to add to the list in src/config/channels.ts (comma separated). */
   CHANNEL?: string;
   /** Default seconds between Telegram polls when no value is saved in the dashboard. Default: 120. */

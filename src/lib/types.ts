@@ -436,8 +436,56 @@ export interface TerminalStatus {
   bootstrapped_at: string | null;
 }
 
+/** Can a new person make an account right now? 'off' = sign-in is not set up on this site. */
+export type SignupStatus = 'open' | 'full' | 'closed' | 'off';
+
+/** Owner's view of the people who signed up. */
+export interface PeopleStatus {
+  available: boolean;
+  open: boolean;
+  max: number;
+  max_limit: number;
+  /** Members may use the desk agent. */
+  chat: boolean;
+  members: Array<{ id: string; name: string; active: boolean; joined_at: string; open_trades: number }>;
+}
+
+export interface PriceAlert {
+  id: number;
+  pair: string;
+  direction: 'above' | 'below';
+  price: number;
+  created_at: string;
+  hit_at: string | null;
+  hit_price: number | null;
+}
+
+export interface Leaderboard {
+  /** The reader's public name. Null = not on the board. */
+  nick: string | null;
+  rows: Array<{ nick: string; trades: number; wins: number; total_r: number; you: boolean }>;
+}
+
+export interface AgentMessage {
+  role: 'user' | 'agent';
+  text: string;
+  at: string;
+}
+
+/** A button the agent suggests. It calls a normal route, and only when the person presses it. */
+export interface AgentAction {
+  label: string;
+  path: string;
+  body: Record<string, unknown>;
+  done: string;
+}
+
 export interface AppState {
   now: string;
+  /** Whose desk this is. The server decides; the dashboard only hides what a member cannot use. */
+  viewer: { role: 'owner' | 'member'; name: string };
+  /** Null for members. */
+  people: PeopleStatus | null;
   locked: boolean;
   needsToken: boolean;
   liveAvailable: boolean;
@@ -464,4 +512,8 @@ export interface AppState {
   /** Recent edits, deletions and restores of channel messages (message watch), newest first. */
   changes: PostChange[];
   liveLog: LiveLogEntry[];
+  alerts: PriceAlert[];
+  board: Leaderboard;
+  /** False when the owner switched the agent off for members. */
+  agent: boolean;
 }

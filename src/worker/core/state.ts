@@ -1,7 +1,7 @@
 // Settings updates, paper reset, AI re-review and the dashboard state builder.
 
 import { buildEquityCurve, computeStats, feeFor, pnlForQty, round } from '../../lib/engine';
-import type { AiReview, AppState, ChannelStatus, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
+import type { AiReview, AppState, ChannelStatus, PositionRow, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
 import type { Env } from '../env';
 import { SETTING_LIMITS } from '../../config/settings';
 import { sanitizeHandle } from '../../config/channels';
@@ -27,6 +27,9 @@ import { loadAnalytics } from './analytics';
 import { buildBackupStatus } from './backups';
 import { cronKeyConfigured } from '../auth';
 import { ActionError } from './common';
+import { loadAlerts, OWNER_ID } from './alerts';
+import { loadBoard } from './board';
+import { buildPeople } from './people';
 import { pollIntervalMs } from './sync';
 import { buildTerminalStatuses } from './terminals';
 
@@ -55,6 +58,27 @@ export async function runAiReviewForSignal(env: Env, signalId: number): Promise<
  */
 export async function updateSettings(env: Env, patch: Record<string, unknown>): Promise<Settings> {
   const current = await loadSettings(env);
+  const next = patchSettings(current, patch);
+  if (patch.channels !== undefined) {
+    if (!patch.channels || typeof patch.channels !== 'object' || Array.isArray(patch.channels)) {
+      throw new ActionError('channels must be an object like {"mychannel": true}');
+    }
+    // Validate against the stored channel list (Settings → Channels) and save the new on/off state.
+    const updated = await applyChannelToggleMap(env, patch.channels as Record<string, unknown>);
+    const merged: Record<string, boolean> = { ...current.channels };
+    for (const [rawHandle, on] of Object.entries(patch.channels as Record<string, unknown>)) {
+      const handle = sanitizeHandle(rawHandle);
+      const match = updated.find((c) => c.handle.toLowerCase() === handle.toLowerCase());
+      if (match && typeof on === 'boolean') merged[match.handle] = on;
+    }
+    next.channels = merged;
+  }
+  // mode and live fields are never changed here. Legacy keys are ignored and dropped on save.
+  return saveSettings(env, next);
+}
+
+/** Check a settings change and apply it to a copy. Throws a readable error for a bad value. */
+export function patchSettings(current: Settings, patch: Record<string, unknown>): Settings {
   const next: Settings = { ...current, channels: { ...current.channels } };
   if (patch.tp_weights !== undefined) {
     const arr = (Array.isArray(patch.tp_weights) ? patch.tp_weights : []).map((x) => Number(x));
@@ -134,22 +158,7 @@ export async function updateSettings(env: Env, patch: Record<string, unknown>): 
     if (text.length > SETTING_LIMITS.custom_rules.maxLen) throw new ActionError(`Custom rules must be ${SETTING_LIMITS.custom_rules.maxLen} characters or less`);
     next.custom_rules = text;
   }
-  if (patch.channels !== undefined) {
-    if (!patch.channels || typeof patch.channels !== 'object' || Array.isArray(patch.channels)) {
-      throw new ActionError('channels must be an object like {"mychannel": true}');
-    }
-    // Validate against the stored channel list (Settings → Channels) and save the new on/off state.
-    const updated = await applyChannelToggleMap(env, patch.channels as Record<string, unknown>);
-    const merged: Record<string, boolean> = { ...current.channels };
-    for (const [rawHandle, on] of Object.entries(patch.channels as Record<string, unknown>)) {
-      const handle = sanitizeHandle(rawHandle);
-      const match = updated.find((c) => c.handle.toLowerCase() === handle.toLowerCase());
-      if (match && typeof on === 'boolean') merged[match.handle] = on;
-    }
-    next.channels = merged;
-  }
-  // mode and live fields are never changed here. Legacy keys are ignored and dropped on save.
-  return saveSettings(env, next);
+  return next;
 }
 
 /** Delete paper positions, trades and events. Signals and settings are kept. */
@@ -167,44 +176,33 @@ export async function resetPaperAccount(env: Env): Promise<void> {
 // State for the dashboard
 // ---------------------------------------------------------------------------
 
-export async function buildState(env: Env): Promise<AppState> {
-  await ensureSchema(env.DB);
-  const now = new Date().toISOString();
-  const settings = await loadSettings(env);
-  const mode = settings.mode;
+/** Columns every dashboard needs from a signal and its post. */
+export const SIGNAL_POST_COLUMNS = `s.*, p.channel AS post_channel, p.text AS post_text, p.posted_at AS post_posted_at, p.url AS post_url, p.revision AS post_revision, p.edited_at AS post_edited_at, p.deleted_at AS post_deleted_at, p.first_seen_at AS post_first_seen_at, p.last_seen_at AS post_last_seen_at, p.reply_to_message_id AS post_reply_to, p.images AS post_images`;
 
-  const signalRows = (
-    await env.DB.prepare(
-      `SELECT s.*, p.channel AS post_channel, p.text AS post_text, p.posted_at AS post_posted_at, p.url AS post_url, p.revision AS post_revision, p.edited_at AS post_edited_at, p.deleted_at AS post_deleted_at, p.first_seen_at AS post_first_seen_at, p.last_seen_at AS post_last_seen_at, p.reply_to_message_id AS post_reply_to, p.images AS post_images
-       FROM signals s JOIN posts p ON p.uid = s.uid ORDER BY p.posted_at DESC, s.id DESC LIMIT 80`,
-    ).all<Record<string, unknown>>()
-  ).results;
-  const signals: SignalRow[] = signalRows.map((r) => {
-    const sig = mapSignal(r);
-    const post: PostRow = mapPost({
-      message_id: r.message_id,
-      channel: r.post_channel ?? r.channel ?? 'brainssignals',
-      text: r.post_text,
-      posted_at: r.post_posted_at,
-      edited_at: r.post_edited_at,
-      deleted_at: r.post_deleted_at ?? null,
-      revision: r.post_revision,
-      first_seen_at: r.post_first_seen_at,
-      last_seen_at: r.post_last_seen_at,
-      url: r.post_url,
-      reply_to_message_id: r.post_reply_to ?? null,
-      images: r.post_images ?? null,
-    });
-    sig.post = post;
-    return sig;
+export function signalWithPost(r: Record<string, unknown>): SignalRow {
+  const sig = mapSignal(r);
+  const post: PostRow = mapPost({
+    message_id: r.message_id,
+    channel: r.post_channel ?? r.channel ?? 'brainssignals',
+    text: r.post_text,
+    posted_at: r.post_posted_at,
+    edited_at: r.post_edited_at,
+    deleted_at: r.post_deleted_at ?? null,
+    revision: r.post_revision,
+    first_seen_at: r.post_first_seen_at,
+    last_seen_at: r.post_last_seen_at,
+    url: r.post_url,
+    reply_to_message_id: r.post_reply_to ?? null,
+    images: r.post_images ?? null,
   });
+  sig.post = post;
+  return sig;
+}
 
-  // Message watch: newest edits, deletions and restores of channel posts.
-  const changes = (await env.DB.prepare(`SELECT * FROM post_changes ORDER BY id DESC LIMIT 40`).all<Record<string, unknown>>()).results.map(mapPostChange);
-
-  const allModePositions = (await env.DB.prepare(`SELECT * FROM positions WHERE mode = ? ORDER BY id DESC`).bind(mode).all<Record<string, unknown>>()).results.map(mapPosition);
-  const openPositions = allModePositions.filter((p) => p.status === 'open' || p.status === 'pending');
-  const trades = allModePositions
+/** Open trades, finished trades, results and the equity curve for one account. */
+export function buildLedger(all: PositionRow[], settings: Settings) {
+  const openPositions = all.filter((p) => p.status === 'open' || p.status === 'pending');
+  const trades = all
     .filter((p) => p.status !== 'open' && p.status !== 'pending')
     .sort((a, b) => {
       const ta = a.closed_at ?? a.updated_at;
@@ -213,7 +211,7 @@ export async function buildState(env: Env): Promise<AppState> {
     });
 
   const baseStats = computeStats(
-    allModePositions.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
+    all.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
     settings.starting_equity,
   );
   let unrealized = 0;
@@ -229,9 +227,31 @@ export async function buildState(env: Env): Promise<AppState> {
     pendingCount: openPositions.filter((p) => p.status === 'pending').length,
   };
   const equityCurve = buildEquityCurve(
-    allModePositions.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
+    all.map((p) => ({ status: p.status, mode: p.mode, realized_pnl: p.realized_pnl, risk_amount: p.risk_amount, closed_at: p.closed_at, fees: p.fees })),
     settings.starting_equity,
   );
+  return { openPositions, trades, stats, equityCurve };
+}
+
+export async function buildState(env: Env): Promise<AppState> {
+  await ensureSchema(env.DB);
+  const now = new Date().toISOString();
+  const settings = await loadSettings(env);
+  const mode = settings.mode;
+
+  const signalRows = (
+    await env.DB.prepare(
+      `SELECT ${SIGNAL_POST_COLUMNS}
+       FROM signals s JOIN posts p ON p.uid = s.uid ORDER BY p.posted_at DESC, s.id DESC LIMIT 80`,
+    ).all<Record<string, unknown>>()
+  ).results;
+  const signals = signalRows.map(signalWithPost);
+
+  // Message watch: newest edits, deletions and restores of channel posts.
+  const changes = (await env.DB.prepare(`SELECT * FROM post_changes ORDER BY id DESC LIMIT 40`).all<Record<string, unknown>>()).results.map(mapPostChange);
+
+  const allModePositions = (await env.DB.prepare(`SELECT * FROM positions WHERE mode = ? ORDER BY id DESC`).bind(mode).all<Record<string, unknown>>()).results.map(mapPosition);
+  const { openPositions, trades, stats, equityCurve } = buildLedger(allModePositions, settings);
 
   const eventRows = (
     await env.DB.prepare(
@@ -331,11 +351,13 @@ export async function buildState(env: Env): Promise<AppState> {
 
   return {
     now,
+    viewer: { role: 'owner', name: 'Owner' },
+    people: await buildPeople(env),
     locked: false,
     needsToken: false,
     liveAvailable: !!env.OWNER_TOKEN,
     settings,
-    account: { equity: baseStats.equity, startingEquity: settings.starting_equity, freePaperCash: round(freePaperCash, 4) },
+    account: { equity: stats.equity, startingEquity: settings.starting_equity, freePaperCash: round(freePaperCash, 4) },
     stats,
     equityCurve,
     signals,
@@ -351,6 +373,9 @@ export async function buildState(env: Env): Promise<AppState> {
     backups,
     changes,
     liveLog: logRows,
+    alerts: await loadAlerts(env, OWNER_ID),
+    board: await loadBoard(env, OWNER_ID),
+    agent: true,
   };
 }
 
@@ -362,7 +387,7 @@ export function regionFlagActive(flag: { at?: number } | null, now = Date.now())
 }
 
 /** Why each keyless provider is unusable right now, from the last failures stored in meta. */
-async function keylessAiProblems(env: Env): Promise<KeylessAiProblems> {
+export async function keylessAiProblems(env: Env): Promise<KeylessAiProblems> {
   const now = Date.now();
   const problems: KeylessAiProblems = {};
   if (regionFlagActive(await getJsonMeta<{ at: number }>(env, 'ai_kilo_region'), now)) {

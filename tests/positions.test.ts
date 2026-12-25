@@ -8,7 +8,8 @@ import { buildBackupStatus, checkPositions, editPositionManual, maybeRunDailyBac
 import { csvCell, tradesCsv } from '../src/lib/csv';
 import { DEFAULT_BOT_SETTINGS } from '../src/config/settings';
 import { plainNote, tradeOutcome } from '../src/components/SignalCard';
-import { fromDraft, matchPreset, PRESETS, toDraft } from '../src/views/TradingSettings';
+import { fromDraft, matchPreset, toDraft } from '../src/views/TradingSettings';
+import { PRESETS } from '../src/config/presets';
 import type { PositionRow, Settings } from '../src/lib/types';
 
 let raw: DatabaseSync;

@@ -1,3 +1,5 @@
+import { createFreebuffAuth, isSameOriginRequest, type FreebuffAuth, type FreebuffUser } from '@freebuff/auth';
+import type { AppState } from '../lib/types';
 import type { Env, ExecutionContext } from './env';
 import {
   ActionError,
@@ -27,6 +29,27 @@ import {
   bumpAnalytics,
   createBackup,
   getLatestBackup,
+  authConfigured,
+  buildMemberState,
+  countMemberAction,
+  joinDesk,
+  leaveDesk,
+  loadMember,
+  memberApply,
+  memberClose,
+  memberEdit,
+  memberFollow,
+  memberIgnore,
+  memberReset,
+  signupStatus,
+  updateMemberSettings,
+  updatePeople,
+  askAgent,
+  clearChat,
+  loadChat,
+  updateAlerts,
+  updateBoard,
+  OWNER_ID,
 } from './core';
 import { addCustomModel, removeCustomModel } from './ai';
 import { ensureSchema, getJsonMeta, loadSettings, setMeta } from './db';
@@ -189,6 +212,84 @@ async function handleImage(url: URL): Promise<Response> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Members: people who signed in with Freebuff. This is a closed list of routes. Anything that is not
+// here (Kraken, channels, terminals, AI models, backups, people) stays with the owner.
+// ---------------------------------------------------------------------------
+
+let authCache: { key: string; auth: FreebuffAuth } | null = null;
+
+function authFor(env: Env): FreebuffAuth | null {
+  if (!authConfigured(env)) return null;
+  const key = `${env.FREEBUFF_CLIENT_ID} ${env.APP_ORIGIN} ${env.FREEBUFF_ISSUER ?? ''}`;
+  if (authCache?.key !== key) {
+    authCache = { key, auth: createFreebuffAuth({ clientId: env.FREEBUFF_CLIENT_ID as string, baseUrl: env.APP_ORIGIN as string, issuer: env.FREEBUFF_ISSUER || undefined, scopes: ['openid', 'profile'] }) };
+  }
+  return authCache.auth;
+}
+
+/** Chat with the desk agent. `userId` and `state` decide whose desk it can see. */
+async function handleAgent(request: Request, env: Env, method: string, userId: string, state: () => Promise<AppState>): Promise<Response> {
+  if (method === 'GET') return json(await loadChat(env, userId));
+  if (method !== 'POST') return json({ error: 'not_found' }, 404);
+  const body = await readJson(request);
+  if (body.action === 'clear') {
+    await clearChat(env, userId);
+    return json({ ok: true });
+  }
+  return json(await askAgent(env, userId, body, state));
+}
+
+async function handleMemberApi(request: Request, env: Env, url: URL, path: string, method: string, user: FreebuffUser): Promise<Response> {
+  if (method !== 'GET' && !isSameOriginRequest(request, env.APP_ORIGIN as string)) return json({ error: 'This request came from another site' }, 403);
+
+  if (path === '/api/join' && method === 'POST') await joinDesk(env, user);
+  const member = await loadMember(env, user.sub);
+  if (!member) return json({ error: 'join', name: user.name ?? '', signup: await signupStatus(env) }, 403);
+  const state = async () => buildMemberState(env, (await loadMember(env, user.sub)) ?? member);
+  const done = async (extra: Record<string, unknown> = {}) => json({ ok: true, ...extra, state: await state() });
+
+  if (path === '/api/join' && method === 'POST') return done();
+  if (path === '/api/image' && method === 'GET') return handleImage(url);
+  if ((path === '/api/state' && method === 'GET') || (path === '/api/sync' && method === 'POST')) {
+    // Reads the channels only when a read is due. A member cannot force one.
+    await runSync(env, { background: true }).catch(() => undefined);
+    return path === '/api/state' ? json(await state()) : done();
+  }
+  if (path === '/api/agent') return handleAgent(request, env, method, member.user_id, state);
+  if (method !== 'POST') return json({ error: 'not_found' }, 404);
+  if (path === '/api/analytics/view') return json({ ok: true });
+
+  const pos = path.match(/^\/api\/positions\/(\d+)\/(close|edit)$/);
+  const sig = path.match(/^\/api\/signals\/(\d+)\/(follow|ignore|apply)$/);
+  if (!pos && !sig && !['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/account/delete'].includes(path)) return json({ error: 'not_found' }, 404);
+  const body = await readJson(request);
+  // Leaving is always possible, also after the daily limit.
+  if (path !== '/api/account/delete') await countMemberAction(env, member);
+
+  if (path === '/api/settings') await updateMemberSettings(env, member, body);
+  else if (path === '/api/alerts') await updateAlerts(env, member.user_id, body);
+  else if (path === '/api/board') await updateBoard(env, member.user_id, body);
+  else if (path === '/api/paper/reset') {
+    if (body.confirm !== 'RESET') return json({ error: 'Type RESET to start over' }, 400);
+    await memberReset(env, member);
+  } else if (path === '/api/account/delete') {
+    if (body.confirm !== 'DELETE') return json({ error: 'Type DELETE to remove your account' }, 400);
+    await leaveDesk(env, member);
+    return json({ ok: true });
+  } else if (pos) {
+    const id = Number(pos[1]);
+    if (pos[2] === 'close') await memberClose(env, member, id, body.percent);
+    else await memberEdit(env, member, id, { stopLoss: body.stopLoss, takeProfits: body.takeProfits });
+  } else if (sig) {
+    const id = Number(sig[1]);
+    if (sig[2] === 'follow') await memberFollow(env, member, id);
+    else if (sig[2] === 'ignore') await memberIgnore(env, member, id);
+    else await memberApply(env, member, id, String(body.action || ''), body.percent);
+  }
+  return done();
+}
+
 async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, '');
   const method = request.method.toUpperCase();
@@ -207,7 +308,11 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
     }
 
     if (!(await isAuthed(request, env))) {
-      return json({ error: 'locked', message: 'Password required' }, 401);
+      const auth = authFor(env);
+      const user = auth ? await auth.getUser(request) : null;
+      if (auth) await ensureSchema(env.DB);
+      if (user) return await handleMemberApi(request, env, url, path, method, user);
+      return json({ error: 'locked', message: 'Sign in first', signup: auth ? await signupStatus(env) : 'off' }, 401);
     }
 
     await ensureSchema(env.DB);
@@ -229,6 +334,7 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
         },
       });
     }
+    if (path === '/api/agent') return await handleAgent(request, env, method, OWNER_ID, () => buildState(env));
     if (method !== 'POST') return json({ error: 'not_found' }, 404);
 
     // Writes in live mode need the password set, because live mode can move real funds.
@@ -298,6 +404,14 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
         const test = await testDeskTerminal(env, body.id);
         return json({ ...test, state: await buildState(env) });
       } else return json({ error: 'Send {"action":"add"|"remove"|"toggle"|"test", ...}' }, 400);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/alerts') {
+      await updateAlerts(env, OWNER_ID, await readJson(request));
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/people') {
+      await updatePeople(env, await readJson(request));
       return json({ ok: true, state: await buildState(env) });
     }
     if (path === '/api/analytics/view') {
@@ -431,23 +545,29 @@ async function handleStatic(request: Request, env: Env, url: URL): Promise<Respo
   return decoy();
 }
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-      try {
-        return await handleApi(request, env, url, ctx);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        return json({ error: `Server error: ${msg}` }, 500);
-      }
-    }
+async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
     try {
-      return await handleStatic(request, env, url);
+      return await handleApi(request, env, url, ctx);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      return new Response(`Server error: ${msg}`, { status: 500, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      return json({ error: `Server error: ${msg}` }, 500);
     }
+  }
+  try {
+    return await handleStatic(request, env, url);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return new Response(`Server error: ${msg}`, { status: 500, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const auth = authFor(env);
+    // Serves /auth/freebuff/* and keeps member sessions fresh. Owner login and the scheduler do not use it.
+    return auth ? auth.wrap(handle)(request, env, ctx) : handle(request, env, ctx);
   },
 
   // Cloudflare Cron Trigger handler (wrangler `triggers.crons`). Freebuff Sites has no timer of its

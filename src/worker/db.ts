@@ -8,6 +8,12 @@
 //   signals         parsed result of each post (same uid)
 //   positions       paper and live trades
 //   events          trade event log (opened, filled, tp_hit, closed, ...)
+//   members         people who signed up, with their own settings
+//   member_*        their paper trades and per-signal outcomes, always scoped by user_id
+//   price_alerts    price alerts of the owner (@owner) and members
+//   leaderboard     public names of members who chose to be listed
+//   agent_chats     the last messages with the desk agent and today's question count
+//   shared_calls    the AI decision used by every member desk
 //   live_log        every live Kraken call (visible in Settings)
 
 import type { D1Database, Env } from './env';
@@ -75,6 +81,46 @@ const SIGNALS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS signals (
   ai_call TEXT
 )`;
 
+const POSITION_COLUMNS = `
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mode TEXT NOT NULL,
+  signal_id INTEGER,
+  message_id INTEGER,
+  channel TEXT,
+  pair TEXT NOT NULL,
+  symbol TEXT,
+  price_source TEXT,
+  direction TEXT NOT NULL,
+  status TEXT NOT NULL,
+  entry_type TEXT NOT NULL,
+  entry_price REAL,
+  planned_entry REAL,
+  stop_loss REAL NOT NULL,
+  initial_stop_loss REAL NOT NULL,
+  take_profits TEXT NOT NULL,
+  leverage INTEGER NOT NULL,
+  leverage_used REAL,
+  qty REAL NOT NULL,
+  initial_qty REAL NOT NULL,
+  notional REAL,
+  margin REAL,
+  risk_amount REAL NOT NULL,
+  realized_pnl REAL NOT NULL DEFAULT 0,
+  fees REAL NOT NULL DEFAULT 0,
+  current_price REAL,
+  filled_at TEXT,
+  closed_at TEXT,
+  close_reason TEXT,
+  last_checked_at TEXT,
+  exchange_order_id TEXT,
+  exchange_position_id TEXT,
+  ai_provider TEXT,
+  ai_model TEXT,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+`;
+
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
   POSTS_TABLE_SQL,
@@ -100,45 +146,7 @@ const SCHEMA = [
     detected_at TEXT NOT NULL
   )`,
   SIGNALS_TABLE_SQL,
-  `CREATE TABLE IF NOT EXISTS positions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    mode TEXT NOT NULL,
-    signal_id INTEGER,
-    message_id INTEGER,
-    channel TEXT,
-    pair TEXT NOT NULL,
-    symbol TEXT,
-    price_source TEXT,
-    direction TEXT NOT NULL,
-    status TEXT NOT NULL,
-    entry_type TEXT NOT NULL,
-    entry_price REAL,
-    planned_entry REAL,
-    stop_loss REAL NOT NULL,
-    initial_stop_loss REAL NOT NULL,
-    take_profits TEXT NOT NULL,
-    leverage INTEGER NOT NULL,
-    leverage_used REAL,
-    qty REAL NOT NULL,
-    initial_qty REAL NOT NULL,
-    notional REAL,
-    margin REAL,
-    risk_amount REAL NOT NULL,
-    realized_pnl REAL NOT NULL DEFAULT 0,
-    fees REAL NOT NULL DEFAULT 0,
-    current_price REAL,
-    filled_at TEXT,
-    closed_at TEXT,
-    close_reason TEXT,
-    last_checked_at TEXT,
-    exchange_order_id TEXT,
-    exchange_position_id TEXT,
-    ai_provider TEXT,
-    ai_model TEXT,
-    note TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  )`,
+  `CREATE TABLE IF NOT EXISTS positions (${POSITION_COLUMNS})`,
   `CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status)`,
   `CREATE INDEX IF NOT EXISTS idx_positions_signal ON positions(signal_id)`,
   `CREATE TABLE IF NOT EXISTS events (
@@ -164,6 +172,56 @@ const SCHEMA = [
     metric TEXT NOT NULL,
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, metric)
+  )`,
+  // Members (people who sign up). Their paper trades never share a table with the owner's trades,
+  // so owner code that sells on Kraken can never pick up a member's position, or the other way round.
+  `CREATE TABLE IF NOT EXISTS members (
+    user_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    settings TEXT NOT NULL,
+    joined_at TEXT NOT NULL,
+    actions_day TEXT NOT NULL DEFAULT '',
+    actions_n INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS member_positions (${POSITION_COLUMNS},
+  user_id TEXT NOT NULL,
+  log TEXT NOT NULL DEFAULT '[]'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_member_positions_user ON member_positions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_member_positions_open ON member_positions(status) WHERE status = 'open'`,
+  `CREATE TABLE IF NOT EXISTS member_signals (
+    user_id TEXT NOT NULL,
+    signal_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT,
+    PRIMARY KEY (user_id, signal_id)
+  )`,
+  // One AI decision per signal, shared by every member desk. It never contains owner data.
+  `CREATE TABLE IF NOT EXISTS shared_calls (
+    signal_id INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    note TEXT,
+    ai_call TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS price_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    price REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    hit_at TEXT,
+    hit_price REAL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_price_alerts_user ON price_alerts(user_id)`,
+  `CREATE TABLE IF NOT EXISTS leaderboard (user_id TEXT PRIMARY KEY, nick TEXT NOT NULL COLLATE NOCASE UNIQUE)`,
+  `CREATE TABLE IF NOT EXISTS agent_chats (
+    user_id TEXT PRIMARY KEY,
+    messages TEXT NOT NULL DEFAULT '[]',
+    day TEXT NOT NULL,
+    n INTEGER NOT NULL DEFAULT 0
   )`,
 ];
 
@@ -298,7 +356,11 @@ function clampNumber(n: number, min: number, max: number): number {
  * The poll interval default can be overridden by the POLL_INTERVAL_SEC env var.
  */
 export async function loadSettings(env: Env): Promise<Settings> {
-  const stored = (await getJsonMeta<Partial<Settings>>(env, 'settings')) ?? {};
+  return cleanSettings(env, (await getJsonMeta<Partial<Settings>>(env, 'settings')) ?? {});
+}
+
+/** Stored settings with every field present and inside its limits. */
+export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
   const num = (v: unknown, fallback: number): number => (Number.isFinite(Number(v)) ? Number(v) : fallback);
   const envPoll = Number(env.POLL_INTERVAL_SEC);
   const pollDefault = Number.isFinite(envPoll) ? Math.round(clampNumber(envPoll, 30, 3600)) : DEFAULT_SETTINGS.poll_interval_sec;

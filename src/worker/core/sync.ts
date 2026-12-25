@@ -20,11 +20,13 @@ import {
 } from '../db';
 import { makePriceContext } from '../prices';
 import { fetchPreview, type PreviewPost } from '../telegram';
+import { checkAlerts } from './alerts';
 import { bumpAnalytics } from './analytics';
 import { maybeRunDailyBackup } from './backups';
 import { loadChannels } from './channels';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
 import { followSignal } from './follow';
+import { checkMemberPositions, followForMembers } from './members';
 import { checkPositions } from './positions';
 import { activeTerminalList, pollTerminalFeeds } from './terminals';
 import { recordPostChange, watchDeletedPosts } from './watch';
@@ -58,6 +60,8 @@ export function pollIntervalMs(env: Env, settings?: Pick<Settings, 'poll_interva
 // ---------------------------------------------------------------------------
 
 const POSITION_CHECK_MS = 45_000;
+/** Per running copy of the site. Member checks do not write when nothing happened, so there is no saved time to compare with. */
+let lastMemberCheck = 0;
 
 export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncResult> {
   await ensureSchema(env.DB);
@@ -151,6 +155,20 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`Position check: ${msg}`);
       await setMeta(env, 'last_position_check', JSON.stringify({ at: new Date(now).toISOString(), error: msg })).catch(() => undefined);
+    }
+    if (opts.force || now - lastMemberCheck >= POSITION_CHECK_MS) {
+      lastMemberCheck = now;
+      try {
+        const members = await checkMemberPositions(env);
+        if (members.error) errors.push(members.error);
+      } catch (e) {
+        errors.push(`Member trades: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      try {
+        await checkAlerts(env);
+      } catch (e) {
+        errors.push(`Price alerts: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
   } finally {
     if (locked) await setMeta(env, 'sync_lock', '0');
@@ -323,6 +341,8 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
       sig.ai_review = review;
     }
     await followSignal(env, settings, sig, ctx);
+    // A problem on member desks must never stop the owner's own desk.
+    await followForMembers(env, sig, { text: String(raw.post_text ?? ''), postedAt: String(raw.posted_at) }, ctx).catch((e) => console.error('member follow failed', e instanceof Error ? e.message : e));
   }
   return { newPosts, changed: changed.map((c) => c.messageId) };
 }

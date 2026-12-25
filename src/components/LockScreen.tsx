@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { BrandMark } from './BrandMark';
 
-export function LockScreen({ onSubmit }: { onSubmit: (password: string, remember: boolean) => Promise<string | null> }) {
+export function LockScreen({ onSubmit, onBack }: { onSubmit: (password: string, remember: boolean) => Promise<string | null>; onBack?: () => void }) {
   const [value, setValue] = useState('');
   const [remember, setRemember] = useState(true);
   const [show, setShow] = useState(false);
@@ -56,6 +56,11 @@ export function LockScreen({ onSubmit }: { onSubmit: (password: string, remember
         <button className="btn primary block" type="submit" disabled={busy || !value.trim()}>
           {busy ? 'Unlocking…' : 'Unlock'}
         </button>
+        {onBack && (
+          <button className="text-btn" type="button" onClick={onBack}>
+            Back to sign in
+          </button>
+        )}
       </form>
     </main>
   );

@@ -156,6 +156,35 @@ Status (active, ready, needs key, cooling down, disabled) is shown in Settings �
 API: `POST /api/ai/models` with `{"action":"add","name":"…","baseUrl":"…","model":"…","keyEnv":"…","vision":false}`
 or `{"action":"remove","name":"…"}`.
 
+## Let other people sign up
+
+With `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN` set, the first screen offers
+**Sign in with Freebuff**. Each person gets a private practice desk that starts with $1,000 of
+practice money and the Balanced risk preset.
+
+- **Private**: members cannot see the owner's or each other's trades and settings.
+- **Practice only**: members never reach Kraken, API keys, channels, terminals or AI models.
+- **Shared**: members see signals from the public Telegram channels, never from terminals. The AI
+  makes one shared decision per signal for all members.
+- **Owner**: choose "I own this site" and use `OWNER_TOKEN`. A Freebuff sign-in never gives owner
+  access.
+- **Limits**: 100 members by default (200 at most) and 200 changes per member per day. Change the
+  member limit, close sign-up or pause someone in **Settings → People**.
+- **Leaving**: members can delete their account in **Settings → Account**. Daily backups can keep a
+  copy for about two weeks.
+
+## Agent, price alerts and leaderboard
+
+- **Agent**: ask about your trades, signals, results or a coin's price. The answer comes from your own
+  desk's data and the AI models in Settings → AI models. The agent never acts by itself: it can
+  suggest one change as a button, and nothing happens until you press it. In live mode it only
+  answers. Limits: 100 questions a day for the owner, 20 per member and 300 for all members. The
+  owner can switch it off for members in **Settings → People**.
+- **Price alerts**: up to 10 per person, checked by the background sync. They show on the Desk and
+  never trade.
+- **Leaderboard**: members choose a public name to join. It shows the name, the number of trades and
+  the total result in R. The owner is never listed.
+
 ## Desk rules
 
 Dashboard → **Settings → Trading**. Pick **Careful**, **Balanced** or **All in**, or set each
@@ -220,6 +249,7 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | --- | --- | --- |
 | `OWNER_TOKEN` | for live; recommended | Dashboard password; unlocks live writes |
 | `SECRET_PATH` | optional | Extra dashboard address `/s/<SECRET_PATH>`. With `OWNER_TOKEN` set, `/` also shows the lock screen |
+| `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER`, `APP_ORIGIN` | for sign-up | Turn on "Sign in with Freebuff" for other people. Freebuff Sites sets them after `freebuff sites enable_auth` |
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
 | `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
 | `FILES` (R2 binding) | optional | Private backup bucket; attach an R2 bucket named `FILES` |
@@ -237,11 +267,17 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 
 All routes except `/api/health`, `/api/login`, `/api/logout`, `/api/cron` and
 `/api/terminal/webhook` (public, authenticated by the per-terminal secret) need the dashboard
-session cookie or the `x-owner-token` header.
+session cookie or the `x-owner-token` header. Signed-in members can use only the routes for their own desk.
 
 | Method | Route | Use |
 | --- | --- | --- |
 | GET | `/api/state` | Full dashboard state (runs a sync if due) |
+| POST | `/api/join` | Signed-in person: create their own practice desk |
+| POST | `/api/account/delete` | Member: delete their account and trades |
+| GET/POST | `/api/people` | Owner: list members, open or close sign-up, set the limit, pause someone |
+| GET/POST | `/api/agent` | Read the chat, ask `{"message":"…"}` or clear it `{"action":"clear"}` |
+| POST | `/api/alerts` | Add (`pair`, `price`) or remove (`id`) a price alert |
+| POST | `/api/board` | Member: join the leaderboard with `nick`, or `{"action":"leave"}` |
 | POST | `/api/sync` | Poll channels and check positions now |
 | POST | `/api/settings` | Save settings and desk rules |
 | POST | `/api/channels` | Add, toggle or remove a channel |

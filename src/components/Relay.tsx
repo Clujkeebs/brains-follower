@@ -36,7 +36,7 @@ export function Relay({ state, now }: { state: AppState; now: number }) {
       name: 'AI trader',
       tone: ai.ready ? 'up' : 'down',
       value: ai.ready ? 'Ready' : 'Not ready',
-      detail: ai.ready ? shortModel(ai.model) : 'No trades open until a model answers',
+      detail: ai.ready ? (state.viewer.role === 'member' ? 'One decision per signal' : shortModel(ai.model)) : 'No trades open until a model answers',
     },
     live
       ? {
@@ -45,7 +45,7 @@ export function Relay({ state, now }: { state: AppState; now: number }) {
           value: exchange.cash ? `${fmtUsd(exchange.cash.total)} free` : 'Balance unavailable',
           detail: exchange.cashError || 'Real orders',
         }
-      : { name: 'Paper account', tone: 'up', value: `${fmtUsd(state.account.freePaperCash)} free`, detail: 'Real Kraken prices, no real money' },
+      : { name: state.viewer.role === 'member' ? 'Practice account' : 'Paper account', tone: 'up', value: `${fmtUsd(state.account.freePaperCash)} free`, detail: 'Real Kraken prices, no real money' },
   ];
 
   return (

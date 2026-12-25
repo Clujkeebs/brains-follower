@@ -11,6 +11,11 @@
 //   terminals.ts  memecoin terminal connections: webhook intake, feed polling, status
 //   analytics.ts  privacy-friendly daily usage counters in D1
 //   backups.ts    private R2 database backups (manual + daily)
+//   people.ts     sign-up limits, joining, leaving, owner controls
+//   members.ts    private paper desks of people who signed up
+//   agent.ts      desk agent chat: answers from one desk, suggests actions, never acts
+//   alerts.ts     price alerts
+//   board.ts      opt-in leaderboard of practice results
 //   state.ts      settings, paper reset, AI re-review, dashboard state
 //
 // index.ts and the tests import from this file, so this stays the single public surface.
@@ -35,6 +40,12 @@ export {
   ignoreSignal,
 } from './core/positions';
 export { buildState, updateSettings, resetPaperAccount, runAiReviewForSignal, regionFlagActive } from './core/state';
+export { signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, MEMBER_ACTIONS_PER_DAY } from './core/people';
+export type { Member } from './core/people';
+export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberReset } from './core/members';
+export { askAgent, loadChat, clearChat, checkAction, coinsIn, parseAgentReply, AGENT_PER_DAY, AGENT_MEMBERS_PER_DAY } from './core/agent';
+export { checkAlerts, updateAlerts, MAX_ALERTS, OWNER_ID } from './core/alerts';
+export { updateBoard } from './core/board';
 export { loadChannels, activeChannelList, addDeskChannel, removeDeskChannel, setDeskChannelEnabled, applyChannelToggleMap } from './core/channels';
 export {
   loadTerminals,

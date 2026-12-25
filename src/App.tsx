@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppState } from './lib/types';
 import { api, type ApiError } from './lib/api';
-import { fmtSignedUsd, timeAgo } from './lib/format';
+import { fmtPrice, fmtSignedUsd, timeAgo } from './lib/format';
 import { BrandMark } from './components/BrandMark';
-import { LockScreen } from './components/LockScreen';
+import { signOut, Welcome, type Gate } from './components/Welcome';
 import { totalOpenPnl } from './components/shared';
 import { Icon, type IconName } from './components/ui';
+import { AgentView } from './views/AgentView';
 import { DeskView } from './views/DeskView';
 import { SignalsView } from './views/SignalsView';
 import { TradesView } from './views/TradesView';
@@ -14,8 +15,11 @@ import { SettingsView, type SettingsTab } from './views/SettingsView';
 import type { Draft } from './views/TradingSettings';
 
 const POLL_MS = 15_000;
+/** Many members can be online at once, and their trades are checked on the server anyway. */
+const MEMBER_POLL_MS = 30_000;
 const VIEWS: Array<{ key: IconName & string; label: string }> = [
   { key: 'desk', label: 'Desk' },
+  { key: 'agent', label: 'Agent' },
   { key: 'signals', label: 'Signals' },
   { key: 'trades', label: 'Trades' },
   { key: 'system', label: 'System' },
@@ -29,7 +33,7 @@ function readHash(): { view: string; sub: string } {
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
-  const [locked, setLocked] = useState(false);
+  const [gate, setGate] = useState<Gate | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; kind: 'ok' | 'err' } | null>(null);
@@ -48,27 +52,31 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       setState(await api<AppState>('/api/state'));
-      setLocked(false);
+      setGate(null);
       setLoadError(null);
     } catch (e) {
       const err = e as ApiError;
-      if (err.locked) setLocked(true);
+      if (err.gate) setGate(err.gate);
       else setLoadError(err.message || 'The desk did not answer');
     }
   }, []);
 
+  const member = state?.viewer.role === 'member';
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
     const tick = () => {
       if (document.visibilityState === 'visible') void refresh();
     };
-    const id = window.setInterval(tick, POLL_MS);
+    const id = window.setInterval(tick, member ? MEMBER_POLL_MS : POLL_MS);
     document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [refresh]);
+  }, [refresh, member]);
 
   useEffect(() => {
     const onHash = () => {
@@ -85,6 +93,16 @@ export default function App() {
     viewTracked.current = true;
     fetch('/api/analytics/view', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
   }, [state]);
+
+  // Say it once when a price alert is reached while the page is open.
+  const reached = useRef<Set<number> | null>(null);
+  useEffect(() => {
+    if (!state) return;
+    const hits = state.alerts.filter((a) => a.hit_at);
+    const fresh = reached.current ? hits.filter((a) => !reached.current?.has(a.id)) : [];
+    reached.current = new Set(hits.map((a) => a.id));
+    if (fresh.length > 0) flash(fresh.map((a) => `${a.pair} is ${a.direction} ${fmtPrice(a.price)}`).join('. '));
+  }, [state, flash]);
 
   // The browser tab shows the open profit while a trade is running.
   useEffect(() => {
@@ -105,7 +123,7 @@ export default function App() {
         return true;
       } catch (e) {
         const err = e as ApiError;
-        if (err.locked) setLocked(true);
+        if (err.gate) setGate(err.gate);
         else flash(err.message || 'That did not work', 'err');
         return false;
       } finally {
@@ -131,19 +149,31 @@ export default function App() {
       return 'Could not reach the desk. Check your connection and try again.';
     }
     setState(null);
-    setLocked(false);
     await refresh();
     return null;
   };
 
-  const onLock = async () => {
-    await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
-    setDraft(null);
-    setState(null);
-    setLocked(true);
+  const onJoin = async (): Promise<string | null> => {
+    try {
+      const res = await api<{ state: AppState }>('/api/join', { method: 'POST', body: {} });
+      setState(res.state);
+      setGate(null);
+      window.location.hash = '/desk';
+      return null;
+    } catch (e) {
+      return (e as ApiError).gate ? 'Your sign-in ended. Sign in again.' : (e as ApiError).message;
+    }
   };
 
-  if (locked) return <LockScreen onSubmit={onLogin} />;
+  const onLock = async () => {
+    if (member) await signOut();
+    else await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
+    setDraft(null);
+    setState(null);
+    await refresh();
+  };
+
+  if (gate) return <Welcome gate={gate} onPassword={onLogin} onJoin={onJoin} onSignedOut={() => void refresh()} />;
   if (!state) {
     return (
       <main className="boot">
@@ -171,6 +201,8 @@ export default function App() {
   const go = (to: string) => {
     window.location.hash = `/${to}`;
   };
+  const views = member ? VIEWS.filter((v) => v.key !== 'system') : VIEWS;
+  const view = views.some((v) => v.key === route.view) ? route.view : 'desk';
   const common = { state, now, busy: isBusy, onAct: act, go };
 
   return (
@@ -184,7 +216,7 @@ export default function App() {
           <span>SignalDesk</span>
         </a>
         <span className={`mode ${live ? 'live' : ''}`} title={live ? 'Real orders are on' : 'Simulated trades. No real money moves.'}>
-          {live ? 'Live money' : 'Paper'}
+          {live ? 'Live money' : member ? 'Practice' : 'Paper'}
         </span>
         <button className="btn icon-btn" disabled={isBusy} onClick={() => act('sync', '/api/sync', {}, 'Checked for new signals')} title={`Last read ${timeAgo(state.sync.last_poll_at, now)}`}>
           <Icon name="sync" spin={busy === 'sync'} />
@@ -193,8 +225,8 @@ export default function App() {
       </header>
 
       <nav className="nav" aria-label="Main">
-        {VIEWS.map((v) => (
-          <a key={v.key} href={`#/${v.key}`} aria-current={route.view === v.key ? 'page' : undefined}>
+        {views.map((v) => (
+          <a key={v.key} href={`#/${v.key}`} aria-current={view === v.key ? 'page' : undefined}>
             <Icon name={v.key} />
             <span>{v.label}</span>
             {v.key === 'signals' && reviewCount > 0 && (
@@ -227,11 +259,12 @@ export default function App() {
             </button>
           </div>
         )}
-        {route.view === 'desk' && <DeskView {...common} />}
-        {route.view === 'signals' && <SignalsView {...common} />}
-        {route.view === 'trades' && <TradesView {...common} />}
-        {route.view === 'system' && <SystemView {...common} />}
-        {route.view === 'settings' && <SettingsView {...common} tab={(route.sub || 'trading') as SettingsTab} draft={draft} setDraft={setDraft} onLock={onLock} />}
+        {view === 'desk' && <DeskView {...common} />}
+        {view === 'agent' && <AgentView {...common} />}
+        {view === 'signals' && <SignalsView {...common} />}
+        {view === 'trades' && <TradesView {...common} />}
+        {view === 'system' && <SystemView {...common} />}
+        {view === 'settings' && <SettingsView {...common} tab={(route.sub || 'trading') as SettingsTab} draft={draft} setDraft={setDraft} onLock={onLock} />}
       </main>
 
       {toast && (
