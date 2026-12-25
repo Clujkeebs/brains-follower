@@ -5,6 +5,7 @@ import type { Env } from '../src/worker/env';
 /** Tiny in-memory stand-in for the D1 meta table, enough for the sync-lock path. */
 function makeEnv(initial: Record<string, string> = {}) {
   const meta: Record<string, string> = { ...initial };
+  let writes = 0;
   const db = {
     batch: async () => [],
     prepare(sql: string) {
@@ -18,6 +19,7 @@ function makeEnv(initial: Record<string, string> = {}) {
         },
         run: async () => {
           if (/INSERT INTO meta/.test(sql) || /UPDATE meta/.test(sql)) {
+            writes++;
             const key = String(args[0]);
             if (args.length >= 2) meta[key] = String(args[1]);
           }
@@ -28,7 +30,7 @@ function makeEnv(initial: Record<string, string> = {}) {
       return Object.assign(make([]), { bind: (...args: unknown[]) => make(args) });
     },
   };
-  return { env: { DB: db } as unknown as Env, meta };
+  return { env: { DB: db } as unknown as Env, meta, get writes() { return writes; } };
 }
 
 describe('background sync lock handling', () => {
@@ -38,6 +40,19 @@ describe('background sync lock handling', () => {
     expect(res.errors).toEqual([SYNC_BUSY_ERROR]);
     expect(res.polled).toBe(false);
     expect(res.newPosts).toBe(0);
+  });
+
+  it('does not write the lock or status rows when no poll is due', async () => {
+    const now = Date.now();
+    const { env, meta, writes } = makeEnv({
+      last_poll_result: JSON.stringify({ at: now, ok: true, error: '', newPosts: 0 }),
+      last_position_check: JSON.stringify({ at: new Date(now).toISOString(), error: '' }),
+    });
+    const res = await runSync(env);
+    expect(res.polled).toBe(false);
+    expect(res.errors).toEqual([]);
+    expect(writes).toBe(0);
+    expect(meta.sync_lock).toBeUndefined();
   });
 
   it('runBackgroundSync treats a busy lock as a healthy ping, not a failure', async () => {

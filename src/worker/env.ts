@@ -18,8 +18,31 @@ export interface D1Database {
   batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
 }
 
+export interface R2ObjectInfo {
+  key: string;
+  size: number;
+  uploaded?: string | Date;
+}
+
+export interface R2ObjectBody {
+  key: string;
+  size: number;
+  uploaded?: string | Date;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+}
+
+export interface R2Bucket {
+  put(key: string, value: string | ArrayBuffer | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  get(key: string): Promise<R2ObjectBody | null>;
+  list(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<{ objects: R2ObjectInfo[]; truncated?: boolean; cursor?: string }>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
 export interface Env {
   DB: D1Database;
+  /** Private R2 bucket for database backups (optional; attached by Freebuff Sites as FILES). */
+  FILES?: R2Bucket;
   ASSETS?: { fetch(request: Request): Promise<Response> };
   /** Dashboard password. Required before live mode can be enabled. */
   OWNER_TOKEN?: string;
@@ -27,7 +50,7 @@ export interface Env {
   SECRET_PATH?: string;
   /** Telegram channel usernames to add to the list in src/config/channels.ts (comma separated). */
   CHANNEL?: string;
-  /** Default seconds between Telegram polls when no value is saved in the dashboard. Default: 45. */
+  /** Default seconds between Telegram polls when no value is saved in the dashboard. Default: 120. */
   POLL_INTERVAL_SEC?: string;
   /** Exchange name for live mode. Default: kraken. */
   EXCHANGE?: string;

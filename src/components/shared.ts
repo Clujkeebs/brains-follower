@@ -1,4 +1,5 @@
-import type { AiModelStatus, AppState } from '../lib/types';
+import type { AiModelStatus, AppState, TerminalStatus } from '../lib/types';
+import { isTerminalChannel, terminalIdFromChannel } from '../config/terminals';
 import { fmtTime, timeAgo } from '../lib/format';
 
 /** Human label for an AI provider id. */
@@ -65,3 +66,25 @@ export function bgStatus(
 }
 
 const BG_STALE_MS = 5 * 60_000;
+
+/** Connected terminal for a source channel (terminal:<id>), or null for a Telegram handle. */
+export function terminalForChannel(channel: string | null | undefined, terminals: TerminalStatus[] | undefined): TerminalStatus | null {
+  if (!channel) return null;
+  const list = terminals ?? [];
+  return list.find((t) => t.channel === channel) ?? (isTerminalChannel(channel) ? list.find((t) => t.id === terminalIdFromChannel(channel)) ?? null : null);
+}
+
+/** True when a source channel came from a memecoin terminal, not Telegram. */
+export function sourceIsTerminal(channel: string | null | undefined, terminals: TerminalStatus[] | undefined): boolean {
+  return isTerminalChannel(channel) || terminalForChannel(channel, terminals) !== null;
+}
+
+/** Short source label: @handle for Telegram, the terminal name for a terminal channel. */
+export function sourceLabel(channel: string | null | undefined, terminals: TerminalStatus[] | undefined): string {
+  const c = channel || 'unknown';
+  if (isTerminalChannel(c)) {
+    const t = terminalForChannel(c, terminals);
+    return t ? t.name : terminalIdFromChannel(c) || 'terminal';
+  }
+  return c;
+}

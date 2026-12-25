@@ -3,7 +3,7 @@
 import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type PositionLike } from '../../lib/engine';
 import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
-import { addEvent, addLiveLog, ensureSchema, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
+import { addEvent, addLiveLog, ensureSchema, getJsonMeta, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
 import { getExchange } from '../exchange/registry';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { ActionError, PENDING_TTL_MS } from './common';
@@ -32,8 +32,15 @@ export async function checkPositions(env: Env, settings: Settings): Promise<numb
     }
   }
   await processLiveExitQueue(env);
-  await setMeta(env, 'last_position_check_at', new Date(now).toISOString());
-  await setMeta(env, 'last_position_check_error', errors.join(' | '));
+  // One meta row holds the last check time and error. Save it when the error changes or at
+  // most once a minute, so an open dashboard does not write two rows on every price refresh.
+  const error = errors.join(' | ');
+  const prev = await getJsonMeta<{ at?: string; error?: string }>(env, 'last_position_check');
+  const prevError = prev?.error ?? '';
+  const prevAt = prev?.at ? Date.parse(prev.at) : NaN;
+  if (error !== prevError || !Number.isFinite(prevAt) || now - prevAt >= 60_000) {
+    await setMeta(env, 'last_position_check', JSON.stringify({ at: new Date(now).toISOString(), error }));
+  }
   return checked;
 }
 

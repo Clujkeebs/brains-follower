@@ -15,6 +15,12 @@
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "signaldeck-local-files"
+    }
+  ],
   "vars": {
     "POLL_INTERVAL_SEC": "45",
     "DEV_SIMULATE": "1"

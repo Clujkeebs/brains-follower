@@ -20,12 +20,13 @@ export function SettingsDrawer({
   const s = state.settings;
   const bg = bgStatus(state.sync.background, Date.now());
   const channels = state.channels ?? [];
+  const terminals = state.terminals ?? [];
   const models = state.ai.models ?? [];
   const [weights, setWeights] = useState(s.tp_weights.join(', '));
   const [equity, setEquity] = useState(String(s.starting_equity));
   const [fee, setFee] = useState(String(s.fee_pct));
   const [followNew, setFollowNew] = useState(s.follow_new);
-  const [poll, setPoll] = useState(String(s.poll_interval_sec ?? state.sync.poll_interval_sec ?? 45));
+  const [poll, setPoll] = useState(String(s.poll_interval_sec ?? state.sync.poll_interval_sec ?? 120));
   const [sizePct, setSizePct] = useState(String(s.position_size_pct ?? 100));
   const [riskCap, setRiskCap] = useState(String(s.risk_cap_pct ?? 100));
   const [minConf, setMinConf] = useState(String(s.min_ai_confidence_pct ?? 0));
@@ -47,7 +48,23 @@ export function SettingsDrawer({
   });
   const [confirmTradeOnly, setConfirmTradeOnly] = useState(false);
   const [resetText, setResetText] = useState('');
+  const [tName, setTName] = useState('');
+  const [tFeed, setTFeed] = useState('');
+  const [tKeyEnv, setTKeyEnv] = useState('');
+  const [tSecret, setTSecret] = useState('');
+  const [tEnabled, setTEnabled] = useState(true);
+  const [copied, setCopied] = useState<string | null>(null);
   const isLive = s.mode === 'live';
+  const webhookUrl = typeof window !== 'undefined' ? `${window.location.origin}/api/terminal/webhook` : '/api/terminal/webhook';
+  const copyText = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(key);
+      window.setTimeout(() => setCopied((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      /* Clipboard can be blocked in some browsers: the field text can be selected and copied by hand. */
+    }
+  };
 
   const preview = useMemo(() => {
     const w = weights
@@ -254,6 +271,151 @@ export function SettingsDrawer({
           <div className="drawer-actions">
             <button className="btn btn-primary" disabled={busy} onClick={save}>
               Save settings
+            </button>
+          </div>
+
+          <hr />
+
+          <h3>Memecoin terminal</h3>
+          <p className="fine">
+            Connect a memecoin terminal (Axiom, GMGN, Photon, BullX, Trojan, a local bot or your own script). Send calls to the webhook below, or give a JSON feed URL that the desk polls during sync. Calls join the same Signals feed, AI call and
+            desk rules. The desk still trades only on the Kraken spot cash account (buys only, 1x): tokens that Kraken does not list are shown and skipped. Never enter a wallet seed phrase or private key.
+          </p>
+          <label className="field" htmlFor="terminal-webhook-url">
+            <span>Webhook URL</span>
+            <div className="reset-row">
+              <input id="terminal-webhook-url" className="input" readOnly value={webhookUrl} onFocus={(e) => e.currentTarget.select()} autoComplete="off" spellCheck={false} />
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => copyText(webhookUrl, 'url')}>
+                {copied === 'url' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <small>
+              POST JSON here with header <code>x-terminal-secret: &lt;secret&gt;</code> (or <code>Authorization: Bearer &lt;secret&gt;</code>). Accepts one signal object, an array, or <code>{'{"signals":[...]}'}</code>. Max 50 calls and 512 KB per request. Calls older
+              than 15 minutes are stored as history and not followed.
+            </small>
+          </label>
+          {terminals.length === 0 ? (
+            <p className="fine warn-text">No memecoin terminal yet. Add one below by name; the desk generates a webhook secret for it.</p>
+          ) : (
+            <div className="channel-checks">
+              {terminals.map((t) => (
+                <div key={t.id} className={`terminal-card ${t.enabled ? 'on' : 'off'}`}>
+                  <div className="terminal-top">
+                    <b>{t.name}</b>
+                    <span className={`pill chan ${t.enabled ? 'on' : 'off'}`}>{t.enabled ? 'ON' : 'OFF'}</span>
+                  </div>
+                  <div className="terminal-meta">
+                    {t.signal_count} signal{t.signal_count === 1 ? '' : 's'} · {t.feedUrl ? 'webhook + JSON feed' : 'webhook only'} · last call {t.last_event_at ? timeAgo(t.last_event_at) : 'none yet'}
+                  </div>
+                  {t.feedUrl && (
+                    <div className="terminal-meta">
+                      Feed <code>{t.feedUrl}</code>
+                    </div>
+                  )}
+                  {t.feedUrl && t.keyEnv && (
+                    <div className="terminal-meta">
+                      Feed key <code>{t.keyEnv}</code>: {t.keySet ? 'set' : 'missing in Sites → Secrets'}
+                    </div>
+                  )}
+                  {t.feedUrl && t.enabled && !t.bootstrapped_at && <div className="terminal-meta">First sync poll loads feed items as history, not as trades.</div>}
+                  <label className="terminal-secret-label" htmlFor={`terminal-secret-${t.id}`}>
+                    Webhook secret (shown only in this owner dashboard)
+                  </label>
+                  <div className="reset-row">
+                    <input
+                      id={`terminal-secret-${t.id}`}
+                      className="input"
+                      type="password"
+                      readOnly
+                      value={t.webhookSecret}
+                      onFocus={(e) => e.currentTarget.select()}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => copyText(t.webhookSecret, `secret-${t.id}`)} aria-label={`Copy webhook secret for ${t.name}`}>
+                      {copied === `secret-${t.id}` ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  {t.enabled && t.last_webhook_error && <div className="bot-item-err">Webhook: {t.last_webhook_error}</div>}
+                  {t.enabled && t.feedUrl && t.last_poll_error && <div className="bot-item-err">Feed: {t.last_poll_error}</div>}
+                  <div className="terminal-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy}
+                      onClick={() => onAct(`toggle-terminal-${t.id}`, '/api/terminals', { action: 'toggle', id: t.id, enabled: !t.enabled }, `${t.name} ${t.enabled ? 'switched off' : 'switched on'}`)}
+                    >
+                      {t.enabled ? 'Switch off' : 'Switch on'}
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => onAct(`test-terminal-${t.id}`, '/api/terminals', { action: 'test', id: t.id })}>
+                      Test connection
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy}
+                      onClick={() => onAct(`remove-terminal-${t.id}`, '/api/terminals', { action: 'remove', id: t.id }, `${t.name} removed`)}
+                      aria-label={`Remove terminal ${t.name}`}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <h4>Add or update a terminal</h4>
+          <div className="field-grid">
+            <label className="field">
+              <span>Terminal name</span>
+              <input className="input" value={tName} onChange={(e) => setTName(e.target.value)} placeholder="GMGN calls" maxLength={60} />
+              <small>Shown on signals and trades. Use the same name again to update the terminal; a blank secret keeps the current one.</small>
+            </label>
+            <label className="field">
+              <span>Feed API key env (optional)</span>
+              <input className="input" value={tKeyEnv} onChange={(e) => setTKeyEnv(e.target.value)} placeholder="TERMINAL_API_KEY" />
+              <small>Secret name sent as Bearer for the feed; must end in <code>_KEY</code> or <code>_API_KEY</code>. Leave empty when the feed needs no key.</small>
+            </label>
+          </div>
+          <label className="field">
+            <span>Feed URL (optional, JSON)</span>
+            <input className="input" value={tFeed} onChange={(e) => setTFeed(e.target.value)} placeholder="https://my-terminal.example/signals" />
+            <small>Polled during sync with your saved channels. Leave empty for a webhook-only terminal. The first successful poll loads items as history and does not trade them.</small>
+          </label>
+          <label className="field">
+            <span>Webhook secret (optional)</span>
+            <input className="input" value={tSecret} onChange={(e) => setTSecret(e.target.value)} placeholder="Leave empty to generate one" autoComplete="off" spellCheck={false} />
+            <small>16–128 letters, numbers, dots, dashes or underscores. Leave empty to generate a new secret (or keep the current one on update). To rotate, type a new secret here and save the same terminal name again. Never reuse a password or API key.</small>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={tEnabled} onChange={(e) => setTEnabled(e.target.checked)} />
+            <span>
+              Terminal switched on
+              <small>Off = webhook calls get 403 and the feed is not polled. Stored signals are kept.</small>
+            </span>
+          </label>
+          <div className="drawer-actions">
+            <button
+              className="btn btn-primary btn-sm"
+              type="button"
+              disabled={busy || !tName.trim()}
+              onClick={async () => {
+                const ok = await onAct(
+                  'add-terminal',
+                  '/api/terminals',
+                  { action: 'add', name: tName, feedUrl: tFeed, keyEnv: tKeyEnv, secret: tSecret, enabled: tEnabled },
+                  `Terminal ${tName.trim()} saved`,
+                );
+                if (ok) {
+                  setTName('');
+                  setTFeed('');
+                  setTKeyEnv('');
+                  setTSecret('');
+                  setTEnabled(true);
+                }
+              }}
+            >
+              Add terminal
             </button>
           </div>
 

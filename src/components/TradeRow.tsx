@@ -1,9 +1,9 @@
-import type { PositionRow, TradeEvent } from '../lib/types';
+import type { PositionRow, TerminalStatus, TradeEvent } from '../lib/types';
 import { fmtPrice, fmtR, fmtSignedUsd, fmtUsd, shortTime } from '../lib/format';
-import { providerLabel } from './shared';
+import { providerLabel, sourceIsTerminal, sourceLabel } from './shared';
 
 /** One line of the trade log: closed, cancelled and rejected positions with their source channel and AI model. */
-export function TradeRow({ t, events }: { t: PositionRow; events: TradeEvent[] }) {
+export function TradeRow({ t, events, terminals = [] }: { t: PositionRow; events: TradeEvent[]; terminals?: TerminalStatus[] }) {
   const r = t.risk_amount > 0 ? t.realized_pnl / t.risk_amount : null;
   const exitPrice = t.take_profits.filter((x) => x.hitPrice !== null).map((x) => x.hitPrice as number).pop() ?? t.current_price;
   const closedOnly = t.status === 'closed';
@@ -27,6 +27,9 @@ export function TradeRow({ t, events }: { t: PositionRow; events: TradeEvent[] }
                   : (t.close_reason ?? t.status).replace(/_/g, ' ');
   const hits = events.filter((e) => e.type === 'tp_hit' || e.type === 'sl_hit').length;
   const channel = t.channel || 'unknown';
+  const fromTerminal = sourceIsTerminal(t.channel, terminals);
+  const source = sourceLabel(channel, terminals);
+  const sourceText = fromTerminal ? `terminal · ${source}` : `@${source}`;
   const ai = t.ai_model ? `${providerLabel(t.ai_provider)} · ${t.ai_model}` : 'no AI model';
   return (
     <div className={`trade-row ${closedOnly ? '' : 'inactive'}`}>
@@ -37,8 +40,8 @@ export function TradeRow({ t, events }: { t: PositionRow; events: TradeEvent[] }
           {hits > 0 ? ` · ${hits} level${hits === 1 ? '' : 's'}` : ''}
           {t.closed_at ? ` · ${shortTime(t.closed_at)}` : ''}
         </small>
-        <small className="trade-src" title={`Signal from @${channel} · AI call: ${ai}`}>
-          @{channel} · AI: {t.ai_model ?? 'no AI model'}
+        <small className="trade-src" title={`Signal from ${fromTerminal ? `memecoin terminal ${source}` : `@${channel}`} · AI call: ${ai}`}>
+          {sourceText} · AI: {t.ai_model ?? 'no AI model'}
         </small>
       </span>
       <span className="num">

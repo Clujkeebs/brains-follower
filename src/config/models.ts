@@ -43,6 +43,11 @@ export interface CustomModelInput {
   vision?: unknown;
 }
 
+/** True for a safe API-key env name. Never allows a desk secret (Kraken keys, dashboard password, cron key, ...). */
+export function isSafeKeyEnvName(keyEnv: string): boolean {
+  return /^[A-Z][A-Z0-9_]{0,63}_(KEY|API_KEY)$/.test(keyEnv) && !/^(CRON_KEY|KRAKEN_.*|.*_(SECRET|PASSWORD|TOKEN))$/.test(keyEnv);
+}
+
 /**
  * Normalize an OpenAI-compatible endpoint URL. Accepts http://host:port/v1, .../v1/,
  * .../chat/completions or a full URL. Local addresses are allowed. Returns null when invalid.
@@ -78,8 +83,7 @@ export function normalizeCustomModel(input: CustomModelInput): AiModelConfig {
   if (typeof input.keyEnv === 'string' && input.keyEnv.trim()) {
     keyEnv = input.keyEnv.trim().toUpperCase();
     // Only model keys, never desk secrets (Kraken keys, dashboard password, cron key, ...).
-    const safeName = /^[A-Z][A-Z0-9_]{0,63}_(KEY|API_KEY)$/.test(keyEnv) && !/^(CRON_KEY|KRAKEN_.*|.*_(SECRET|PASSWORD|TOKEN))$/.test(keyEnv);
-    if (!safeName) throw new Error('Key env name must end in _KEY or _API_KEY and must not be a desk secret, e.g. MY_MODEL_API_KEY');
+    if (!isSafeKeyEnvName(keyEnv)) throw new Error('Key env name must end in _KEY or _API_KEY and must not be a desk secret, e.g. MY_MODEL_API_KEY');
   }
   // No keyEnv = keyless (typical local server). With a keyEnv, that secret must be set or the model is skipped.
   return { name, provider: 'openai-compatible', baseUrl, model, ...(keyEnv ? { keyEnv } : {}), vision: input.vision === true, custom: true };

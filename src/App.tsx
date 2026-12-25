@@ -10,6 +10,7 @@ import { PositionCard } from './components/PositionCard';
 import { TradeRow } from './components/TradeRow';
 import { SignalCard } from './components/SignalCard';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { OpsPanel } from './components/OpsPanel';
 import { bgStatus, providerLabel, shortModel } from './components/shared';
 
 const POLL_MS = 15_000;
@@ -71,6 +72,7 @@ export default function App() {
   const [editSl, setEditSl] = useState('');
   const [editTps, setEditTps] = useState('');
   const toastTimer = useRef<number | null>(null);
+  const viewTracked = useRef(false);
 
   const flash = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
     setToast({ msg, kind });
@@ -100,13 +102,25 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [refresh]);
 
+  // Count one dashboard page load for the private D1 analytics (never stored per user or IP).
+  useEffect(() => {
+    if (!state || viewTracked.current) return;
+    viewTracked.current = true;
+    fetch('/api/analytics/view', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
+  }, [state]);
+
   const act = useCallback(
     async (label: string, path: string, body: unknown = {}, flashOk?: string) => {
       setBusy(label);
       try {
-        const res = await api<{ state?: AppState; error?: string }>(path, { method: 'POST', body });
+        const res = await api<{ state?: AppState; error?: string; ok?: boolean; message?: string }>(path, { method: 'POST', body });
         if (res.state) setState(res.state);
-        flash(flashOk || 'Done', 'ok');
+        const serverMessage = typeof res.message === 'string' && res.message ? res.message : '';
+        if (res.ok === false) {
+          flash(serverMessage || flashOk || 'Action failed', 'err');
+          return false;
+        }
+        flash(serverMessage || flashOk || 'Done', 'ok');
         return true;
       } catch (e) {
         const err = e as ApiError;
@@ -175,6 +189,8 @@ export default function App() {
   const bg = bgStatus(state.sync.background, now);
   const channels = state.channels ?? [];
   const enabledChannels = channels.filter((c) => c.enabled);
+  const terminals = state.terminals ?? [];
+  const enabledTerminals = terminals.filter((t) => t.enabled);
   const changes = state.changes ?? [];
   const deletedTotal = channels.reduce((n, c) => n + (c.deleted_count ?? 0), 0);
   const editedTotal = channels.reduce((n, c) => n + (c.edited_count ?? 0), 0);
@@ -196,17 +212,25 @@ export default function App() {
           <div className="brand-text">
             <div className="brand-title">SIGNALDESK</div>
             <div className="brand-sub">
-              {enabledChannels.length > 0 ? (
-                enabledChannels.map((c, i) => (
-                  <span key={c.handle}>
-                    {i > 0 ? ' · ' : ''}
-                    <a href={`https://t.me/s/${c.handle}`} target="_blank" rel="noreferrer noopener">
-                      @{c.handle}
-                    </a>
-                  </span>
-                ))
+              {enabledChannels.length === 0 && enabledTerminals.length === 0 ? (
+                <span>no source on</span>
               ) : (
-                <span>no channel on</span>
+                <>
+                  {enabledChannels.map((c, i) => (
+                    <span key={c.handle}>
+                      {i > 0 ? ' · ' : ''}
+                      <a href={`https://t.me/s/${c.handle}`} target="_blank" rel="noreferrer noopener">
+                        @{c.handle}
+                      </a>
+                    </span>
+                  ))}
+                  {enabledTerminals.map((t, i) => (
+                    <span key={t.id}>
+                      {enabledChannels.length > 0 || i > 0 ? ' · ' : ''}
+                      <span title={`Memecoin terminal: ${t.feedUrl ?? 'webhook only'}`}>{t.name} (terminal)</span>
+                    </span>
+                  ))}
+                </>
               )}{' '}
               · self-hosted signal desk · Kraken cash account
             </div>
@@ -233,7 +257,7 @@ export default function App() {
               <div className="sync-sub">{bg.sub}</div>
             </div>
           </div>
-          <button className="btn btn-primary" disabled={busy !== null} onClick={() => act('sync', '/api/sync', {}, 'Synced with Telegram and updated positions')}>
+          <button className="btn btn-primary" disabled={busy !== null} onClick={() => act('sync', '/api/sync', {}, 'Synced channels, terminal feeds and positions')}>
             {busy === 'sync' ? 'Syncing…' : 'Sync now'}
           </button>
           <button className="btn btn-ghost" onClick={() => setSettingsOpen(true)} aria-label="Open settings">
@@ -257,9 +281,9 @@ export default function App() {
         </div>
       )}
 
-      {channels.length === 0 && (
+      {channels.length === 0 && terminals.length === 0 && (
         <div className="mini-banner" role="status">
-          No Telegram channels yet. Open Settings → Channels and add any public channel, for example @channelname.
+          No channels or terminals yet. Open Settings and add a public Telegram channel (for example @channelname) or a memecoin terminal.
         </div>
       )}
 
@@ -359,6 +383,7 @@ export default function App() {
                       pos={p}
                       events={state.events[p.id] ?? []}
                       settings={state.settings}
+                      terminals={terminals}
                       busy={busy !== null}
                       editing={editId === p.id}
                       editSl={editSl}
@@ -407,11 +432,13 @@ export default function App() {
                     <span className="right">PnL</span>
                   </div>
                   {state.trades.map((t) => (
-                    <TradeRow key={t.id} t={t} events={state.events[t.id] ?? []} />
+                    <TradeRow key={t.id} t={t} events={state.events[t.id] ?? []} terminals={terminals} />
                   ))}
                 </div>
               )}
             </section>
+
+            <OpsPanel state={state} now={now} busy={busy !== null} onAct={act} />
           </div>
 
           <div className="col-side">
@@ -451,6 +478,7 @@ export default function App() {
                       sig={s}
                       busy={busy !== null}
                       live={isLive}
+                      terminals={terminals}
                       linkedPosition={
                         s.post?.reply_to_message_id
                           ? state.positions.find((p) => p.message_id === s.post?.reply_to_message_id && p.channel === s.channel && p.status === 'open') ??
@@ -493,6 +521,7 @@ export default function App() {
           <div className="foot-row">
             Last poll {fmtTime(state.sync.last_poll_at)} ({timeAgo(state.sync.last_poll_at, now)}) · positions checked {timeAgo(state.sync.last_position_check_at, now)} · interval {state.sync.poll_interval_sec}s
             {channels.length > 0 ? ` · channels ${channels.map((c) => `@${c.handle}${c.enabled ? '' : ' (off)'}`).join(', ')}` : ''}
+            {terminals.length > 0 ? ` · terminals ${terminals.map((t) => `${t.name}${t.enabled ? '' : ' (off)'}`).join(', ')}` : ''}
             {state.sync.bootstrapped_at ? ` · history loaded ${fmtTime(state.sync.bootstrapped_at)}` : ''}
           </div>
           <div className={`foot-bg ${bg.state}`}>
@@ -501,7 +530,7 @@ export default function App() {
               Background sync: <b>{bg.text}</b>
             </span>
           </div>
-          {state.sync.last_poll_error && <div className="foot-err">Telegram poll error: {state.sync.last_poll_error}</div>}
+          {state.sync.last_poll_error && <div className="foot-err">Sync error: {state.sync.last_poll_error}</div>}
           {state.sync.background.configured && state.sync.background.last_error && (
             <div className="foot-err">Background sync error: {state.sync.background.last_error}</div>
           )}

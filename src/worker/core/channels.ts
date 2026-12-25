@@ -4,6 +4,7 @@
 
 import type { Settings } from '../../lib/types';
 import { defaultChannels, normalizeChannelList, removeChannelFromList, upsertChannel, type ChannelConfig } from '../../config/channels';
+import { isTerminalChannel } from '../../config/terminals';
 import { getJsonMeta, setMeta } from '../db';
 import type { Env } from '../env';
 import { ActionError } from './common';
@@ -30,7 +31,8 @@ async function seedChannels(env: Env, settings?: Pick<Settings, 'channels'>): Pr
   try {
     const rows = (await env.DB.prepare(`SELECT DISTINCT channel FROM signals UNION SELECT DISTINCT channel FROM posts`).all<{ channel: string }>()).results ?? [];
     for (const r of rows) {
-      if (typeof r.channel === 'string' && r.channel) add(r.channel, r.channel, true);
+      // Terminal sources use the synthetic channel terminal:<id>; never seed them as Telegram channels.
+      if (typeof r.channel === 'string' && r.channel && !isTerminalChannel(r.channel)) add(r.channel, r.channel, true);
     }
   } catch {
     // A fresh database may not have the tables yet: the stored list starts from config + env.

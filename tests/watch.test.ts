@@ -313,9 +313,10 @@ describe('runSync message watch integration', () => {
     expect(res.deletedPosts).toBe(1);
     expect(res.errors).toEqual([]);
     expect(calls).toContain('https://t.me/brainssignals/401?embed=1&mode=tme');
-    const poll = JSON.parse(
-      (raw.prepare(`SELECT value FROM meta WHERE key = 'channel_poll:brainssignals'`).get() as { value: string }).value,
-    ) as Record<string, unknown>;
+    const stored = JSON.parse(
+      (raw.prepare(`SELECT value FROM meta WHERE key = 'last_poll_result'`).get() as { value: string }).value,
+    ) as { channels?: Record<string, Record<string, unknown>> };
+    const poll = stored.channels?.brainssignals ?? {};
     expect(poll.ok).toBe(true);
     expect(poll.deleted).toBe(1);
     expect(poll.watchError).toBe('');

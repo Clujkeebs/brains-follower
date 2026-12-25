@@ -19,6 +19,14 @@ import {
   runSync,
   setDeskChannelEnabled,
   updateSettings,
+  addDeskTerminal,
+  removeDeskTerminal,
+  setDeskTerminalEnabled,
+  testDeskTerminal,
+  handleTerminalWebhookRequest,
+  bumpAnalytics,
+  createBackup,
+  getLatestBackup,
 } from './core';
 import { addCustomModel, removeCustomModel } from './ai';
 import { ensureSchema, getJsonMeta, loadSettings, setMeta } from './db';
@@ -70,10 +78,21 @@ function isHttps(url: URL): boolean {
   return url.protocol === 'https:';
 }
 
+/** Local development hosts may run without OWNER_TOKEN. Deployed hosts must fail closed. */
+function isLocalRequest(request: Request): boolean {
+  try {
+    const host = new URL(request.url).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 /** Accepts the dashboard session cookie or the x-owner-token header (for scripts). */
 async function isAuthed(request: Request, env: Env): Promise<boolean> {
   const ownerToken = env.OWNER_TOKEN;
-  if (!ownerToken) return true;
+  // Fail closed on a deployed site without a password. Localhost stays open for local use.
+  if (!ownerToken) return isLocalRequest(request);
   const header = request.headers.get('x-owner-token') || '';
   if (header && timingSafeEqual(header, ownerToken)) return true;
   const cookie = parseCookies(request.headers.get('cookie'))[SESSION_COOKIE];
@@ -96,7 +115,10 @@ interface LoginFail {
 
 async function handleLogin(request: Request, env: Env, url: URL): Promise<Response> {
   const ownerToken = env.OWNER_TOKEN;
-  if (!ownerToken) return json({ ok: true });
+  if (!ownerToken) {
+    if (isLocalRequest(request)) return json({ ok: true });
+    return json({ error: 'OWNER_TOKEN is not set on this site. Add it in Sites → Secrets, then deploy again.' }, 503);
+  }
   await ensureSchema(env.DB);
   const body = await readJson(request);
   const password = typeof body.password === 'string' ? body.password : '';
@@ -136,7 +158,9 @@ async function handleCron(request: Request, env: Env, path: string): Promise<Res
   const candidate = fromHeader || fromPath;
   if (!cronKeyMatches(candidate, keys)) return json({ error: 'invalid cron key' }, 401);
   const result = await runBackgroundSync(env);
-  return json({ ok: result.errors.length === 0, result });
+  const ok = result.errors.length === 0;
+  // A failing sync answers 503 so scheduler logs show the failure; the JSON still holds details.
+  return json({ ok, result }, ok ? 200 : 503);
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +198,14 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
     if (path === '/api/logout' && method === 'POST') return json({ ok: true }, 200, { 'set-cookie': clearSessionCookie(isHttps(url)) });
     if (path === '/api/cron' || path.startsWith('/api/cron/')) return await handleCron(request, env, path);
 
+    // Public memecoin terminal webhook. Authenticated by the per-connection secret, not the
+    // dashboard password, so a terminal or script can post calls without owner access.
+    if (path === '/api/terminal/webhook') {
+      if (method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      await ensureSchema(env.DB);
+      return json(await handleTerminalWebhookRequest(env, request));
+    }
+
     if (!(await isAuthed(request, env))) {
       return json({ error: 'locked', message: 'Password required' }, 401);
     }
@@ -182,9 +214,20 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 
     if (method === 'GET' && path === '/api/image') return await handleImage(url);
     if (method === 'GET' && path === '/api/state') {
-      // Self-driving: every state read runs a sync when one is due (30-60s poll interval).
+      // Self-driving: every state read runs a sync when one is due (default poll interval 120s).
       await runSync(env);
       return json(await buildState(env));
+    }
+    if (method === 'GET' && path === '/api/backups/latest') {
+      const backup = await getLatestBackup(env);
+      const filename = backup.key.split('/').pop() || 'signaldeck-backup.json';
+      return new Response(backup.body, {
+        status: 200,
+        headers: {
+          ...JSON_HEADERS,
+          'content-disposition': `attachment; filename="${filename.replace(/[^A-Za-z0-9._-]/g, '_')}"`,
+        },
+      });
     }
     if (method !== 'POST') return json({ error: 'not_found' }, 404);
 
@@ -210,6 +253,17 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       const result = await runSync(env, { force: true });
       return json({ ok: true, result, state: await buildState(env) });
     }
+    if (path === '/api/background/run') {
+      // Owner-triggered background check from the dashboard. Same work as /api/cron, without a scheduler key.
+      const result = await runBackgroundSync(env);
+      const ok = result.errors.length === 0;
+      const message = ok
+        ? result.polled
+          ? `Background sync ok: ${result.newPosts} new item${result.newPosts === 1 ? '' : 's'}`
+          : 'Background sync ok: checks are already current'
+        : `Background sync finished with errors: ${result.errors.join(' | ')}`;
+      return json({ ok, result, message, state: await buildState(env) });
+    }
     if (path === '/api/settings') {
       const body = await readJson(request);
       await updateSettings(env, body);
@@ -231,6 +285,32 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       else if (action === 'remove') await removeCustomModel(env, body.name);
       else return json({ error: 'Send {"action":"add"|"remove", name, baseUrl, model, keyEnv?, vision?}' }, 400);
       return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/terminals') {
+      const body = await readJson(request);
+      const action = String(body.action || '');
+      if (action === 'add') {
+        const input = body.terminal && typeof body.terminal === 'object' && !Array.isArray(body.terminal) ? (body.terminal as Record<string, unknown>) : body;
+        await addDeskTerminal(env, input);
+      } else if (action === 'remove') await removeDeskTerminal(env, body.id);
+      else if (action === 'toggle') await setDeskTerminalEnabled(env, body.id, body.enabled);
+      else if (action === 'test') {
+        const test = await testDeskTerminal(env, body.id);
+        return json({ ...test, state: await buildState(env) });
+      } else return json({ error: 'Send {"action":"add"|"remove"|"toggle"|"test", ...}' }, 400);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/analytics/view') {
+      // One counter write per dashboard page load. No IP, cookie or user agent is stored.
+      await bumpAnalytics(env, { page_views: 1 });
+      return json({ ok: true });
+    }
+    if (path === '/api/backups') {
+      const action = String((await readJson(request)).action || 'create');
+      if (action !== 'create') return json({ error: 'Send {"action":"create"}' }, 400);
+      const backup = await createBackup(env, 'manual');
+      const kb = Math.max(0.1, Math.round((backup.bytes / 1024) * 10) / 10);
+      return json({ ok: true, backup, message: `Backup saved (${kb} KB) to private R2 storage`, state: await buildState(env) });
     }
     if (path === '/api/live/enable') {
       if (!tokenSet) {
@@ -286,6 +366,7 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 
     return json({ error: 'not_found' }, 404);
   } catch (e) {
+    await bumpAnalytics(env, { api_errors: 1 }).catch(() => undefined);
     if (e instanceof ActionError) return json({ error: e.message }, e.status);
     const msg = e instanceof Error ? e.message : String(e);
     return json({ error: `Server error: ${msg}` }, 500);
@@ -302,6 +383,10 @@ const HTML_HEADERS: Record<string, string> = {
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'SAMEORIGIN',
+  'strict-transport-security': 'max-age=31536000',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'content-security-policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
 };
 
 function decoy(): Response {
@@ -363,7 +448,9 @@ export default {
     }
   },
 
-  // Cron trigger (if the host runs one). External schedulers use POST/GET /api/cron instead.
+  // Cloudflare Cron Trigger handler (wrangler `triggers.crons`). Freebuff Sites has no timer of its
+  // own, so deployed sites there use an external scheduler that calls POST/GET /api/cron, plus the
+  // dashboard's own checks while a tab is open.
   async scheduled(_controller: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(runBackgroundSync(env).catch(() => undefined));
   },

@@ -8,6 +8,9 @@ you set. Paper mode is the default. Live mode is opt-in. Open core, MIT licensed
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
 - **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
 - **Kraken cash rules**: buys only, long only, max leverage 1x, no shorting, no borrowing.
+- **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
+- **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
+- **Background sync**: the dashboard checks signals while a tab is open. A protected `/api/cron` endpoint lets a scheduler keep it running with the tab closed.
 - **Two-pass AI call**: pass 1 locks EXECUTE or SKIP, pass 2 re-checks with fresh Kraken market facts. No AI answer = no trade.
 - **Open core**: the full desk is MIT. A commercial tier lives in [`pro/`](pro/README.md) — see [`docs/OPEN_CORE.md`](docs/OPEN_CORE.md).
 
@@ -24,7 +27,7 @@ npm run worker:dev
 ```
 
 Open <http://localhost:8787>. Local mode uses no secrets (no dashboard password, no live
-trading). The local D1 database is stored in `.wrangler/`. Set `DEV_SIMULATE=1` (already in
+trading). The local D1 database and local R2 backup bucket (`FILES`) are stored in `.wrangler/`. Set `DEV_SIMULATE=1` (already in
 `wrangler.local.jsonc`) to test without Telegram:
 
 ```bash
@@ -41,18 +44,27 @@ in a second terminal: Vite proxies `/api` to port 8787. Open the Vite URL it pri
 The Worker serves the dashboard, the API and the D1 database. `wrangler.local.jsonc` is for
 local use only.
 
-1. Create a D1 database and set its binding `DB` in a Wrangler config.
+1. Create a D1 database bound as `DB` and an R2 bucket bound as `FILES` (backups).
 2. Set secrets (never commit them): `OWNER_TOKEN` (dashboard password, required for live),
    optionally `SECRET_PATH` (secret URL gate), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken keys.
 3. Build and deploy: `npm run build && npx wrangler deploy`.
-4. Background sync: schedule a ping to `/api/cron` with header `x-cron-key: <CRON_KEY>`
-   (or `/api/cron/<CRON_KEY>`) from a cron service or a GitHub Actions workflow.
-   Without it, signals are only checked while the dashboard tab is open.
+4. Background sync: the Worker exports a `scheduled` handler, so on your own Cloudflare account
+   you can add a Cron Trigger such as `"triggers": {"crons": ["* * * * *"]}` in the Wrangler config.
+   Freebuff Sites has no native timer. There, signals are checked while the dashboard tab is open,
+   the dashboard's **Background, analytics & backups** panel has **Run background sync now**, and a
+   scheduler calls `POST /api/cron` with header `x-cron-key: <CRON_KEY>` (or `/api/cron/<CRON_KEY>`).
    The included `.github/workflows/background-sync.yml` keeps pinging every minute for about
    5 h 40 min per run. It needs the repository secrets `SYNC_URL` (the `/api/cron` URL) and
-   `SYNC_KEY` (a key set on the site). GitHub schedules can be late; for a strict one-minute
-   schedule, point a cron service such as cron-job.org at `/api/cron` too. When a second
-   scheduler uses a different key, set that key as `CRON_KEY_2` on the site.
+   `SYNC_KEY` (a key set on the site). Each ping is a heartbeat: a poll runs when due (default
+   every 120 s, change it in Settings). GitHub schedules can be late or skipped, and schedules
+   pause after 60 days without repository activity; for a strict schedule, point a cron service
+   such as cron-job.org at `/api/cron` too. When a second scheduler uses a different key, set that
+   key as `CRON_KEY_2` on the site. `/api/cron` answers 503 when the sync has an error.
+
+   **D1 write budget:** Freebuff's free D1 limit counts rows written. With no open positions, the
+   default 120 s poll plus one-minute pings use about 4,300 rows a day (about 130,000 a month).
+   A shorter poll interval, open positions checked around the clock, or a dashboard left open all
+   day add writes. Keep an eye on usage if your desk is busy.
 
 ## Add channels
 
@@ -69,6 +81,30 @@ Channels are stored in the database (meta `channels:list`) and survive deploys.
 
 API: `POST /api/channels` with `{"action":"add","handle":"@name","name":"Optional"}`,
 `{"action":"toggle","handle":"name","enabled":false}` or `{"action":"remove","handle":"name"}`.
+
+## Memecoin terminal
+
+Dashboard → **Settings → Memecoin terminal** → name the terminal and either give a JSON feed URL,
+or send calls to `POST /api/terminal/webhook` with header `x-terminal-secret: <secret>` (or
+`Authorization: Bearer <secret>`). The desk generates one secret per terminal and shows it only in
+the owner dashboard. Calls join the same Signals feed, AI call and desk rules. Orders stay on the
+Kraken spot cash account (buys only, 1x); tokens Kraken does not list are shown and skipped. Never
+enter a wallet seed phrase or private key. Feeds must be HTTPS URLs that return JSON; the first
+poll loads history and does not trade it.
+
+## Usage analytics and backups
+
+Dashboard → **Background, analytics & backups** shows:
+
+- **Background sync**: last ping, last error, the scheduler URL, and **Run background sync now**.
+- **Usage analytics**: daily counters stored in your own D1 database — page views, sync runs and
+  failures, new signals, terminal webhooks and feed polls, API errors and backups created. Only
+  daily totals are kept (last 14 UTC days); no IP address, cookie, user agent or personal data.
+- **Backups**: the last snapshot, **Create backup now** and **Download latest**. A backup is one
+  JSON file with every table and non-session meta rows. The newest 14 snapshots are kept in the
+  private R2 bucket (`FILES`). A daily backup runs from the background sync when storage is bound
+  and at least one channel or terminal is switched on. The bucket is only reachable through the
+  owner-protected API.
 
 ## Add an AI model
 
@@ -184,10 +220,11 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | `SECRET_PATH` | optional | Only serve the dashboard at `/s/<SECRET_PATH>` |
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
 | `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
+| `FILES` (R2 binding) | optional | Private backup bucket; attach an R2 bucket named `FILES` |
 | `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | optional | Kraken live trading |
 | `KRAKEN_BASE_URL`, `EXCHANGE` | optional | Defaults: `https://api.kraken.com`, `kraken` |
 | `CHANNEL` | optional | Comma separated handles seeded on first run |
-| `POLL_INTERVAL_SEC` | optional | Default poll interval (30–3600 s) |
+| `POLL_INTERVAL_SEC` | optional | Default poll interval (30–3600 s; default 120) |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | optional | Built-in Gemini |
 | `KILO_API_KEY`, `KILO_MODEL`, `KILO_VISION_MODEL` | optional | Built-in Kilo tuning |
 | `OPENAI_API_KEY` | optional | Built-in OpenAI |
@@ -196,8 +233,9 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 
 ## API (short)
 
-All routes except `/api/health`, `/api/login`, `/api/logout` and `/api/cron` need the
-dashboard session cookie or the `x-owner-token` header.
+All routes except `/api/health`, `/api/login`, `/api/logout`, `/api/cron` and
+`/api/terminal/webhook` (public, authenticated by the per-terminal secret) need the dashboard
+session cookie or the `x-owner-token` header.
 
 | Method | Route | Use |
 | --- | --- | --- |
@@ -212,6 +250,12 @@ dashboard session cookie or the `x-owner-token` header.
 | POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position |
 | POST | `/api/live/enable`, `/api/live/disable` | Live mode (needs `OWNER_TOKEN`) |
 | POST | `/api/paper/reset` | Reset the paper account (`{"confirm":"RESET"}`) |
+| POST | `/api/background/run` | Run the same background check and daily backup as `/api/cron` |
+| POST | `/api/analytics/view` | Add one page-view counter |
+| POST | `/api/backups` | Create a manual backup (`{"action":"create"}`) |
+| GET | `/api/backups/latest` | Download the newest backup JSON |
+| POST | `/api/terminal/webhook` | Public terminal call intake (per-terminal secret) |
+| GET/POST | `/api/cron` | Scheduler ping (needs `CRON_KEY` or `CRON_KEY_2`) |
 
 Errors come back as `{"error":"message"}` with a 4xx/5xx status.
 
@@ -224,7 +268,7 @@ src/worker/core/        sync, exec (AI call), follow, positions, channels store,
 src/worker/ai/          prompts, parsers, providers (kilo, pollinations, gemini, openai), models
 src/components/         Dashboard UI
 src/lib/                Parser, sizing, PnL math, shared types
-tests/                  Vitest tests (in-memory SQLite / D1 stand-ins, mocked fetch)
+tests/                  Vitest tests, including every HTTP route group (in-memory SQLite / D1 stand-ins, mocked fetch)
 docs/OPEN_CORE.md       Open-core model
 pro/                    Reserved commercial tier (not MIT) — plan only
 CONTRIBUTING.md         How to contribute

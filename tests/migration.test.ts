@@ -224,7 +224,7 @@ describe('single-channel database migration (ensureSchema)', () => {
 
     // Stored settings are cleaned: new defaults appear and legacy keys are gone.
     const settings = await loadSettings(env);
-    expect(settings.poll_interval_sec).toBe(45);
+    expect(settings.poll_interval_sec).toBe(120);
     expect(settings.position_size_pct).toBe(100);
     expect(settings.risk_cap_pct).toBe(100);
     expect(settings.max_leverage).toBe(1);

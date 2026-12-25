@@ -20,10 +20,13 @@ import {
 } from '../db';
 import { makePriceContext } from '../prices';
 import { fetchPreview, type PreviewPost } from '../telegram';
+import { bumpAnalytics } from './analytics';
+import { maybeRunDailyBackup } from './backups';
 import { loadChannels } from './channels';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
 import { followSignal } from './follow';
 import { checkPositions } from './positions';
+import { activeTerminalList, pollTerminalFeeds } from './terminals';
 import { recordPostChange, watchDeletedPosts } from './watch';
 
 export interface SyncOptions {
@@ -43,14 +46,16 @@ type PollResult = { at: number; ok: boolean; error: string; newPosts: number; de
 
 /** Seconds between Telegram polls, from the saved setting (or the env default). Clamped 30-3600. */
 export function pollIntervalMs(env: Env, settings?: Pick<Settings, 'poll_interval_sec'>): number {
-  const n = settings ? settings.poll_interval_sec : Number(env.POLL_INTERVAL_SEC ?? 45);
-  const sec = Number.isFinite(n) ? Math.min(3600, Math.max(30, Math.round(n))) : 45;
+  const n = settings ? settings.poll_interval_sec : Number(env.POLL_INTERVAL_SEC ?? 120);
+  const sec = Number.isFinite(n) ? Math.min(3600, Math.max(30, Math.round(n))) : 120;
   return sec * 1000;
 }
 
 // ---------------------------------------------------------------------------
 // Sync: poll Telegram preview -> store raw posts -> parse -> follow
 // ---------------------------------------------------------------------------
+
+const POSITION_CHECK_MS = 45_000;
 
 export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncResult> {
   await ensureSchema(env.DB);
@@ -59,18 +64,29 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
   if (lock && now - lock < SYNC_LOCK_MS) {
     return { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [SYNC_BUSY_ERROR] };
   }
-  await setMeta(env, 'sync_lock', String(now));
+  const settings = await loadSettings(env);
+  // One status row holds the last attempt and every channel result. Fall back to the older
+  // last_poll key once after an upgrade.
+  const lastPoll = await getJsonMeta<{ at: number }>(env, 'last_poll_result');
+  const legacyPoll = lastPoll ? null : await getJsonMeta<{ at: number }>(env, 'last_poll');
+  const lastAt = Number(lastPoll?.at ?? legacyPoll?.at ?? 0);
+  const interval = pollIntervalMs(env, settings);
+  // A forced sync still waits 8s so repeated clicks cannot hammer Telegram.
+  const due = opts.force ? !lastAt || now - lastAt >= 8_000 : !lastAt || now - lastAt >= interval;
+
+  // Write the lock only when a poll is due. Page refreshes and scheduler pings between polls
+  // then do no D1 writes, so they do not spend the site's D1 row budget.
+  let locked = false;
+  if (due) {
+    await setMeta(env, 'sync_lock', String(now));
+    locked = true;
+  }
   const errors: string[] = [];
   let polled = false;
   let newPosts = 0;
   let deletedPosts = 0;
   let positionsChecked = 0;
   try {
-    const settings = await loadSettings(env);
-    const lastPoll = await getJsonMeta<{ at: number }>(env, 'last_poll');
-    const interval = pollIntervalMs(env, settings);
-    // A forced sync still waits 8s so repeated clicks cannot hammer Telegram.
-    const due = opts.force ? !lastPoll || now - lastPoll.at >= 8_000 : !lastPoll || now - lastPoll.at >= interval;
     if (due) {
       polled = true;
       const channels = (await loadChannels(env, settings)).filter((c) => c.enabled);
@@ -100,32 +116,42 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
           perChannel[ch.handle] = { at: Date.now(), ok: false, error: msg, newPosts: 0, deleted: 0, watchError: '' };
         }
       }
-      // One meta row per channel poll, plus the overall result, keeps background syncing cheap on D1 writes.
-      for (const [handle, result] of Object.entries(perChannel)) {
-        await setMeta(env, `channel_poll:${handle}`, JSON.stringify(result));
-      }
-      newPosts = totalNew;
+      // Memecoin terminal feeds are polled in the same due sync. A webhook-only terminal still
+      // counts as a signal source, so the desk does not report "no channels" when one is on.
+      const enabledTerminals = await activeTerminalList(env);
+      const terminalPoll = await pollTerminalFeeds(env, settings);
+      newPosts = totalNew + terminalPoll.newSignals;
       deletedPosts = totalDeleted;
-      const ok = channelErrors.length === 0 && channels.length > 0;
-      const error = channels.length === 0 ? 'No Telegram channels are switched on. Add a channel in Settings → Channels.' : channelErrors.join(' | ');
+      const feedErrors = terminalPoll.errors.map((e) => `feed ${e}`);
+      const noSource = channels.length === 0 && enabledTerminals.length === 0;
+      const sourceErrors = [...channelErrors, ...feedErrors];
+      const ok = !noSource && sourceErrors.length === 0;
+      const error = noSource
+        ? 'No Telegram channels or memecoin terminals are switched on. Add one in Settings.'
+        : sourceErrors.join(' | ');
       for (const ce of channelErrors) errors.push(`Telegram poll: ${ce}`);
-      if (channels.length === 0) errors.push(`Telegram poll: ${error}`);
-      // Remember the attempt (success or failure) so the poll interval is honoured and a failing page is not hammered.
-      await setMeta(env, 'last_poll', JSON.stringify({ at: now }));
-      await setMeta(env, 'last_poll_result', JSON.stringify({ at: now, ok, error: ok ? '' : error, newPosts }));
+      for (const te of terminalPoll.errors) errors.push(`Terminal feed: ${te}`);
+      if (noSource) errors.push(`Sync: ${error}`);
+      // Remember the attempt (success or failure) in one meta row, with every channel result.
+      // That keeps a poll to a small fixed number of D1 row writes.
+      await setMeta(env, 'last_poll_result', JSON.stringify({ at: now, ok, error: ok ? '' : error, newPosts, channels: perChannel }));
+      await bumpAnalytics(env, { sync_runs: 1, sync_failures: ok ? 0 : 1, signals_new: newPosts }, now);
     }
-    // Position checks are cheap on our side but call public price APIs; skip if just checked.
-    const lastCheck = await getMeta(env, 'last_position_check_at');
-    const checkDue = opts.force || !lastCheck || now - Date.parse(lastCheck) >= 12_000;
+    // Position checks call public price APIs; skip if just checked. With no open or pending
+    // positions checkPositions returns before writing anything.
+    const posCheck = await getJsonMeta<{ at?: string; error?: string }>(env, 'last_position_check');
+    const legacyCheck = posCheck ? null : await getMeta(env, 'last_position_check_at');
+    const lastCheck = posCheck?.at ?? legacyCheck;
+    const checkDue = opts.force || !lastCheck || now - Date.parse(lastCheck) >= POSITION_CHECK_MS;
     try {
       if (checkDue) positionsChecked = await checkPositions(env, settings);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`Position check: ${msg}`);
-      await setMeta(env, 'last_position_check_error', msg);
+      await setMeta(env, 'last_position_check', JSON.stringify({ at: new Date(now).toISOString(), error: msg })).catch(() => undefined);
     }
   } finally {
-    await setMeta(env, 'sync_lock', '0');
+    if (locked) await setMeta(env, 'sync_lock', '0');
   }
   return { polled, newPosts, deletedPosts, positionsChecked, errors };
 }
@@ -372,6 +398,14 @@ export async function runBackgroundSync(env: Env): Promise<SyncResult> {
   // window the work is already running, so it is not a background failure: keep the status green.
   if (result.errors.length === 1 && result.errors[0] === SYNC_BUSY_ERROR) {
     result = { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [] };
+  }
+  // Daily database backup to the private R2 bucket (when FILES is bound). A backup failure
+  // is reported with the cron result so the owner sees it, but never blocks sync status.
+  try {
+    await maybeRunDailyBackup(env);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    result = { ...result, errors: [...result.errors, `Backup: ${msg}`] };
   }
   await setMeta(
     env,

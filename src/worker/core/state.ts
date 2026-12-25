@@ -23,9 +23,12 @@ import {
 import { getExchangeInfo } from '../exchange/registry';
 import { loadKrakenCash, paperCash, totalCash } from './cash';
 import { applyChannelToggleMap, loadChannels } from './channels';
+import { loadAnalytics } from './analytics';
+import { buildBackupStatus } from './backups';
 import { cronKeyConfigured } from '../auth';
 import { ActionError } from './common';
 import { pollIntervalMs } from './sync';
+import { buildTerminalStatuses } from './terminals';
 
 /** Run (or re-run) the AI review for one signal. The verdict is saved for display only. */
 export async function runAiReviewForSignal(env: Env, signalId: number): Promise<AiReview> {
@@ -256,9 +259,14 @@ export async function buildState(env: Env): Promise<AppState> {
   const editedCounts = (
     await env.DB.prepare(`SELECT channel, COUNT(*) AS n FROM post_changes WHERE kind = 'edited' GROUP BY channel`).all<{ channel: string; n: number }>()
   ).results;
+  type ChannelPollMeta = { at: number; ok: boolean; error: string; newPosts: number; deleted?: number; watchError?: string };
+  // New single-row poll result first; fall back to the older separate keys on a database that has not polled since the upgrade.
+  const pollResult = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number; channels?: Record<string, ChannelPollMeta> }>(env, 'last_poll_result');
   const channels: ChannelStatus[] = [];
   for (const ch of configured) {
-    const poll = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number; deleted?: number; watchError?: string }>(env, `channel_poll:${ch.handle}`);
+    const poll = pollResult?.channels
+      ? pollResult.channels[ch.handle] ?? null
+      : await getJsonMeta<ChannelPollMeta>(env, `channel_poll:${ch.handle}`);
     const deletedNow = deletedCounts.find((r) => r.channel === ch.handle);
     const editedEver = editedCounts.find((r) => r.channel === ch.handle);
     channels.push({
@@ -279,19 +287,19 @@ export async function buildState(env: Env): Promise<AppState> {
   }
   const primaryHandle = (channels.find((c) => c.enabled) ?? channels[0])?.handle ?? '';
 
-  // New single-row poll result first; fall back to the older separate keys on a database that has not polled since the upgrade.
-  const pollResult = await getJsonMeta<{ at: number; ok: boolean; error: string; newPosts: number }>(env, 'last_poll_result');
   const legacyPoll = pollResult ? null : await getJsonMeta<{ at: number }>(env, 'last_poll');
   const lastPollAtMs = pollResult?.at ?? legacyPoll?.at ?? null;
   const legacyOk = pollResult ? null : await getMeta(env, 'last_poll_ok');
-  const lastPositionCheckError = (await getMeta(env, 'last_position_check_error')) || null;
+  const posCheck = await getJsonMeta<{ at?: string; error?: string }>(env, 'last_position_check');
+  const lastPositionCheckError = posCheck ? posCheck.error || null : (await getMeta(env, 'last_position_check_error')) || null;
+  const lastPositionCheckAt = posCheck?.at ?? (await getMeta(env, 'last_position_check_at')) ?? null;
   const cronResult = await getJsonMeta<{ at: number; ok: boolean; newPosts: number; errors: string[] }>(env, 'last_cron');
   const sync: SyncStatus = {
     last_poll_at: lastPollAtMs ? new Date(lastPollAtMs).toISOString() : null,
     last_poll_ok: pollResult ? !!pollResult.ok : legacyOk === null ? null : legacyOk === '1',
     last_poll_error: pollResult ? pollResult.error || null : (await getMeta(env, 'last_poll_error')) || null,
     last_poll_new_posts: pollResult ? Number(pollResult.newPosts ?? 0) : Number((await getMeta(env, 'last_poll_new_posts')) ?? 0),
-    last_position_check_at: await getMeta(env, 'last_position_check_at'),
+    last_position_check_at: lastPositionCheckAt,
     last_position_check_error: lastPositionCheckError,
     poll_interval_sec: Math.round(pollIntervalMs(env, settings) / 1000),
     price_source: 'Kraken public cash market (spot)',
@@ -307,6 +315,9 @@ export async function buildState(env: Env): Promise<AppState> {
   };
 
   const freePaperCash = await paperCash(env, settings);
+  const terminals = await buildTerminalStatuses(env);
+  const analytics = await loadAnalytics(env);
+  const backups = await buildBackupStatus(env);
 
   let exchange = getExchangeInfo(env);
   if (exchange.configured) {
@@ -332,6 +343,9 @@ export async function buildState(env: Env): Promise<AppState> {
     ai: getAiStatus(env, await keylessAiProblems(env), await loadCustomModels(env)),
     sync,
     channels,
+    terminals,
+    analytics,
+    backups,
     changes,
     liveLog: logRows,
   };

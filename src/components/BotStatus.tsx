@@ -6,8 +6,10 @@ import { MODEL_STATUS_LABEL, providerLabel } from './shared';
 export function BotStatus({ state, now }: { state: AppState; now: number }) {
   const s = state.settings;
   const channels = state.channels ?? [];
+  const terminals = state.terminals ?? [];
   const models = state.ai.models ?? [];
   const enabledCount = channels.filter((c) => c.enabled).length;
+  const enabledTerminals = terminals.filter((t) => t.enabled).length;
   const isLive = s.mode === 'live';
   const sizePct = s.position_size_pct ?? 100;
   const riskCap = s.risk_cap_pct ?? 100;
@@ -16,7 +18,8 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
       <div className="panel-head">
         <h2>Bot status</h2>
         <span className="panel-meta">
-          {isLive ? 'LIVE' : 'PAPER'} · {enabledCount}/{channels.length} channel{channels.length === 1 ? '' : 's'} on · {models.filter((m) => m.status === 'active' || m.status === 'ready').length}/{models.length} AI model{models.length === 1 ? '' : 's'} ready
+          {isLive ? 'LIVE' : 'PAPER'} · {enabledCount}/{channels.length} channel{channels.length === 1 ? '' : 's'} on
+          {terminals.length > 0 ? ` · ${enabledTerminals}/${terminals.length} terminal${terminals.length === 1 ? '' : 's'} on` : ''} · {models.filter((m) => m.status === 'active' || m.status === 'ready').length}/{models.length} AI model{models.length === 1 ? '' : 's'} ready
         </span>
       </div>
       <div className="bot-body">
@@ -94,6 +97,59 @@ export function BotStatus({ state, now }: { state: AppState; now: number }) {
             ))}
           </ul>
         )}
+
+        <h3 className="bot-h">
+          Memecoin terminals <span className="count">{enabledTerminals} on</span>
+        </h3>
+        {terminals.length === 0 ? (
+          <div className="empty">No memecoin terminal yet. Open Settings → Memecoin terminal to connect one by webhook or JSON feed.</div>
+        ) : (
+          <ul className="bot-list">
+            {terminals.map((t) => (
+              <li key={t.id} className={`bot-item ${t.enabled ? 'on' : 'off'}`}>
+                <div className="bot-item-top">
+                  <b className="bot-name">{t.name}</b>
+                  <span className="bot-item-sub">{t.feedUrl ? 'webhook + feed' : 'webhook only'}</span>
+                  <span className={`pill chan ${t.enabled ? 'on' : 'off'}`}>{t.enabled ? 'ON' : 'OFF'}</span>
+                </div>
+                <div className="bot-item-meta">
+                  {!t.enabled ? (
+                    <span>Paused in Settings. History is kept.</span>
+                  ) : (
+                    <>
+                      <span>
+                        Webhook: {t.last_webhook_at ? `${t.last_webhook_ok === false ? 'last call had a problem' : 'last call ok'} ${timeAgo(t.last_webhook_at, now)}` : 'no calls yet'}
+                      </span>
+                      {t.feedUrl && (
+                        <span>
+                          · Feed:{' '}
+                          {t.last_poll_at
+                            ? `${t.last_poll_ok === false ? 'last poll failed' : 'last poll ok'} ${timeAgo(t.last_poll_at, now)}${t.last_poll_ok && t.last_poll_new ? ` · ${t.last_poll_new} new` : ''}`
+                            : 'waiting for the first sync poll'}
+                        </span>
+                      )}
+                      {t.feedUrl && t.keyEnv && (
+                        <span>
+                          · {t.keyEnv} {t.keySet ? 'set' : 'missing'}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  <span>
+                    · {t.signal_count} signal{t.signal_count === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {t.enabled && t.last_webhook_error && <div className="bot-item-err">Webhook: {t.last_webhook_error}</div>}
+                {t.enabled && t.feedUrl && t.last_poll_error && <div className="bot-item-err">Feed: {t.last_poll_error}</div>}
+                {t.enabled && t.feedUrl && !t.bootstrapped_at && <div className="bot-item-err muted-note">First feed poll loads items as history, not as trades.</div>}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="fine">
+          Terminal calls join the same Signals feed, AI call and desk rules. Orders stay on the Kraken spot cash account (buys only, 1x); tokens Kraken does not list are shown and skipped. A terminal never gets wallet access: use webhooks and feed URLs only,
+          never a seed phrase or private key.
+        </p>
 
         <h3 className="bot-h">AI models (priority order)</h3>
         {models.length === 0 ? (

@@ -112,7 +112,7 @@ describe('Telegram channel list (src/config/channels.ts)', () => {
 describe('Bot settings defaults and validation', () => {
   it('uses sensible cash-account defaults', () => {
     expect(DEFAULT_BOT_SETTINGS.mode).toBe('paper');
-    expect(DEFAULT_BOT_SETTINGS.poll_interval_sec).toBe(45);
+    expect(DEFAULT_BOT_SETTINGS.poll_interval_sec).toBe(120);
     expect(DEFAULT_BOT_SETTINGS.position_size_pct).toBe(100);
     expect(DEFAULT_BOT_SETTINGS.risk_cap_pct).toBe(100);
     expect(DEFAULT_BOT_SETTINGS.max_leverage).toBe(SETTING_LIMITS.max_leverage);

@@ -8,6 +8,9 @@
 //   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
 //   positions.ts  pending fills, stop/target checks, manual actions
 //   channels.ts   runtime channel store: add, remove and switch public Telegram channels
+//   terminals.ts  memecoin terminal connections: webhook intake, feed polling, status
+//   analytics.ts  privacy-friendly daily usage counters in D1
+//   backups.ts    private R2 database backups (manual + daily)
 //   state.ts      settings, paper reset, AI re-review, dashboard state
 //
 // index.ts and the tests import from this file, so this stays the single public surface.
@@ -33,4 +36,19 @@ export {
 } from './core/positions';
 export { buildState, updateSettings, resetPaperAccount, runAiReviewForSignal, regionFlagActive } from './core/state';
 export { loadChannels, activeChannelList, addDeskChannel, removeDeskChannel, setDeskChannelEnabled, applyChannelToggleMap } from './core/channels';
+export {
+  loadTerminals,
+  activeTerminalList,
+  addDeskTerminal,
+  removeDeskTerminal,
+  setDeskTerminalEnabled,
+  ingestTerminalWebhook,
+  handleTerminalWebhookRequest,
+  pollTerminalFeeds,
+  testDeskTerminal,
+  buildTerminalStatuses,
+} from './core/terminals';
+export type { TerminalIngestSummary, TerminalItemResult, TerminalWebhookResult, TerminalFeedPollResult } from './core/terminals';
+export { bumpAnalytics, loadAnalytics, todayUtc, ANALYTICS_DAYS, ANALYTICS_METRICS } from './core/analytics';
+export { createBackup, listBackups, getLatestBackup, maybeRunDailyBackup, buildBackupSnapshot, buildBackupStatus, BACKUP_KEEP, BACKUP_INTERVAL_MS } from './core/backups';
 export { safeJson } from './db';

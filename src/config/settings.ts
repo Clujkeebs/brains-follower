@@ -16,7 +16,7 @@ export const DEFAULT_BOT_SETTINGS = {
   /** Follow new clean LONG signals automatically. Off = approve each one by hand. */
   follow_new: true,
   /** Seconds between Telegram polls (clamped 30-3600). */
-  poll_interval_sec: 45,
+  poll_interval_sec: 120,
   /** Percent of free cash used per trade (1-100). 100 = all free cash. */
   position_size_pct: 100,
   /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */

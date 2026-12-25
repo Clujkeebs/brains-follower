@@ -1,6 +1,6 @@
-import type { PositionRow, SignalRow } from '../lib/types';
+import type { PositionRow, SignalRow, TerminalStatus } from '../lib/types';
 import { fmtPrice, fmtTime } from '../lib/format';
-import { providerLabel } from './shared';
+import { providerLabel, sourceIsTerminal, sourceLabel } from './shared';
 
 const STATUS_LABEL: Record<string, string> = {
   followed: 'FOLLOWED',
@@ -27,6 +27,7 @@ export function SignalCard({
   busy,
   live,
   linkedPosition,
+  terminals = [],
   onApprove,
   onIgnore,
   onApply,
@@ -36,6 +37,7 @@ export function SignalCard({
   busy: boolean;
   live: boolean;
   linkedPosition: PositionRow | null;
+  terminals?: TerminalStatus[];
   onApprove: () => void;
   onIgnore: () => void;
   onApply: (action: 'close_partial' | 'break_even' | 'close_all', percent?: number) => void;
@@ -55,6 +57,9 @@ export function SignalCard({
   const aiConf = ai ? Math.round(ai.confidence * 100) : 0;
   const postImages = sig.post?.images?.length ?? 0;
   const channel = sig.channel || 'brainssignals';
+  const fromTerminal = sourceIsTerminal(sig.channel, terminals);
+  const source = sourceLabel(channel, terminals);
+  const sourceTitle = fromTerminal ? `Memecoin terminal: ${source}` : `Telegram channel: @${channel}`;
   const aiBadge = !ai
     ? 'AI research: none yet'
     : ai.verdict === 'take'
@@ -77,8 +82,8 @@ export function SignalCard({
               DELETED
             </span>
           )}
-          <span className="pill chan" title={`Telegram channel: @${channel}`}>
-            @{channel}
+          <span className={`pill chan ${fromTerminal ? 'terminal' : ''}`} title={sourceTitle}>
+            {fromTerminal ? `terminal · ${source}` : `@${channel}`}
           </span>
           {sig.kind === 'signal' ? (
             <>
@@ -243,7 +248,14 @@ export function SignalCard({
         {sig.follow_note && (sig.follow_status !== 'notice' || linkedPosition) && <div className="sig-note">{sig.follow_note}</div>}
         {sig.post?.reply_to_message_id ? (
           <div className="sig-reply">
-            ↩ reply to <a href={`https://t.me/s/${channel}/${sig.post.reply_to_message_id}`} target="_blank" rel="noreferrer noopener">#{sig.post.reply_to_message_id}</a>
+            ↩ {fromTerminal ? 'linked call' : 'reply to'}{' '}
+            {fromTerminal ? (
+              `#${sig.post.reply_to_message_id}`
+            ) : (
+              <a href={`https://t.me/s/${channel}/${sig.post.reply_to_message_id}`} target="_blank" rel="noreferrer noopener">
+                #{sig.post.reply_to_message_id}
+              </a>
+            )}
             {linkedPosition ? ` · open position #${linkedPosition.id} (${linkedPosition.pair} ${linkedPosition.direction})` : ''}
           </div>
         ) : null}
@@ -284,7 +296,7 @@ export function SignalCard({
       <div className="sig-raw">
         {sig.post?.deleted && (
           <div className="sig-deleted" role="note">
-            <b>Deleted from Telegram.</b> This post is gone from @{channel}
+            <b>Deleted from source.</b> This post is gone from {fromTerminal ? source : `@${channel}`}
             {sig.post.deleted_at ? ` (flagged ${fmtTime(sig.post.deleted_at)})` : ''}. The text below is the last copy. Open positions and orders were not changed automatically.
           </div>
         )}
@@ -317,9 +329,13 @@ export function SignalCard({
             </span>
           )}
           {sig.post?.deleted && <span className="deleted">deleted</span>}
-          <a href={sig.post?.url} target="_blank" rel="noreferrer noopener">
-            open in Telegram ↗
-          </a>
+          {sig.post?.url ? (
+            <a href={sig.post.url} target="_blank" rel="noreferrer noopener">
+              {fromTerminal ? 'open source ↗' : 'open in Telegram ↗'}
+            </a>
+          ) : fromTerminal ? (
+            <span>source: {source}</span>
+          ) : null}
         </div>
       </div>
     </article>

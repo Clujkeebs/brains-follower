@@ -1,12 +1,13 @@
-import type { AppState, PositionRow, TradeEvent } from '../lib/types';
+import type { AppState, PositionRow, TerminalStatus, TradeEvent } from '../lib/types';
 import { feeFor, pnlForQty, targetProgress } from '../lib/engine';
 import { fmtPct, fmtPrice, fmtQty, fmtR, fmtSignedPct, fmtSignedUsd, fmtUsd, shortTime } from '../lib/format';
-import { providerLabel } from './shared';
+import { providerLabel, sourceIsTerminal, sourceLabel } from './shared';
 
 export function PositionCard(props: {
   pos: PositionRow;
   events: TradeEvent[];
   settings: AppState['settings'];
+  terminals?: TerminalStatus[];
   busy: boolean;
   editing: boolean;
   editSl: string;
@@ -29,6 +30,8 @@ export function PositionCard(props: {
   const riskPctNow = settings.starting_equity > 0 ? (pos.risk_amount / settings.starting_equity) * 100 : null;
   const rNow = pos.risk_amount > 0 && filled ? totalPnl / pos.risk_amount : null;
   const channel = pos.channel || 'brainssignals';
+  const fromTerminal = sourceIsTerminal(pos.channel, props.terminals);
+  const source = sourceLabel(channel, props.terminals);
 
   return (
     <article className={`pos ${pos.status} ${long ? 'long' : 'short'}`}>
@@ -38,7 +41,9 @@ export function PositionCard(props: {
           <span className={`pill dir ${pos.direction}`}>{pos.direction.toUpperCase()}</span>
           <span className={`pill status ${pos.status}`}>{pos.status === 'pending' ? 'PENDING ORDER' : 'OPEN'}</span>
           <span className="pill-mode">{pos.mode}</span>
-          <span className="pill chan" title="Telegram channel of the source signal">@{channel}</span>
+          <span className={`pill chan ${fromTerminal ? 'terminal' : ''}`} title={fromTerminal ? `Memecoin terminal of the source signal: ${source}` : 'Telegram channel of the source signal'}>
+            {fromTerminal ? `terminal · ${source}` : `@${channel}`}
+          </span>
           <span className="pos-hash">#{pos.id}</span>
         </div>
         <div className={`pos-pnl num ${totalPnl > 0 ? 'good' : totalPnl < 0 ? 'bad' : ''}`}>
@@ -124,7 +129,7 @@ export function PositionCard(props: {
 
       <div className="pos-source">
         <span>
-          Channel <b>@{channel}</b>
+          {fromTerminal ? 'Terminal' : 'Channel'} <b>{fromTerminal ? source : `@${channel}`}</b>
         </span>
         <span title={pos.ai_model ?? undefined}>
           AI call <b title={pos.ai_model ? 'AI model of the execution call that opened this position' : 'Manually approved without an AI call'}>{pos.ai_model ? `${providerLabel(pos.ai_provider)} · ${pos.ai_model}` : 'manual / no AI model'}</b>
@@ -186,7 +191,7 @@ export function PositionCard(props: {
               Edit SL / TP
             </button>
           )}
-          {pos.message_id && (
+          {pos.message_id && !fromTerminal && (
             <a className="link" href={`https://t.me/${channel}/${pos.message_id}`} target="_blank" rel="noreferrer noopener">
               source post ↗
             </a>

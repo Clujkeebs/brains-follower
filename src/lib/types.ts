@@ -314,7 +314,7 @@ export interface ExchangeInfo {
 }
 
 export interface BackgroundSyncStatus {
-  /** True when CRON_KEY is set and the protected /api/cron endpoint is open. */
+  /** True when CRON_KEY or CRON_KEY_2 is set and the protected /api/cron endpoint is open. */
   configured: boolean;
   last_ping_at: string | null;
   last_ok: boolean | null;
@@ -366,6 +366,76 @@ export interface LiveLogEntry {
   detail: string | null;
 }
 
+export type AnalyticsMetric =
+  | 'page_views'
+  | 'sync_runs'
+  | 'sync_failures'
+  | 'signals_new'
+  | 'terminal_webhooks'
+  | 'terminal_feed_polls'
+  | 'api_errors'
+  | 'backups_created';
+
+/** One UTC day of privacy-friendly usage counters. */
+export type AnalyticsDay = { day: string } & Record<AnalyticsMetric, number>;
+
+export interface AnalyticsSummary {
+  today: string;
+  timezone: 'UTC';
+  /** Oldest first, including today (UTC). */
+  days: AnalyticsDay[];
+  totals: Record<AnalyticsMetric, number>;
+  note: string;
+}
+
+export interface BackupInfo {
+  key: string;
+  bytes: number;
+  at: string;
+  source?: string;
+}
+
+export interface BackupStatus {
+  /** True when the R2 backup bucket (FILES) is bound to this site. */
+  available: boolean;
+  last_at: string | null;
+  last_key: string | null;
+  last_bytes: number | null;
+  last_source: string | null;
+  last_error: string | null;
+  count: number;
+  /** Number of newest snapshots kept. */
+  keep: number;
+  note: string;
+}
+
+/** One connected memecoin terminal (Settings → Memecoin terminal). */
+export interface TerminalStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Synthetic source channel terminal:<id> used in posts, signals and positions. */
+  channel: string;
+  /** JSON feed polled during sync. Null = webhook only. */
+  feedUrl: string | null;
+  keyEnv: string | null;
+  /** true/false when keyEnv is set; null when the feed uses no key. */
+  keySet: boolean | null;
+  secretSet: boolean;
+  /** Current webhook secret. Only returned in the owner-protected dashboard state, for Copy. */
+  webhookSecret: string;
+  signal_count: number;
+  last_event_at: string | null;
+  last_webhook_at: string | null;
+  last_webhook_ok: boolean | null;
+  last_webhook_error: string | null;
+  last_poll_at: string | null;
+  last_poll_ok: boolean | null;
+  last_poll_error: string | null;
+  last_poll_new: number | null;
+  bootstrapped_at: string | null;
+}
+
 export interface AppState {
   now: string;
   locked: boolean;
@@ -385,6 +455,12 @@ export interface AppState {
   sync: SyncStatus;
   /** Every configured channel (Settings → Channels), with on/off and last poll. */
   channels: ChannelStatus[];
+  /** Connected memecoin terminals (Settings → Memecoin terminal). */
+  terminals: TerminalStatus[];
+  /** Privacy-friendly usage counters from D1 (last 14 UTC days). */
+  analytics: AnalyticsSummary;
+  /** R2 database backup status. */
+  backups: BackupStatus;
   /** Recent edits, deletions and restores of channel messages (message watch), newest first. */
   changes: PostChange[];
   liveLog: LiveLogEntry[];
