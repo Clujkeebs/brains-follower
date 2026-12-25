@@ -1,343 +1,275 @@
-import type { PositionRow, SignalRow, TerminalStatus } from '../lib/types';
-import { fmtPrice, fmtTime } from '../lib/format';
-import { providerLabel, sourceIsTerminal, sourceLabel } from './shared';
+import type { ReactNode } from 'react';
+import type { AiCallPass, AppState, PositionRow, SignalRow } from '../lib/types';
+import type { Act } from '../lib/api';
+import { fmtPrice, fmtSignedUsd, fmtTime } from '../lib/format';
+import { Badge, Facts, type Tone } from './ui';
+import { providerLabel, shortModel, sourceIsTerminal, sourceName } from './shared';
 
-const STATUS_LABEL: Record<string, string> = {
-  followed: 'FOLLOWED',
-  needs_review: 'NEEDS REVIEW',
-  backfill: 'HISTORY',
-  notice: 'MGMT POST',
-  ignored: 'NOT A SIGNAL',
-  ignored_manual: 'IGNORED',
-  skipped_duplicate: 'DUPLICATE · SKIPPED',
-  skipped_no_cash: 'NO FREE CASH',
-  skipped_spot_short: 'SHORT · SKIPPED',
-  skipped_no_price: 'NO PRICE FEED',
-  skipped_invalid: 'SKIPPED',
-  not_followed: 'NOT FOLLOWED',
-  ai_skipped: 'AI CALLED SKIP',
-  ai_unavailable: 'AI UNAVAILABLE',
-  live_failed: 'LIVE FAILED',
-  reset: 'RESET',
-  new: 'NEW',
+/** What the desk did with a post, in words the owner uses. */
+export const OUTCOME: Record<string, { label: string; tone: Tone }> = {
+  followed: { label: 'Trade opened', tone: 'up' },
+  needs_review: { label: 'Needs your review', tone: 'warn' },
+  backfill: { label: 'History', tone: 'quiet' },
+  notice: { label: 'Trade update', tone: 'info' },
+  ignored: { label: 'Chat', tone: 'quiet' },
+  ignored_manual: { label: 'You ignored it', tone: 'quiet' },
+  skipped_duplicate: { label: 'Repeat, skipped', tone: 'quiet' },
+  skipped_no_cash: { label: 'No free cash', tone: 'warn' },
+  skipped_spot_short: { label: 'Short, skipped', tone: 'quiet' },
+  skipped_no_price: { label: 'Not on Kraken', tone: 'warn' },
+  skipped_invalid: { label: 'Skipped', tone: 'warn' },
+  not_followed: { label: 'Not traded', tone: 'quiet' },
+  ai_skipped: { label: 'AI skipped it', tone: 'down' },
+  ai_unavailable: { label: 'AI did not answer', tone: 'warn' },
+  live_failed: { label: 'Kraken order failed', tone: 'down' },
+  reset: { label: 'Cleared by reset', tone: 'quiet' },
+  new: { label: 'New', tone: 'info' },
 };
 
-export function SignalCard({
-  sig,
-  busy,
-  live,
-  linkedPosition,
-  terminals = [],
-  onApprove,
-  onIgnore,
-  onApply,
-  onAskAi,
-}: {
-  sig: SignalRow;
-  busy: boolean;
-  live: boolean;
-  linkedPosition: PositionRow | null;
-  terminals?: TerminalStatus[];
-  onApprove: () => void;
-  onIgnore: () => void;
-  onApply: (action: 'close_partial' | 'break_even' | 'close_all', percent?: number) => void;
-  onAskAi: () => void;
-}) {
-  const canApprove =
-    sig.kind === 'signal' && ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped', 'ai_unavailable'].includes(sig.follow_status);
-  const canIgnore = ['needs_review', 'ai_skipped', 'ai_unavailable'].includes(sig.follow_status);
-  const statusClass = sig.follow_status;
-  const conf = Math.round((sig.confidence ?? 0) * 100);
-  const raw = sig.post?.text ?? '';
-  const mgmtPartial = raw.match(/(\d{1,2})\s*%/);
-  const canClosePartial = sig.kind === 'management' && !!linkedPosition && mgmtPartial !== null;
-  const canBreakEven = sig.kind === 'management' && !!linkedPosition && /break\s*-?\s*even/i.test(raw);
-  const canCloseAll = sig.kind === 'management' && !!linkedPosition && (/close\s*(fully|all)|100\s*%/i.test(raw) || (!mgmtPartial && !/break\s*-?\s*even/i.test(raw) && /close/i.test(raw)));
-  const ai = sig.ai_review;
-  const aiConf = ai ? Math.round(ai.confidence * 100) : 0;
-  const postImages = sig.post?.images?.length ?? 0;
-  const channel = sig.channel || 'brainssignals';
-  const fromTerminal = sourceIsTerminal(sig.channel, terminals);
-  const source = sourceLabel(channel, terminals);
-  const sourceTitle = fromTerminal ? `Memecoin terminal: ${source}` : `Telegram channel: @${channel}`;
-  const aiBadge = !ai
-    ? 'AI research: none yet'
-    : ai.verdict === 'take'
-      ? 'AI research: TAKE'
-      : ai.verdict === 'skip'
-        ? 'AI research: SKIP'
-        : 'AI research: unavailable';
-  const gateState: 'pass' = 'pass';
-  const gateText =
-    'The AI trader makes the call on every clean LONG signal: it locks EXECUTE or SKIP, re-checks the locked call with fresh Kraken market facts, and the desk applies the final call. EXECUTE buys at market with free cash (all free cash by default, max 1x, no borrowing); SKIP opens nothing. Approve is your manual override.';
-  const call = sig.ai_call ?? null;
-  const manualOverride = call !== null && call.final !== 'execute' && sig.follow_status === 'followed';
-  return (
-    <article className={`sig ${sig.needs_review ? 'review' : ''} ${sig.post?.deleted ? 'deleted' : ''} kind-${sig.kind}`}>
-      <div className="sig-parsed">
-        <div className="sig-head">
-          <span className={`pill follow ${statusClass}`}>{STATUS_LABEL[sig.follow_status] ?? sig.follow_status.toUpperCase()}</span>
-          {sig.post?.deleted && (
-            <span className="pill watch deleted" title={sig.post.deleted_at ? `Deleted from Telegram. Flagged ${fmtTime(sig.post.deleted_at)}` : 'Deleted from Telegram'}>
-              DELETED
-            </span>
-          )}
-          <span className={`pill chan ${fromTerminal ? 'terminal' : ''}`} title={sourceTitle}>
-            {fromTerminal ? `terminal · ${source}` : `@${channel}`}
-          </span>
-          {sig.kind === 'signal' ? (
-            <>
-              {sig.pair && <span className="pos-pair sm">{sig.pair}</span>}
-              {sig.direction && <span className={`pill dir ${sig.direction}`}>{sig.direction.toUpperCase()}</span>}
-              {sig.leverage !== null && <span className="pill lev" title="Leverage written in the signal. Not used: the desk trades cash only, max 1x.">{sig.leverage}x</span>}
-            </>
-          ) : (
-            <span className="sig-kind">{sig.kind === 'management' ? `management · ${sig.management?.intent ?? 'update'}` : 'chatter'}</span>
-          )}
-          <span className="sig-msgid">#{sig.message_id}</span>
-        </div>
+/** A followed signal shows what became of its trade, not only that one was opened. */
+export function tradeOutcome(trade: PositionRow | undefined): { label: string; tone: Tone } | null {
+  if (!trade) return null;
+  if (trade.status === 'open') return { label: 'Trade open', tone: 'info' };
+  if (trade.status === 'pending') return { label: 'Order waiting', tone: 'info' };
+  if (trade.status === 'closed') {
+    const pnl = trade.realized_pnl;
+    return { label: `${pnl > 0 ? 'Won' : pnl < 0 ? 'Lost' : 'Closed'} ${fmtSignedUsd(pnl)}`, tone: pnl > 0 ? 'up' : pnl < 0 ? 'down' : 'quiet' };
+  }
+  return trade.status === 'rejected' ? { label: 'Order rejected', tone: 'down' } : { label: 'Order never filled', tone: 'quiet' };
+}
 
-        {sig.kind === 'signal' && (
-          <>
-            <div className="sig-levels">
-              <span>
-                <i>Entry</i>{' '}
-                {sig.entry_type === 'market' ? (
-                  <b>MARKET (first price)</b>
-                ) : sig.entry_type === 'range' ? (
-                  <b className="num">
-                    {fmtPrice(sig.entry_low)} – {fmtPrice(sig.entry_high)}
-                  </b>
-                ) : sig.entry_type === 'limit' ? (
-                  <b className="num">{fmtPrice(sig.entry)}</b>
-                ) : (
-                  <b className="warn">missing</b>
-                )}
-              </span>
-              <span>
-                <i>SL</i> {sig.stop_loss !== null ? <b className="num sl">{fmtPrice(sig.stop_loss)}</b> : <b className="warn">missing</b>}
-              </span>
-              <span>
-                <i>TP</i>{' '}
-                {sig.take_profits.length > 0 ? (
-                  <b className="num tp">{sig.take_profits.map((t) => fmtPrice(t)).join(' / ')}</b>
-                ) : (
-                  <b className="warn">missing</b>
-                )}
-              </span>
-            </div>
-            <div className="sig-meta">
-              <div className="conf" title={`Parser confidence ${conf}%`}>
-                <div className="conf-bar">
-                  <div className={`conf-fill ${conf >= 75 ? 'ok' : conf >= 45 ? 'mid' : 'low'}`} style={{ width: `${Math.max(4, conf)}%` }} />
-                </div>
-                <span className="num">confidence {conf}%</span>
-              </div>
-              {sig.suggested_capital_pct !== null && <span className="hint">his advice: {sig.suggested_capital_pct}% capital (not used)</span>}
-            </div>
-            {sig.issues.length > 0 && (
-              <ul className="issues">
-                {sig.issues.map((iss, i) => (
-                  <li key={i}>{iss}</li>
-                ))}
-              </ul>
+/** Notes from the order check carry model names and codes for the log. The card shows only the reason. */
+export function plainNote(note: string): string {
+  const m = note.match(/AI fill rescue: CANCEL \([^)]*\)\s*\S\s*(.*?)[.\s]*Old pending order cancelled\.?$/s);
+  return m ? `The AI cancelled this order. ${m[1]}.` : note;
+}
+
+const PARTS_MISSING = ['Pair not found', 'Stop loss not found', 'No take profit found', 'No entry price and no CMP/market keyword'];
+const APPROVABLE = ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped', 'ai_unavailable'];
+const IGNORABLE = ['needs_review', 'ai_skipped', 'ai_unavailable'];
+
+function Pass({ step, pass }: { step: string; pass: AiCallPass }) {
+  return (
+    <li>
+      <b>
+        {step}: {pass.call === 'execute' ? 'buy' : 'skip'}, {Math.round(pass.confidence * 100)}% sure
+      </b>
+      <p>{pass.reason}</p>
+      <span className="meta">{pass.model ? shortModel(pass.model) : providerLabel(pass.provider)}</span>
+    </li>
+  );
+}
+
+function Images({ sig }: { sig: SignalRow }) {
+  const images = sig.post?.images ?? [];
+  if (images.length === 0) return null;
+  return (
+    <div className="images">
+      {images.slice(0, 4).map((u, i) => {
+        const src = `/api/image?u=${encodeURIComponent(u)}`;
+        return (
+          <a key={i} href={src} target="_blank" rel="noreferrer noopener">
+            <img src={src} alt={`Image ${i + 1} from post ${sig.message_id}`} loading="lazy" referrerPolicy="no-referrer" />
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function PostText({ sig }: { sig: SignalRow }) {
+  const text = sig.post?.text?.trim();
+  return (
+    <>
+      {text ? <p className="post-text">{text}</p> : (sig.post?.images?.length ?? 0) === 0 ? <p className="post-text">(empty post)</p> : null}
+      <Images sig={sig} />
+    </>
+  );
+}
+
+export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: SignalRow; state: AppState; busy: boolean; onAct: Act; onOpenTrades: () => void }) {
+  const live = state.settings.mode === 'live';
+  const { terminals } = state;
+  const fromTerminal = sourceIsTerminal(sig.channel, terminals);
+  const source = sourceName(sig.channel, terminals);
+  const trade = sig.follow_status === 'followed' ? [...state.positions, ...state.trades].find((p) => p.signal_id === sig.id) : undefined;
+  const outcome = tradeOutcome(trade) ?? OUTCOME[sig.follow_status] ?? { label: sig.follow_status.replace(/_/g, ' '), tone: 'quiet' as Tone };
+  const raw = sig.post?.text ?? '';
+  const isTrade = sig.kind === 'signal';
+  const isUpdate = sig.kind === 'management';
+
+  // A trade update ("close 50%") replies to the original signal. Offer the matching action on that trade.
+  const reply = sig.post?.reply_to_message_id;
+  const linked = isUpdate && reply ? state.positions.find((p) => p.status === 'open' && p.message_id === reply && (p.channel ?? sig.channel) === sig.channel) ?? null : null;
+  const pctMatch = raw.match(/(\d{1,2})\s*%/);
+  const pct = Math.min(99, Math.max(1, Number(pctMatch?.[1] ?? 50)));
+  const breakEven = /break\s*-?\s*even/i.test(raw);
+  const closeAll = /close\s*(fully|all)|100\s*%/i.test(raw) || (!pctMatch && !breakEven && /close/i.test(raw));
+
+  const apply = (action: 'close_partial' | 'break_even' | 'close_all', percent?: number) => {
+    if (live && !window.confirm(`Apply this update to ${linked?.pair}? This can send a real Kraken order.`)) return;
+    void onAct(`apply-${sig.id}`, `/api/signals/${sig.id}/apply`, { action, percent }, `Applied to ${linked?.pair}`);
+  };
+  const approve = () => {
+    if (live && !window.confirm(`Send a real buy order for ${sig.pair ?? 'this signal'} on Kraken?`)) return;
+    void onAct(`follow-${sig.id}`, `/api/signals/${sig.id}/follow`, {}, `${sig.pair ?? 'Signal'} trade opened`);
+  };
+
+  const head = (extra?: ReactNode) => (
+    <header className="msg-head">
+      <span className={`msg-source ${fromTerminal ? 'terminal' : ''}`}>{source}</span>
+      <time title={fmtTime(sig.post?.posted_at)}>{fmtTime(sig.post?.posted_at)}</time>
+      {sig.post?.edited && <span className="msg-flag warn">Edited</span>}
+      {sig.post?.deleted && (
+        <span className="msg-flag down" title={sig.post.deleted_at ? `Noticed ${fmtTime(sig.post.deleted_at)}` : undefined}>
+          Deleted by the channel
+        </span>
+      )}
+      {extra}
+    </header>
+  );
+  const link = sig.post?.url ? (
+    <a className="msg-link" href={sig.post.url} target="_blank" rel="noreferrer noopener">
+      {fromTerminal ? 'Open source' : 'Open in Telegram'}
+    </a>
+  ) : null;
+
+  if (!isTrade) {
+    return (
+      <article className={`msg ${isUpdate ? 'update' : 'chat'}`}>
+        {head(isUpdate ? <Badge tone="info">Trade update</Badge> : undefined)}
+        <PostText sig={sig} />
+        {linked && (
+          <div className="actions">
+            {pctMatch && (
+              <button className="btn" disabled={busy} onClick={() => apply('close_partial', pct)}>
+                Close {pct}% of {linked.pair}
+              </button>
             )}
-            {call && (
-              <div className={`ai-box ai-call ${call.final === 'execute' || manualOverride ? 'take' : call.lock === null ? 'unavailable' : 'skip'}`}>
-                <div className="ai-head">
-                  <span className="ai-badge">AI CALL: {manualOverride ? 'SKIP · MANUAL OVERRIDE' : call.final === 'execute' ? 'EXECUTE' : 'SKIP'}</span>
-                  {manualOverride && <span className="ai-conf">position opened by manual Approve</span>}
-                  {call.reversed && (
-                    <span className="ai-conf">
-                      <b>reversed</b> by the re-check
-                    </span>
-                  )}
-                  {call.lock === null && <span className="ai-prov">no model answered · no trade</span>}
-                  {call.lock !== null && call.recheck !== null && !call.reversed && (
-                    <span className="ai-conf">
-                      <b>{Math.round(call.recheck.confidence * 100)}%</b> re-check confidence
-                    </span>
-                  )}
-                  <span className="ai-prov">
-                    {call.mode === 'live' ? 'live' : 'paper'} · {fmtTime(call.at)}
-                  </span>
-                </div>
-                <ul className="ai-reasons ai-call-steps">
-                  {call.lock && (
-                    <li>
-                      <b>1 · Lock:</b> {call.lock.call.toUpperCase()} · {Math.round(call.lock.confidence * 100)}% · {providerLabel(call.lock.provider)}
-                      {call.lock.model ? ` · ${call.lock.model}` : ''} — {call.lock.reason}
-                    </li>
-                  )}
-                  {call.recheck ? (
-                    <li>
-                      <b>2 · Re-check:</b> {call.recheck.call.toUpperCase()} · {Math.round(call.recheck.confidence * 100)}% · {providerLabel(call.recheck.provider)}
-                      {call.recheck.model ? ` · ${call.recheck.model}` : ''} — {call.recheck.reason}
-                    </li>
-                  ) : (
-                    <li>
-                      <b>2 · Re-check:</b> {call.lock ? 'no answer' : 'not reached'}
-                      {call.error ? ` (${call.error})` : ''} · no trade
-                    </li>
-                  )}
-                </ul>
-                {(call.price !== null || call.recheck_price !== null) && (
-                  <div className="ai-image-read">
-                    Kraken price at lock {fmtPrice(call.price)} · at re-check {fmtPrice(call.recheck_price)}
-                  </div>
-                )}
-              </div>
+            {breakEven && (
+              <button className="btn" disabled={busy} onClick={() => apply('break_even')}>
+                Move {linked.pair} stop to entry
+              </button>
             )}
-            <div className={`ai-box ${ai ? ai.verdict : 'none'}`}>
-              <div className="ai-head">
-                <span className="ai-badge">{aiBadge}</span>
-                {ai && ai.verdict !== 'unavailable' && (
-                  <span className="ai-conf" title={`AI research confidence ${aiConf}% (research only; the AI call above is what the desk applies)`}>
-                    <span className="ai-conf-bar" aria-hidden>
-                      <i className={ai.verdict === 'take' ? 'ok' : 'low'} style={{ width: `${Math.max(4, aiConf)}%` }} />
-                    </span>
-                    <span className="num">
-                      <b>{aiConf}%</b> confidence
-                    </span>
-                  </span>
-                )}
-                {ai && (
-                  <span className="ai-prov" title={`${providerLabel(ai.provider)} · ${ai.model ?? 'unknown model'}`}>
-                    {providerLabel(ai.provider)}
-                    {ai.model ? ` · ${ai.model}` : ''}
-                    {ai.images_read > 0 ? ` · read ${ai.images_read} image${ai.images_read === 1 ? '' : 's'}` : ''}
-                  </span>
-                )}
-                <button
-                  className="btn btn-ghost btn-sm ai-again"
-                  disabled={busy}
-                  onClick={onAskAi}
-                  aria-label={`${ai ? 'Ask AI again' : 'Ask AI'}: ${sig.pair ?? 'signal'} post #${sig.message_id}`}
-                >
-                  {ai ? 'Ask AI again' : 'Ask AI'}
-                </button>
-              </div>
-              <div className={`ai-gate ${gateState}`}>{gateText}</div>
-              {ai ? (
-                ai.verdict === 'unavailable' ? (
-                  <div className="ai-summary">AI research is unavailable: {ai.error || 'try again later'}. Press Ask AI again to retry.</div>
-                ) : (
-                  <>
-                    <div className="ai-summary">{ai.summary}</div>
-                    {ai.reasons.length > 0 && (
-                      <ul className="ai-reasons">
-                        {ai.reasons.map((r, i) => (
-                          <li key={i}>{r}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {ai.image_read && <div className="ai-image-read">Image: {ai.image_read}</div>}
-                    {postImages > 0 && ai.images_read === 0 && !ai.image_read && (
-                      <div className="ai-image-read">
-                        This post has {postImages} image{postImages === 1 ? '' : 's'}; they were not read, so the verdict is from the text only.
-                      </div>
-                    )}
-                  </>
-                )
-              ) : (
-                <div className="ai-summary">No AI research yet. Press Ask AI to review this signal. The trade call needs a research pass first.</div>
-              )}
-            </div>
-          </>
-        )}
-        {sig.follow_note && (sig.follow_status !== 'notice' || linkedPosition) && <div className="sig-note">{sig.follow_note}</div>}
-        {sig.post?.reply_to_message_id ? (
-          <div className="sig-reply">
-            ↩ {fromTerminal ? 'linked call' : 'reply to'}{' '}
-            {fromTerminal ? (
-              `#${sig.post.reply_to_message_id}`
-            ) : (
-              <a href={`https://t.me/s/${channel}/${sig.post.reply_to_message_id}`} target="_blank" rel="noreferrer noopener">
-                #{sig.post.reply_to_message_id}
-              </a>
+            {closeAll && (
+              <button className="btn" disabled={busy} onClick={() => apply('close_all')}>
+                Close {linked.pair}
+              </button>
             )}
-            {linkedPosition ? ` · open position #${linkedPosition.id} (${linkedPosition.pair} ${linkedPosition.direction})` : ''}
           </div>
+        )}
+        {isUpdate && !linked && <p className="meta">You have no open trade linked to this update.</p>}
+        {link}
+      </article>
+    );
+  }
+
+  const call = sig.ai_call ?? null;
+  const ai = sig.ai_review;
+  const override = call !== null && call.final !== 'execute' && sig.follow_status === 'followed';
+  const decision = call?.recheck ?? call?.lock ?? null;
+  // The server refuses a trade without a coin, stop or target, and a cash account cannot short.
+  const complete = sig.pair !== null && sig.stop_loss !== null && sig.take_profits.length > 0 && (sig.entry_type !== null || sig.entry !== null);
+  const canApprove = APPROVABLE.includes(sig.follow_status) && complete && sig.direction === 'long';
+  // The facts row already says "Missing" for these.
+  const issues = sig.issues.filter((i) => !PARTS_MISSING.includes(i));
+  const canIgnore = IGNORABLE.includes(sig.follow_status);
+
+  return (
+    <article className={`msg trade ${sig.follow_status === 'needs_review' ? 'attention' : ''}`}>
+      {head()}
+      <div className="ticket">
+        <div className="ticket-top">
+          <h3>
+            {sig.pair ?? 'Unknown coin'}{' '}
+            {sig.direction && <span className={sig.direction === 'long' ? 'up' : 'down'}>{sig.direction === 'long' ? 'Long' : 'Short'}</span>}
+          </h3>
+          <Badge tone={outcome.tone}>{outcome.label}</Badge>
+        </div>
+        <Facts
+          rows={[
+            [
+              'Entry',
+              sig.entry_type === 'market' ? 'Market price' : sig.entry_type === 'range' ? `${fmtPrice(sig.entry_low)} to ${fmtPrice(sig.entry_high)}` : sig.entry !== null ? fmtPrice(sig.entry) : <span className="warn">Missing</span>,
+            ],
+            ['Stop', sig.stop_loss !== null ? fmtPrice(sig.stop_loss) : <span className="warn">Missing</span>],
+            ['Targets', sig.take_profits.length > 0 ? sig.take_profits.map((t) => fmtPrice(t)).join(', ') : <span className="warn">Missing</span>],
+          ]}
+        />
+        {issues.length > 0 && (
+          <ul className="issues">
+            {issues.map((iss, i) => (
+              <li key={i}>{iss}</li>
+            ))}
+          </ul>
+        )}
+
+        {sig.follow_status === 'needs_review' && !complete && <p className="verdict">The desk cannot trade a post with missing parts. Ignore it, or wait for the channel to complete it.</p>}
+
+        {override ? (
+          <p className="verdict">You approved this trade after the AI said skip.</p>
+        ) : decision ? (
+          <p className="verdict">
+            <b>AI said {call?.final === 'execute' ? 'buy' : 'skip'}.</b> {decision.reason}
+          </p>
+        ) : sig.follow_note && !(sig.follow_status === 'needs_review' && !complete) ? (
+          <p className="verdict">{plainNote(sig.follow_note)}</p>
         ) : null}
-        {sig.kind === 'management' && linkedPosition && (canClosePartial || canBreakEven || canCloseAll) && (
-          <div className="sig-actions">
-            {canClosePartial && (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => onApply('close_partial', Math.min(99, Math.max(1, Number(mgmtPartial?.[1] ?? 50))))}>
-                Apply: close {Math.min(99, Math.max(1, Number(mgmtPartial?.[1] ?? 50)))}% of #{linkedPosition.id}
-              </button>
-            )}
-            {canBreakEven && (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => onApply('break_even')}>
-                Apply: SL to break even on #{linkedPosition.id}
-              </button>
-            )}
-            {canCloseAll && (
-              <button className={`btn btn-sm ${live ? 'btn-danger' : 'btn-ghost'}`} disabled={busy} onClick={() => onApply('close_all')}>
-                Apply: close #{linkedPosition.id} {live ? 'LIVE' : ''}
-              </button>
-            )}
-          </div>
-        )}
-        {(canApprove || canIgnore) && (
-          <div className="sig-actions">
+
+        {(canApprove || canIgnore || sig.follow_status === 'followed') && (
+          <div className="actions">
             {canApprove && (
-              <button className={`btn btn-sm ${live ? 'btn-danger' : 'btn-primary'}`} disabled={busy} onClick={onApprove}>
-                {live ? 'Approve & send LIVE order' : 'Approve & follow (paper)'}
+              <button className={`btn ${live ? 'danger' : sig.follow_status === 'needs_review' ? 'primary' : ''}`} disabled={busy} onClick={approve}>
+                {live ? 'Buy with real money' : sig.follow_status === 'ai_skipped' ? 'Open it anyway' : 'Open paper trade'}
               </button>
             )}
             {canIgnore && (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={onIgnore}>
+              <button className="btn" disabled={busy} onClick={() => onAct(`ignore-${sig.id}`, `/api/signals/${sig.id}/ignore`, {}, 'Signal ignored')}>
                 Ignore
+              </button>
+            )}
+            {sig.follow_status === 'followed' && (
+              <button className="btn" onClick={onOpenTrades}>
+                See the trade
               </button>
             )}
           </div>
         )}
       </div>
-      <div className="sig-raw">
-        {sig.post?.deleted && (
-          <div className="sig-deleted" role="note">
-            <b>Deleted from source.</b> This post is gone from {fromTerminal ? source : `@${channel}`}
-            {sig.post.deleted_at ? ` (flagged ${fmtTime(sig.post.deleted_at)})` : ''}. The text below is the last copy. Open positions and orders were not changed automatically.
-          </div>
+
+      <details className="more">
+        <summary>Original post and AI reasoning</summary>
+        <PostText sig={sig} />
+        {link}
+        {call && (
+          <ol className="passes">
+            {call.lock && <Pass step="First look" pass={call.lock} />}
+            {call.recheck ? <Pass step="Second look at live prices" pass={call.recheck} /> : <li>{call.error ?? 'The second look did not run, so no trade was opened.'}</li>}
+          </ol>
         )}
-        <blockquote>{sig.post?.text || (sig.post?.images && sig.post.images.length > 0 ? '(image post, no text)' : '')}</blockquote>
-        {sig.post?.images && sig.post.images.length > 0 && (
-          <div className="sig-images">
-            {sig.post.images.slice(0, 4).map((u, i) => {
-              const src = `/api/image?u=${encodeURIComponent(u)}`;
-              return (
-                <a
-                  key={i}
-                  className="sig-image"
-                  href={src}
-                  target="_blank"
-                  rel="noreferrer noopener"
-                  title="Open image in a new tab"
-                  aria-label={`Open Telegram image ${i + 1} for post #${sig.message_id} in a new tab`}
-                >
-                  <img src={src} alt={`Telegram image ${i + 1} for post #${sig.message_id}`} loading="lazy" referrerPolicy="no-referrer" />
-                </a>
-              );
-            })}
+        {call && decision && override === false && sig.follow_note && <p className="note">{sig.follow_note}</p>}
+        {ai && ai.verdict !== 'unavailable' ? (
+          <div className="research">
+            <b>
+              Research: {ai.verdict === 'take' ? 'worth taking' : 'better to skip'}, {Math.round(ai.confidence * 100)}% sure
+            </b>
+            <p>{ai.summary}</p>
+            {ai.reasons.length > 0 && (
+              <ul>
+                {ai.reasons.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            )}
+            {ai.image_read && <p className="note">From the image: {ai.image_read}</p>}
           </div>
+        ) : (
+          <p className="note">{ai ? `Research failed: ${ai.error || 'no model answered'}.` : 'The AI has not looked at this signal.'}</p>
         )}
-        <div className="sig-raw-meta">
-          <span>{fmtTime(sig.post?.posted_at)}</span>
-          {sig.post?.edited && (
-            <span className="edited" title={sig.post.edited_at ? `Last edit seen ${fmtTime(sig.post.edited_at)}` : undefined}>
-              edited · rev {sig.post.revision}
-            </span>
-          )}
-          {sig.post?.deleted && <span className="deleted">deleted</span>}
-          {sig.post?.url ? (
-            <a href={sig.post.url} target="_blank" rel="noreferrer noopener">
-              {fromTerminal ? 'open source ↗' : 'open in Telegram ↗'}
-            </a>
-          ) : fromTerminal ? (
-            <span>source: {source}</span>
-          ) : null}
-        </div>
-      </div>
+        <button className="btn" disabled={busy} onClick={() => onAct(`ai-${sig.id}`, `/api/signals/${sig.id}/ai-review`, {}, 'AI research updated')}>
+          {ai ? 'Research it again' : 'Ask the AI to research it'}
+        </button>
+      </details>
     </article>
   );
 }

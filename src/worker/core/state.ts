@@ -292,8 +292,11 @@ export async function buildState(env: Env): Promise<AppState> {
   const legacyOk = pollResult ? null : await getMeta(env, 'last_poll_ok');
   const posCheck = await getJsonMeta<{ at?: string; error?: string }>(env, 'last_position_check');
   const lastPositionCheckError = posCheck ? posCheck.error || null : (await getMeta(env, 'last_position_check_error')) || null;
-  const lastPositionCheckAt = posCheck?.at ?? (await getMeta(env, 'last_position_check_at')) ?? null;
-  const cronResult = await getJsonMeta<{ at: number; ok: boolean; newPosts: number; errors: string[] }>(env, 'last_cron');
+  const cronResult = await getJsonMeta<{ at: number; ok: boolean; newPosts: number; positionsChecked?: number; errors: string[] }>(env, 'last_cron');
+  // Quiet background checks are not saved one by one, so the last scheduler ping can be the newer check.
+  const savedCheckAt = posCheck?.at ?? (await getMeta(env, 'last_position_check_at')) ?? null;
+  const cronCheckAt = cronResult?.at && Number(cronResult.positionsChecked) > 0 ? new Date(cronResult.at).toISOString() : null;
+  const lastPositionCheckAt = savedCheckAt && cronCheckAt ? (cronCheckAt > savedCheckAt ? cronCheckAt : savedCheckAt) : savedCheckAt ?? cronCheckAt;
   const sync: SyncStatus = {
     last_poll_at: lastPollAtMs ? new Date(lastPollAtMs).toISOString() : null,
     last_poll_ok: pollResult ? !!pollResult.ok : legacyOk === null ? null : legacyOk === '1',

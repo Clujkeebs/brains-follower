@@ -7,7 +7,7 @@
 
 import type { BackupInfo, BackupStatus } from '../../lib/types';
 import { TERMINALS_KEY } from '../../config/terminals';
-import { getJsonMeta, setMeta } from '../db';
+import { getJsonMeta, getMeta, setMeta } from '../db';
 import type { Env, R2ObjectInfo } from '../env';
 import { bumpAnalytics } from './analytics';
 import { CHANNELS_KEY } from './channels';
@@ -142,7 +142,7 @@ export async function getLatestBackup(env: Env): Promise<{ key: string; body: st
   if (!bucket) throw new ActionError('Backup storage (R2) is not connected. Add R2 storage with the name FILES in Freebuff Sites, then deploy again.', 503);
   const all = await listBackups(env);
   const latest = all[0];
-  if (!latest) throw new ActionError('No backup yet. Press Create backup now in the Background, analytics & backups panel.', 404);
+  if (!latest) throw new ActionError('No backup yet. Press Back up now in System.', 404);
   const obj = await bucket.get(latest.key);
   if (!obj) throw new ActionError('The latest backup could not be read from storage', 404);
   const body = await obj.text();
@@ -177,7 +177,8 @@ export async function maybeRunDailyBackup(env: Env): Promise<{ ran: boolean; bac
 export async function buildBackupStatus(env: Env): Promise<BackupStatus> {
   const available = !!env.FILES;
   const last = await getJsonMeta<BackupMeta>(env, BACKUP_LAST_META);
-  const lastError = (await getJsonMeta<string | null>(env, BACKUP_ERROR_META)) || null;
+  // Saved as plain text, not JSON.
+  const lastError = await getMeta(env, BACKUP_ERROR_META);
   const countRaw = Number((await getJsonMeta<string | number>(env, BACKUP_COUNT_META)) ?? 0);
   return {
     available,
@@ -185,7 +186,7 @@ export async function buildBackupStatus(env: Env): Promise<BackupStatus> {
     last_key: last?.key ?? null,
     last_bytes: last ? Number(last.bytes) || 0 : null,
     last_source: last?.source ?? null,
-    last_error: typeof lastError === 'string' && lastError ? lastError : null,
+    last_error: lastError || null,
     count: Number.isFinite(countRaw) ? countRaw : 0,
     keep: BACKUP_KEEP,
     note: available

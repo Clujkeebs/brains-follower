@@ -51,7 +51,7 @@ local use only.
 4. Background sync: the Worker exports a `scheduled` handler, so on your own Cloudflare account
    you can add a Cron Trigger such as `"triggers": {"crons": ["* * * * *"]}` in the Wrangler config.
    Freebuff Sites has no native timer. There, signals are checked while the dashboard tab is open,
-   the dashboard's **Background, analytics & backups** panel has **Run background sync now**, and a
+   the dashboard's **System** page has **Run a check now**, and a
    scheduler calls `POST /api/cron` with header `x-cron-key: <CRON_KEY>` (or `/api/cron/<CRON_KEY>`).
    The included `.github/workflows/background-sync.yml` keeps pinging every minute for about
    5 h 40 min per run. It needs the repository secrets `SYNC_URL` (the `/api/cron` URL) and
@@ -63,13 +63,14 @@ local use only.
 
    **D1 write budget:** Freebuff's free D1 limit counts rows written. With no open positions, the
    default 120 s poll plus one-minute pings use about 4,300 rows a day (about 130,000 a month).
-   A shorter poll interval, open positions checked around the clock, or a dashboard left open all
-   day add writes. Keep an eye on usage if your desk is busy.
+   Stops and targets are checked on every ping, but an unchanged open trade is saved only once
+   every 5 minutes, which adds an estimated 700 rows a day. A shorter poll interval or a dashboard
+   left open all day adds more. Keep an eye on usage if your desk is busy.
 
 ## Add channels
 
 Dashboard → **Settings → Channels** → type a public channel (`@channelname`,
-`t.me/channelname` or `https://t.me/s/channelname`) → **Add channel**. Use **Sync now**.
+`t.me/channelname` or `https://t.me/s/channelname`) → **Add**. Use **Check now**.
 Channels are stored in the database (meta `channels:list`) and survive deploys.
 
 - The first poll of a new channel loads its current history as **HISTORY** (not traded);
@@ -84,7 +85,7 @@ API: `POST /api/channels` with `{"action":"add","handle":"@name","name":"Optiona
 
 ## Memecoin terminal
 
-Dashboard → **Settings → Memecoin terminal** → name the terminal and either give a JSON feed URL,
+Dashboard → **Settings → Terminals** → name the terminal and either give a JSON feed URL,
 or send calls to `POST /api/terminal/webhook` with header `x-terminal-secret: <secret>` (or
 `Authorization: Bearer <secret>`). The desk generates one secret per terminal and shows it only in
 the owner dashboard. Calls join the same Signals feed, AI call and desk rules. Orders stay on the
@@ -94,13 +95,13 @@ poll loads history and does not trade it.
 
 ## Usage analytics and backups
 
-Dashboard → **Background, analytics & backups** shows:
+The dashboard's **System** page shows:
 
-- **Background sync**: last ping, last error, the scheduler URL, and **Run background sync now**.
+- **Round-the-clock checks**: last check, last error, the scheduler URL, and **Run a check now**.
 - **Usage analytics**: daily counters stored in your own D1 database — page views, sync runs and
   failures, new signals, terminal webhooks and feed polls, API errors and backups created. Only
   daily totals are kept (last 14 UTC days); no IP address, cookie, user agent or personal data.
-- **Backups**: the last snapshot, **Create backup now** and **Download latest**. A backup is one
+- **Backups**: the last snapshot, **Back up now** and **Download latest**. A backup is one
   JSON file with every table and non-session meta rows. The newest 14 snapshots are kept in the
   private R2 bucket (`FILES`). A daily backup runs from the background sync when storage is bound
   and at least one channel or terminal is switched on. The bucket is only reachable through the
@@ -108,7 +109,7 @@ Dashboard → **Background, analytics & backups** shows:
 
 ## Add an AI model
 
-Dashboard → **Settings → AI models** → **Add a custom AI model**.
+Dashboard → **Settings → AI models** → **Add your own model**.
 
 | Field | Example | Notes |
 | --- | --- | --- |
@@ -150,14 +151,15 @@ The defaults in `src/config/models.ts` are tried in order after custom models:
 3. Gemini — set `GEMINI_API_KEY` (free tier; reliable image reading).
 4. OpenAI — set `OPENAI_API_KEY`.
 
-Status (active, ready, needs key, cooling down, disabled) is shown in Settings → AI trader.
+Status (active, ready, needs key, cooling down, disabled) is shown in Settings → AI models.
 
 API: `POST /api/ai/models` with `{"action":"add","name":"…","baseUrl":"…","model":"…","keyEnv":"…","vision":false}`
 or `{"action":"remove","name":"…"}`.
 
 ## Desk rules
 
-Dashboard → **Settings → Following rules → Desk rules**. All are off at 0 / empty.
+Dashboard → **Settings → Trading**. Pick **Careful**, **Balanced** or **All in**, or set each
+limit yourself. All limits are off at 0 / empty.
 
 | Rule | Default | What it does |
 | --- | --- | --- |
@@ -169,7 +171,7 @@ Dashboard → **Settings → Following rules → Desk rules**. All are off at 0 
 
 Numeric rules are enforced by code on automatic follows. Custom rules are instructions to
 the AI: the prompt says to skip a trade that breaks any owner rule, but free text is not
-enforced by code. **Manual Approve & follow** by the owner skips the desk rules and the AI
+enforced by code. A trade the owner opens by hand skips the desk rules and the AI
 call.
 
 Other settings: take-profit split, paper cash, fee per side, auto-follow on/off, poll
@@ -200,7 +202,7 @@ Live mode is OFF by default. It needs:
 - Kraken API keys (`KRAKEN_API_KEY`, `KRAKEN_API_SECRET`) with **Query Funds** and
   **Create & modify orders** permission. Never enable withdrawals.
 - `OWNER_TOKEN` set (dashboard password; also protects live writes).
-- The "trade-only keys" checkbox and **Enable live mode** in Settings.
+- The "My Kraken key cannot withdraw money" checkbox and **Start live trading** in Settings → Go live.
 
 Rules: market buys only, paid with free USD/USDT/USDC cash; long only; max leverage 1x; no
 shorting, no borrowing, no margin. Short signals, coins not on Kraken, signals without free
@@ -266,7 +268,9 @@ index.html              HTML shell (served by the Worker, never as a static file
 src/config/             Defaults: channels, AI models, settings limits
 src/worker/core/        sync, exec (AI call), follow, positions, channels store, state
 src/worker/ai/          prompts, parsers, providers (kilo, pollinations, gemini, openai), models
-src/components/         Dashboard UI
+src/views/              Dashboard pages: Desk, Signals, Trades, System, Settings
+src/components/         Shared dashboard parts
+src/styles/             Colours, layout and component styles
 src/lib/                Parser, sizing, PnL math, shared types
 tests/                  Vitest tests, including every HTTP route group (in-memory SQLite / D1 stand-ins, mocked fetch)
 docs/OPEN_CORE.md       Open-core model

@@ -359,7 +359,7 @@ export async function ingestTerminalWebhook(env: Env, secret: string, payload: u
     }
   }
   if (!match) {
-    if (disabledMatch) throw new ActionError('This terminal is switched off. Switch it on in Settings → Memecoin terminal.', 403);
+    if (disabledMatch) throw new ActionError('This terminal is switched off. Switch it on in Settings → Terminals.', 403);
     throw new ActionError('Invalid terminal secret', 401);
   }
   if (candidate.length === 0) throw new ActionError('Invalid terminal secret', 401);

@@ -1,6 +1,7 @@
-import type { AiModelStatus, AppState, TerminalStatus } from '../lib/types';
+import type { AiModelStatus, AppState, PositionRow, TerminalStatus } from '../lib/types';
 import { isTerminalChannel, terminalIdFromChannel } from '../config/terminals';
-import { fmtTime, timeAgo } from '../lib/format';
+import { feeFor, pnlForQty } from '../lib/engine';
+import { timeAgo } from '../lib/format';
 
 /** Human label for an AI provider id. */
 export const PROVIDER_LABEL: Record<string, string> = {
@@ -22,47 +23,23 @@ export function shortModel(model: string | null | undefined): string {
 }
 
 export const MODEL_STATUS_LABEL: Record<AiModelStatus['status'], string> = {
-  active: 'ACTIVE',
-  ready: 'READY',
-  cooldown: 'COOLDOWN',
-  needs_key: 'NEEDS KEY',
-  disabled: 'OFF',
+  active: 'In use',
+  ready: 'Ready',
+  cooldown: 'Resting',
+  needs_key: 'Needs a key',
+  disabled: 'Off',
 };
 
 export type BgState = 'ok' | 'slow' | 'error' | 'off' | 'wait';
 
-/** Plain-language summary of the last background ping, shared by the header, footer and Settings. */
-export function bgStatus(
-  bg: AppState['sync']['background'],
-  now: number,
-): { state: BgState; dot: string; main: string; sub: string; text: string } {
-  if (!bg.configured) {
-    return { state: 'off', dot: 'bad', main: 'Background: off', sub: 'tab must stay open', text: 'off — no scheduler key, so this tab must stay open' };
-  }
-  if (!bg.last_ping_at) {
-    return { state: 'wait', dot: 'warn', main: 'Background: waiting for first ping', sub: 'no ping yet', text: 'on — waiting for the first ping' };
-  }
+/** Plain-language summary of the last background ping, shared by the Desk, System and Settings views. */
+export function bgStatus(bg: AppState['sync']['background'], now: number): { state: BgState; main: string; sub: string } {
+  if (!bg.configured) return { state: 'off', main: 'Off', sub: 'Signals are checked only while this page is open' };
+  if (!bg.last_ping_at) return { state: 'wait', main: 'Waiting for the first check', sub: 'The scheduler has not called yet' };
   const ago = timeAgo(bg.last_ping_at, now);
-  const at = fmtTime(bg.last_ping_at);
-  if (bg.last_ok === false) {
-    return {
-      state: 'error',
-      dot: 'bad',
-      main: `Background: ping failed ${ago}`,
-      sub: bg.last_error || 'see footer',
-      text: `last ping failed ${ago} (${at})${bg.last_error ? ` — ${bg.last_error}` : ''}`,
-    };
-  }
-  if (now - Date.parse(bg.last_ping_at) > BG_STALE_MS) {
-    return {
-      state: 'slow',
-      dot: 'warn',
-      main: `Background: last ping ${ago}`,
-      sub: 'late — scheduler has not pinged',
-      text: `last ping ${ago} (${at}) — waiting for the next scheduler ping`,
-    };
-  }
-  return { state: 'ok', dot: '', main: `Background: last ping ${ago}`, sub: 'works with this tab closed', text: `on · last ping ${ago} (${at})` };
+  if (bg.last_ok === false) return { state: 'error', main: `Failed ${ago}`, sub: bg.last_error || 'See System for details' };
+  if (now - Date.parse(bg.last_ping_at) > BG_STALE_MS) return { state: 'slow', main: `Late, last check ${ago}`, sub: 'Waiting for the scheduler' };
+  return { state: 'ok', main: 'On', sub: `Checked ${ago}` };
 }
 
 const BG_STALE_MS = 5 * 60_000;
@@ -87,4 +64,21 @@ export function sourceLabel(channel: string | null | undefined, terminals: Termi
     return t ? t.name : terminalIdFromChannel(c) || 'terminal';
   }
   return c;
+}
+
+/** Display name of a source: @handle for Telegram, the terminal name otherwise. */
+export function sourceName(channel: string | null | undefined, terminals: TerminalStatus[] | undefined): string {
+  const label = sourceLabel(channel, terminals);
+  return sourceIsTerminal(channel, terminals) ? label : `@${label}`;
+}
+
+/** Result of an open trade so far: sales already made, the entry fee, and the rest sold at the last price. */
+export function openPnl(pos: PositionRow, feePct: number): number {
+  if (pos.status !== 'open' || pos.entry_price === null) return 0;
+  if (pos.current_price === null) return pos.realized_pnl;
+  return pos.realized_pnl + pnlForQty(pos.direction, pos.entry_price, pos.current_price, pos.qty) - feeFor(pos.current_price * pos.qty, feePct);
+}
+
+export function totalOpenPnl(state: AppState): number {
+  return state.positions.reduce((sum, p) => sum + openPnl(p, state.settings.fee_pct), 0);
 }

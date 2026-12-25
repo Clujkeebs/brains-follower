@@ -11,8 +11,15 @@ import { followSignal } from './follow';
 import { processLiveExitQueue, queueLiveExit } from './live';
 import { rescuePendingEntry } from './rescue';
 
-/** Check every open and pending position once, then flush the live sell queue. */
-export async function checkPositions(env: Env, settings: Settings): Promise<number> {
+/** With no dashboard open, an unchanged trade is saved at most this often. Each check still evaluates every candle. */
+export const QUIET_SAVE_MS = 5 * 60_000;
+
+/**
+ * Check every open and pending position once, then flush the live sell queue.
+ * `background` = called by the scheduler. Unchanged positions then skip the save, which keeps a trade
+ * held around the clock inside the monthly D1 write limit. A stop or target hit is always saved.
+ */
+export async function checkPositions(env: Env, settings: Settings, opts: { background?: boolean } = {}): Promise<number> {
   const now = Date.now();
   const ctx = makePriceContext(env);
   const rows = (await env.DB.prepare(`SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id`).all<Record<string, unknown>>()).results.map(mapPosition);
@@ -25,7 +32,7 @@ export async function checkPositions(env: Env, settings: Settings): Promise<numb
   for (const pos of rows) {
     try {
       if (pos.status === 'pending') await checkPending(env, pos, ctx, now, settings);
-      else await checkOpen(env, pos, ctx, settings, now);
+      else await checkOpen(env, pos, ctx, settings, now, opts.background === true);
       checked++;
     } catch (e) {
       errors.push(`#${pos.id} ${pos.pair}: ${e instanceof Error ? e.message : String(e)}`);
@@ -33,12 +40,12 @@ export async function checkPositions(env: Env, settings: Settings): Promise<numb
   }
   await processLiveExitQueue(env);
   // One meta row holds the last check time and error. Save it when the error changes or at
-  // most once a minute, so an open dashboard does not write two rows on every price refresh.
+  // most once a minute (every 5 minutes in the background), so price checks stay cheap in D1 writes.
   const error = errors.join(' | ');
   const prev = await getJsonMeta<{ at?: string; error?: string }>(env, 'last_position_check');
   const prevError = prev?.error ?? '';
   const prevAt = prev?.at ? Date.parse(prev.at) : NaN;
-  if (error !== prevError || !Number.isFinite(prevAt) || now - prevAt >= 60_000) {
+  if (error !== prevError || !Number.isFinite(prevAt) || now - prevAt >= (opts.background ? QUIET_SAVE_MS : 60_000)) {
     await setMeta(env, 'last_position_check', JSON.stringify({ at: new Date(now).toISOString(), error }));
   }
   return checked;
@@ -77,7 +84,7 @@ async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: 
   await rescuePendingEntry(env, settings, pos, ref, ctx, now);
 }
 
-async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number): Promise<void> {
+async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number, background: boolean): Promise<void> {
   if (pos.entry_price === null || pos.qty <= 0) return;
   const ref = await refForPosition(env, pos, ctx);
   if (!ref) throw new Error('price feed not found');
@@ -86,7 +93,8 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
   const lastMs = pos.last_checked_at ? Date.parse(pos.last_checked_at) : NaN;
   // Overlap by 90s so a candle that started before the last check is not missed.
   const sinceMs = Math.max(filledMs, Number.isFinite(lastMs) ? lastMs - 90_000 : 0);
-  let candles = await ctx.klines(ref, 200);
+  // After a long gap (the scheduler stopped), read far enough back to see every candle since the last save.
+  let candles = await ctx.klines(ref, Math.max(200, Math.ceil((now - sinceMs) / 60_000) + 5));
   if (candles.length === 0) {
     const price = await ctx.price(ref);
     if (price === null) throw new Error('price unavailable');
@@ -150,6 +158,8 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
       message: `Position closed (${closeReason.replace(/_/g, ' ')}). Total PnL ${round(state.realizedPnl, 4)}.`,
     });
   }
+  // Nothing happened: the next check starts from the same saved time and sees these candles again.
+  if (background && !slHit && !tpHit && Number.isFinite(lastMs) && now - lastMs < QUIET_SAVE_MS) return;
   await env.DB.prepare(
     `UPDATE positions SET stop_loss = ?, take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ? WHERE id = ?`,
   )
@@ -290,7 +300,8 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
   if (newSl === pos.stop_loss && JSON.stringify(tps) === JSON.stringify(pos.take_profits)) {
     throw new ActionError('Nothing changed');
   }
-  await env.DB.prepare(`UPDATE positions SET stop_loss = ?, take_profits = ?, updated_at = ? WHERE id = ?`).bind(newSl, JSON.stringify(tps), now, pos.id).run();
+  // Restart the candle window at the edit, so older candles are not judged against the new levels.
+  await env.DB.prepare(`UPDATE positions SET stop_loss = ?, take_profits = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`).bind(newSl, JSON.stringify(tps), now, now, pos.id).run();
   await addEvent(env, pos.id, 'edited', {
     ts: now,
     message: `Manual edit. SL ${pos.stop_loss} -> ${newSl}. Targets: ${tps.map((t) => `${t.price} (${t.allocation}%${t.hitAt ? ', hit' : ''})`).join(', ')}.`,

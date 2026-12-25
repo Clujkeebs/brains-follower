@@ -1,203 +1,171 @@
-import type { AppState, PositionRow, TerminalStatus, TradeEvent } from '../lib/types';
-import { feeFor, pnlForQty, targetProgress } from '../lib/engine';
-import { fmtPct, fmtPrice, fmtQty, fmtR, fmtSignedPct, fmtSignedUsd, fmtUsd, shortTime } from '../lib/format';
-import { providerLabel, sourceIsTerminal, sourceLabel } from './shared';
+import { useState } from 'react';
+import type { AppState, PositionRow } from '../lib/types';
+import type { Act } from '../lib/api';
+import { fmtPrice, fmtQty, fmtR, fmtSignedPct, fmtSignedUsd, fmtUsd, shortTime } from '../lib/format';
+import { PriceLadder } from './PriceLadder';
+import { Badge, Facts, signTone } from './ui';
+import { openPnl, shortModel, sourceIsTerminal, sourceName } from './shared';
 
-export function PositionCard(props: {
-  pos: PositionRow;
-  events: TradeEvent[];
-  settings: AppState['settings'];
-  terminals?: TerminalStatus[];
-  busy: boolean;
-  editing: boolean;
-  editSl: string;
-  editTps: string;
-  setEditSl: (v: string) => void;
-  setEditTps: (v: string) => void;
-  onStartEdit: () => void;
-  onCancelEdit: () => void;
-  onSaveEdit: () => void;
-  onClose: (percent: number) => void;
-  onCancel: () => void;
-}) {
-  const { pos, events, settings, busy, editing } = props;
-  const long = pos.direction === 'long';
+export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; state: AppState; busy: boolean; onAct: Act }) {
+  const [editing, setEditing] = useState(false);
+  const [sl, setSl] = useState('');
+  const [tps, setTps] = useState('');
+  const events = state.events[pos.id] ?? [];
+  const live = pos.mode === 'live';
   const filled = pos.status === 'open' && pos.entry_price !== null;
-  const unreal = filled && pos.current_price !== null ? pnlForQty(pos.direction, pos.entry_price as number, pos.current_price, pos.qty) - feeFor(pos.current_price * pos.qty, settings.fee_pct) : 0;
-  const totalPnl = filled ? pos.realized_pnl + unreal : 0;
-  const progress = targetProgress(pos);
-  const remainingPct = pos.initial_qty > 0 ? (pos.qty / pos.initial_qty) * 100 : 0;
-  const riskPctNow = settings.starting_equity > 0 ? (pos.risk_amount / settings.starting_equity) * 100 : null;
-  const rNow = pos.risk_amount > 0 && filled ? totalPnl / pos.risk_amount : null;
-  const channel = pos.channel || 'brainssignals';
-  const fromTerminal = sourceIsTerminal(pos.channel, props.terminals);
-  const source = sourceLabel(channel, props.terminals);
+  const pnl = openPnl(pos, state.settings.fee_pct);
+  const r = pos.risk_amount > 0 && filled ? pnl / pos.risk_amount : null;
+  const openPct = pos.initial_qty > 0 ? (pos.qty / pos.initial_qty) * 100 : 100;
+  const channel = pos.channel || 'unknown';
+  const fromTerminal = sourceIsTerminal(pos.channel, state.terminals);
+
+  const close = (percent: number) => {
+    const what = percent >= 100 ? `Close all of ${pos.pair}` : `Close ${percent}% of ${pos.pair}`;
+    if ((live || percent >= 100) && !window.confirm(`${what} at the current price?${live ? ' This sends a real Kraken sell order.' : ''}`)) return;
+    void onAct(`close-${pos.id}`, `/api/positions/${pos.id}/close`, { percent }, percent >= 100 ? `${pos.pair} closed` : `Closed ${percent}% of ${pos.pair}`);
+  };
+
+  const save = async () => {
+    const takeProfits = tps
+      .split(/[,\s/]+/)
+      .map(Number)
+      .filter((x) => Number.isFinite(x) && x > 0);
+    if (await onAct(`edit-${pos.id}`, `/api/positions/${pos.id}/edit`, { stopLoss: Number(sl), takeProfits }, `${pos.pair} updated`)) setEditing(false);
+  };
 
   return (
-    <article className={`pos ${pos.status} ${long ? 'long' : 'short'}`}>
-      <div className="pos-top">
-        <div className="pos-id">
-          <span className="pos-pair">{pos.pair}</span>
-          <span className={`pill dir ${pos.direction}`}>{pos.direction.toUpperCase()}</span>
-          <span className={`pill status ${pos.status}`}>{pos.status === 'pending' ? 'PENDING ORDER' : 'OPEN'}</span>
-          <span className="pill-mode">{pos.mode}</span>
-          <span className={`pill chan ${fromTerminal ? 'terminal' : ''}`} title={fromTerminal ? `Memecoin terminal of the source signal: ${source}` : 'Telegram channel of the source signal'}>
-            {fromTerminal ? `terminal · ${source}` : `@${channel}`}
-          </span>
-          <span className="pos-hash">#{pos.id}</span>
-        </div>
-        <div className={`pos-pnl num ${totalPnl > 0 ? 'good' : totalPnl < 0 ? 'bad' : ''}`}>
-          {filled ? (
-            <>
-              <span className="pnl-main">{fmtSignedUsd(totalPnl)}</span>
-              <span className="pnl-sub">
-                {fmtSignedPct(pos.risk_amount > 0 ? (totalPnl / (pos.notional ?? pos.risk_amount * 10)) * 100 : 0, 2)} on notional · {rNow === null ? '' : fmtR(rNow)}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="pnl-main muted">unfilled · AI fill rescue</span>
-              <span className="pnl-sub">old limit {fmtPrice(pos.planned_entry)} · mark {fmtPrice(pos.current_price)}</span>
-            </>
-          )}
-        </div>
-      </div>
-
-      <div className="pos-grid">
+    <article className={`card position ${live ? 'is-live' : ''}`}>
+      <header className="card-head">
         <div>
-          <span className="k">Entry</span>
-          <span className="v num">{pos.entry_price !== null ? fmtPrice(pos.entry_price) : `old limit ${fmtPrice(pos.planned_entry)}`}</span>
+          <h3>
+            {pos.pair} <span className={pos.direction === 'long' ? 'up' : 'down'}>{pos.direction === 'long' ? 'Long' : 'Short'}</span>
+          </h3>
+          <p className="meta">
+            {sourceName(pos.channel, state.terminals)} · {shortTime(pos.filled_at ?? pos.created_at)}
+          </p>
         </div>
-        <div>
-          <span className="k">Mark</span>
-          <span className="v num">{fmtPrice(pos.current_price)}</span>
-        </div>
-        <div>
-          <span className="k">Stop loss</span>
-          <span className="v num sl">{fmtPrice(pos.stop_loss)}</span>
-        </div>
-        <div>
-          <span className="k">Size</span>
-          <span className="v num">
-            {fmtQty(pos.qty)} {pos.pair}
-            <small> · {pos.notional ? fmtUsd(pos.notional) : 'not filled'}</small>
-          </span>
-        </div>
-        <div>
-          <span className="k">Risk at entry</span>
-          <span className="v num">
-            {fmtUsd(pos.risk_amount)}
-            <small> · {riskPctNow === null ? '' : `${fmtPct(riskPctNow, 2)} of start`}</small>
-          </span>
-        </div>
-        <div>
-          <span className="k">Cash used</span>
-          <span className="v num">
-            {pos.margin !== null ? fmtUsd(pos.margin) : pos.notional !== null ? fmtUsd(pos.notional) : '—'}
-            <small> · max 1x</small>
-          </span>
-        </div>
-      </div>
-
-      <div className="pos-targets">
-        {pos.take_profits.map((tp, i) => (
-          <span key={`${tp.price}-${i}`} className={`tp-chip ${tp.hitAt ? 'hit' : ''}`}>
-            <b>TP{i + 1}</b> {fmtPrice(tp.price)} <em>{tp.allocation}%</em>
-            {tp.hitAt ? ` ✓ ${shortTime(tp.hitAt)}` : ''}
-          </span>
-        ))}
-        {pos.qty < pos.initial_qty && pos.initial_qty > 0 && (
-          <span className="tp-chip partial">
-            <b>{remainingPct.toFixed(0)}%</b> still open
-          </span>
+        {filled ? (
+          <div className="pnl">
+            <b className={`num ${signTone(pnl)}`}>{fmtSignedUsd(pnl)}</b>
+            <span className="num">
+              {fmtSignedPct(pos.notional ? (pnl / pos.notional) * 100 : 0, 2)}
+              {r !== null && ` · ${fmtR(r)}`}
+            </span>
+          </div>
+        ) : (
+          <Badge tone="warn">Waiting to fill</Badge>
         )}
-      </div>
+      </header>
 
-      {filled && progress !== null && (
-        <div className="progress" title="Progress from entry toward the next target">
-          <div className="progress-track">
-            <div className="progress-zero" />
-            <div className={`progress-fill ${progress >= 0 ? 'up' : 'down'}`} style={{ width: `${Math.min(100, Math.abs(progress) * 100)}%`, left: progress >= 0 ? '50%' : `${50 - Math.min(100, Math.abs(progress) * 100)}%` }} />
-          </div>
-          <div className="progress-labels">
-            <span>SL {fmtPrice(pos.stop_loss)}</span>
-            <span>entry {fmtPrice(pos.entry_price)}</span>
-            <span>next TP</span>
-          </div>
-        </div>
-      )}
+      <PriceLadder pos={pos} />
 
-      <div className="pos-source">
-        <span>
-          {fromTerminal ? 'Terminal' : 'Channel'} <b>{fromTerminal ? source : `@${channel}`}</b>
-        </span>
-        <span title={pos.ai_model ?? undefined}>
-          AI call <b title={pos.ai_model ? 'AI model of the execution call that opened this position' : 'Manually approved without an AI call'}>{pos.ai_model ? `${providerLabel(pos.ai_provider)} · ${pos.ai_model}` : 'manual / no AI model'}</b>
-        </span>
-      </div>
+      <Facts
+        rows={[
+          ['Entry', fmtPrice(pos.entry_price ?? pos.planned_entry)],
+          ['Now', fmtPrice(pos.current_price)],
+          ['Size', pos.notional ? fmtUsd(pos.notional) : 'Not filled'],
+          ['Lost if stopped', fmtUsd(pos.risk_amount)],
+        ]}
+      />
 
-      {pos.note && <div className="pos-note">{pos.note}</div>}
-
-      {events.length > 0 && (
-        <ul className="events">
-          {events.slice(-4).map((ev) => (
-            <li key={ev.id}>
-              <span className="ev-time num">{shortTime(ev.ts)}</span>
-              <span className={`ev-type ${ev.type}`}>{ev.type.replace(/_/g, ' ')}</span>
-              <span className="ev-msg">{ev.message}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      <ul className="targets" aria-label="Targets">
+        {pos.take_profits.map((t, i) => (
+          <li key={i} className={t.hitAt ? 'hit' : ''}>
+            <span>Target {i + 1}</span>
+            <b className="num">{fmtPrice(t.price)}</b>
+            <span className="num">{t.hitAt ? `Sold ${t.allocation}%, ${shortTime(t.hitAt)}` : `Sell ${t.allocation}%`}</span>
+          </li>
+        ))}
+      </ul>
 
       {editing ? (
-        <div className="edit-form">
-          <label>
-            Stop loss
-            <input className="input num" value={props.editSl} onChange={(e) => props.setEditSl(e.target.value)} inputMode="decimal" />
+        <form
+          className="edit"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <label className="field">
+            <span>Stop loss</span>
+            <input className="input num" value={sl} onChange={(e) => setSl(e.target.value)} inputMode="decimal" />
           </label>
-          <label>
-            Take profits (comma separated, nearest first)
-            <input className="input num" value={props.editTps} onChange={(e) => props.setEditTps(e.target.value)} inputMode="decimal" />
+          <label className="field">
+            <span>Targets, nearest first</span>
+            <input className="input num" value={tps} onChange={(e) => setTps(e.target.value)} placeholder="68000, 70000" />
           </label>
-          <div className="edit-actions">
-            <button className="btn btn-primary btn-sm" disabled={busy} onClick={props.onSaveEdit}>
-              Save
+          <div className="actions">
+            <button className="btn primary" type="submit" disabled={busy}>
+              Save levels
             </button>
-            <button className="btn btn-ghost btn-sm" onClick={props.onCancelEdit}>
+            <button className="btn" type="button" onClick={() => setEditing(false)}>
               Cancel
             </button>
           </div>
-        </div>
+        </form>
       ) : (
-        <div className="pos-actions">
+        <div className="actions">
           {pos.status === 'open' && (
             <>
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => props.onClose(50)}>
-                Close 50%
+              <button className="btn" disabled={busy} onClick={() => close(50)}>
+                Close half
               </button>
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => props.onClose(100)}>
+              <button className="btn" disabled={busy} onClick={() => close(100)}>
                 Close all
+              </button>
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => {
+                  setSl(String(pos.stop_loss));
+                  setTps(
+                    pos.take_profits
+                      .filter((t) => !t.hitAt)
+                      .map((t) => t.price)
+                      .join(', '),
+                  );
+                  setEditing(true);
+                }}
+              >
+                Edit levels
               </button>
             </>
           )}
           {pos.status === 'pending' && (
-            <button className="btn btn-ghost btn-sm" disabled={busy} onClick={props.onCancel}>
+            <button className="btn" disabled={busy} onClick={() => onAct(`cancel-${pos.id}`, `/api/positions/${pos.id}/cancel`, {}, `${pos.pair} order cancelled`)}>
               Cancel order
             </button>
           )}
-          {pos.status === 'open' && (
-            <button className="btn btn-ghost btn-sm" disabled={busy} onClick={props.onStartEdit}>
-              Edit SL / TP
-            </button>
-          )}
-          {pos.message_id && !fromTerminal && (
-            <a className="link" href={`https://t.me/${channel}/${pos.message_id}`} target="_blank" rel="noreferrer noopener">
-              source post ↗
-            </a>
-          )}
         </div>
       )}
+
+      <details className="more">
+        <summary>Trade details</summary>
+        <Facts
+          rows={[
+            ['Quantity', `${fmtQty(pos.qty)} ${pos.pair}${openPct < 99.9 ? ` (${openPct.toFixed(0)}% still open)` : ''}`],
+            ['Fees so far', fmtUsd(pos.fees)],
+            ['Opened by', pos.ai_model ? `AI (${shortModel(pos.ai_model)})` : 'You'],
+            ['Position', `#${pos.id}`],
+          ]}
+        />
+        {pos.note && <p className="note">{pos.note}</p>}
+        {events.length > 0 && (
+          <ul className="log">
+            {events.map((ev) => (
+              <li key={ev.id}>
+                <time>{shortTime(ev.ts)}</time>
+                <span>{ev.message ?? ev.type.replace(/_/g, ' ')}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {pos.message_id && !fromTerminal && (
+          <a href={`https://t.me/${channel}/${pos.message_id}`} target="_blank" rel="noreferrer noopener">
+            Open the original post in Telegram
+          </a>
+        )}
+      </details>
     </article>
   );
 }

@@ -1,9 +1,10 @@
-/* Dashboard styles. Split by area for readability; Vite inlines these imports at build time.
-   shell.css     variables, reset, top bar, rule strip, stats, panels, equity chart, columns
-   market.css    positions, trade log, signals feed, footer
-   overlays.css  settings drawer, lock screen, toast, AI box, images, bot status, responsive
-   watch.css     message watch (edits, deletions, restores) */
+/* Dashboard styles. Split by area; Vite inlines these imports at build time.
+   base.css        theme colours, type, reset, small helpers
+   shell.css       top bar, navigation, page widths, lock screen, toast
+   components.css  buttons, forms, cards, messages, charts
+   views.css       parts used by one view only */
+@import '@fontsource-variable/archivo/wdth.css';
+@import './styles/base.css';
 @import './styles/shell.css';
-@import './styles/market.css';
-@import './styles/overlays.css';
-@import './styles/watch.css';
+@import './styles/components.css';
+@import './styles/views.css';

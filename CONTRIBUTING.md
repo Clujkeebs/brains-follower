@@ -34,7 +34,9 @@ model, start Ollama (`ollama serve`, `ollama pull llama3.1`) and add
 | `src/config/` | Defaults: channels, AI models, settings limits |
 | `src/worker/core/` | Sync, parsing, AI trade call, follow, positions, channels store, state |
 | `src/worker/ai/` | Prompts, reply parsers, model providers, model status |
-| `src/components/` | Dashboard UI (React) |
+| `src/views/` | Dashboard pages: Desk, Signals, Trades, System, Settings |
+| `src/components/` | Shared dashboard parts (React) |
+| `src/styles/` | Colours, layout and component styles |
 | `src/lib/` | Parsing, sizing, PnL math, shared types |
 | `tests/` | Vitest tests with in-memory SQLite / D1 stand-ins |
 | `docs/OPEN_CORE.md` | Open-core model, what is MIT and what is commercial |

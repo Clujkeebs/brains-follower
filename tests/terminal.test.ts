@@ -495,7 +495,7 @@ describe('terminal store and webhook', () => {
     const res = await ingestTerminalWebhook(env, 'secret-dddddddddddddddd', { id: 'x', pair: 'BTC', side: 'long', stopLoss: 90, takeProfits: [110], postedAt: new Date().toISOString() });
     expect(res.accepted).toBe(1);
     expect(res.results[0]).toMatchObject({ status: 'not_followed' });
-    expect(res.results[0].note).toMatch(/Auto-follow is off/);
+    expect(res.results[0].note).toMatch(/Automatic trading is off/);
     expect(research).toBe(1);
     // Research may read a Kraken price for context, but no trade call or position happens.
     expect(Number((raw.prepare(`SELECT COUNT(*) AS n FROM positions`).get() as { n: number }).n)).toBe(0);

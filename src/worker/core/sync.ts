@@ -31,6 +31,8 @@ import { recordPostChange, watchDeletedPosts } from './watch';
 
 export interface SyncOptions {
   force?: boolean;
+  /** Called by the scheduler, with no dashboard waiting for fresh prices. */
+  background?: boolean;
 }
 
 export interface SyncResult {
@@ -144,7 +146,7 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
     const lastCheck = posCheck?.at ?? legacyCheck;
     const checkDue = opts.force || !lastCheck || now - Date.parse(lastCheck) >= POSITION_CHECK_MS;
     try {
-      if (checkDue) positionsChecked = await checkPositions(env, settings);
+      if (checkDue) positionsChecked = await checkPositions(env, settings, { background: opts.background });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`Position check: ${msg}`);
@@ -390,7 +392,7 @@ export async function runBackgroundSync(env: Env): Promise<SyncResult> {
   const at = Date.now();
   let result: SyncResult;
   try {
-    result = await runSync(env);
+    result = await runSync(env, { background: true });
   } catch (e) {
     result = { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [e instanceof Error ? e.message : String(e)] };
   }

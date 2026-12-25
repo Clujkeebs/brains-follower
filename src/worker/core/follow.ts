@@ -58,7 +58,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     return;
   }
   if (!manual && !settings.follow_new) {
-    await setStatus('not_followed', 'Auto-follow is off in settings. Use Approve & follow to take it manually.');
+    await setStatus('not_followed', 'Automatic trading is off. Open the trade yourself if you want it.');
     return;
   }
   const pair = sig.pair as string;
