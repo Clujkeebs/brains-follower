@@ -346,13 +346,18 @@ describe('errors and page gate', () => {
     expect((await loadAnalytics(env, 1)).totals.api_errors).toBe(1);
   });
 
-  it('serves the dashboard only at the secret path, or at / for the owner', async () => {
+  it('serves the lock screen at / and at the secret path, and never without a password', async () => {
     const page = await call(`/s/${GATE}/`);
     expect(page.status).toBe(200);
     expect(await page.text()).toBe(HTML);
     expect(page.headers.get('content-security-policy')).toContain("script-src 'self'");
     expect(page.headers.get('x-robots-tag')).toContain('noindex');
-    for (const path of ['/', '/s/', '/s/wrong/', '/index.html']) expect((await call(path)).status).toBe(404);
+    const root = await call('/');
+    expect(root.status).toBe(200);
+    expect(await root.text()).toBe(await (await call(`/s/${GATE}/`)).text());
+    expect((await call('/api/state')).status).toBe(401);
+    expect((await call('/', { env: { ...env, OWNER_TOKEN: undefined } as Env })).status).toBe(404);
+    for (const path of ['/s/', '/s/wrong/', '/index.html']) expect((await call(path)).status).toBe(404);
     expect((await call('/', { owner: true })).status).toBe(200);
   });
 });

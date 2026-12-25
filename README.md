@@ -46,7 +46,7 @@ local use only.
 
 1. Create a D1 database bound as `DB` and an R2 bucket bound as `FILES` (backups).
 2. Set secrets (never commit them): `OWNER_TOKEN` (dashboard password, required for live),
-   optionally `SECRET_PATH` (secret URL gate), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken keys.
+   optionally `SECRET_PATH` (extra dashboard address), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken keys.
 3. Build and deploy: `npm run build && npx wrangler deploy`.
 4. Background sync: the Worker exports a `scheduled` handler, so on your own Cloudflare account
    you can add a Cron Trigger such as `"triggers": {"crons": ["* * * * *"]}` in the Wrangler config.
@@ -219,7 +219,7 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | Name | Needed? | Use |
 | --- | --- | --- |
 | `OWNER_TOKEN` | for live; recommended | Dashboard password; unlocks live writes |
-| `SECRET_PATH` | optional | Only serve the dashboard at `/s/<SECRET_PATH>` |
+| `SECRET_PATH` | optional | Extra dashboard address `/s/<SECRET_PATH>`. With `OWNER_TOKEN` set, `/` also shows the lock screen |
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
 | `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
 | `FILES` (R2 binding) | optional | Private backup bucket; attach an R2 bucket named `FILES` |

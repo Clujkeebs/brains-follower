@@ -374,7 +374,7 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 }
 
 // ---------------------------------------------------------------------------
-// Static assets + secret URL gate
+// Static assets + dashboard page
 // ---------------------------------------------------------------------------
 
 const HTML_HEADERS: Record<string, string> = {
@@ -423,7 +423,9 @@ async function handleStatic(request: Request, env: Env, url: URL): Promise<Respo
   if (url.pathname === gate || url.pathname === `${gate}/` || url.pathname === `${gate}/index.html`) {
     return serveIndex(head);
   }
-  if (url.pathname === '/' && (await isAuthed(request, env))) {
+  // The page holds no data: it shows the lock screen until the password is entered. So the plain
+  // address may serve it when a password is set. Without one, only the secret path works.
+  if (url.pathname === '/' && env.OWNER_TOKEN) {
     return serveIndex(head);
   }
   return decoy();

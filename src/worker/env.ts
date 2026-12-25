@@ -46,7 +46,7 @@ export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   /** Dashboard password. Required before live mode can be enabled. */
   OWNER_TOKEN?: string;
-  /** Secret URL path segment. When set, the dashboard is served only at /s/<SECRET_PATH>/. */
+  /** Secret URL path segment. Extra dashboard address at /s/<SECRET_PATH>/. Without OWNER_TOKEN it is the only one. */
   SECRET_PATH?: string;
   /** Telegram channel usernames to add to the list in src/config/channels.ts (comma separated). */
   CHANNEL?: string;
