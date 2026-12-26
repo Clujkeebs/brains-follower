@@ -13,6 +13,8 @@ export interface SizeInput {
   positionSizePct?: number;
   /** Max % of free cash that may be lost at the stop (0.1-100). Default 100 = no extra cap. */
   riskCapPct?: number;
+  /** Leverage for the trade: 1 = cash only, 2-20 = Kraken spot margin. Default 1. */
+  leverage?: number;
 }
 
 export interface SizeResult {
@@ -25,6 +27,28 @@ export interface SizeResult {
   riskAmount: number;
   riskPerUnit: number;
   entryFee: number;
+  /** Price at which Kraken would liquidate the margin position (approximate). Undefined at 1x. */
+  liquidationPrice?: number;
+}
+
+/** Highest leverage the desk accepts (Kraken spot margin tops out at 20x on BTC/USD). */
+export const MAX_LEVERAGE = 20;
+/** A stop must sit inside this share of the liquidation distance, leaving room for fees and slippage. */
+export const LIQUIDATION_BUFFER = 0.9;
+
+/**
+ * Highest leverage, up to the pair maximum and the desk limit, that keeps the stop loss before
+ * the liquidation price. At 10x a 10% adverse move wipes the margin, so a 9% stop only gets 10x
+ * with buffer; a 2% stop can use the full 20x.
+ */
+export function maxLeverageForStop(pairMax: number, cap: number, entryPrice: number, stopLoss: number): number {
+  const pm = Number.isFinite(pairMax) ? Math.floor(pairMax) : 1;
+  const cp = Number.isFinite(cap) ? Math.floor(cap) : 1;
+  const hi = Math.max(1, Math.min(pm, cp, MAX_LEVERAGE));
+  const dist = Math.abs(entryPrice - stopLoss);
+  if (!(entryPrice > 0) || !(dist > 0)) return 1;
+  const byStop = Math.floor((entryPrice / dist) * LIQUIDATION_BUFFER);
+  return Math.max(1, Math.min(hi, byStop));
 }
 
 export function clamp(n: number, lo: number, hi: number): number {
@@ -64,50 +88,57 @@ export function allocateTakeProfits(n: number, weights: number[]): number[] {
 }
 
 /**
- * Cash-only position sizing (Kraken rule: only the cash in the account is traded):
+ * Position sizing with the maximum leverage Kraken allows for the trade:
+ *   L          = leverage (1 = cash only, 2-20 = Kraken spot margin; shorts need L >= 2)
  *   budget     = cash * positionSizePct / 100   (default 100% = all free cash)
- *   notional   = budget / (1 + fee)            (the entry fee is paid from the same cash)
+ *   margin     = budget / (1 + fee * L)         (the fee is charged on the full notional)
+ *   notional   = margin * L                     (what the position controls)
  *   qty        = notional / entry
- *   margin     = notional, leverage = 1 (no borrowing; 1x is the max for a spot cash account)
- *   riskAmount = qty * (entry - stop)          (what is lost if the stop is hit)
+ *   riskAmount = qty * |entry - stop|           (what is lost if the stop is hit)
  * Optional risk cap: if riskCapPct < 100 and the stop risk would be more than that percent
  * of the free cash, the quantity is scaled down so the loss at the stop stays inside the cap.
- * A cash account (spot) can only buy, so short signals are refused.
+ * A stop beyond the liquidation distance is refused: the position would be liquidated first.
  */
 export function sizePosition(input: SizeInput): SizeResult {
+  const L = clamp(Math.floor(Number.isFinite(input.leverage) ? (input.leverage as number) : 1), 1, MAX_LEVERAGE);
   const fail = (reason: string): SizeResult => ({
     ok: false,
     reason,
     qty: 0,
     notional: 0,
     margin: 0,
-    leverageUsed: 1,
+    leverageUsed: L,
     riskAmount: 0,
     riskPerUnit: 0,
     entryFee: 0,
   });
   const { cash, entryPrice, stopLoss, direction } = input;
-  if (direction !== 'long') return fail('Kraken cash trading can only buy (long). Short signals are skipped.');
+  if (direction !== 'long' && direction !== 'short') return fail('Direction must be long or short');
+  if (direction === 'short' && L < 2) return fail('Short trades need margin (leverage 2x or more). No short was opened.');
   if (!Number.isFinite(cash) || cash <= 0) return fail('No free cash for this trade');
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) return fail('Entry price is not valid');
   if (!Number.isFinite(stopLoss) || stopLoss <= 0) return fail('Stop loss is not valid');
-  if (stopLoss >= entryPrice) return fail('Stop loss must be below the long entry');
+  if (direction === 'long' && stopLoss >= entryPrice) return fail('Stop loss must be below the long entry');
+  if (direction === 'short' && stopLoss <= entryPrice) return fail('Stop loss must be above the short entry');
+  const riskPerUnit = Math.abs(entryPrice - stopLoss);
+  if (L > 1 && riskPerUnit >= entryPrice / L) {
+    return fail(`Stop loss is too far for ${L}x leverage: liquidation would come first. Use a closer stop or less leverage.`);
+  }
 
   const feePct = Math.max(0, input.feePct ?? 0);
   const sizePct = clamp(Number.isFinite(input.positionSizePct) ? (input.positionSizePct as number) : 100, 1, 100);
   const capPct = clamp(Number.isFinite(input.riskCapPct) ? (input.riskCapPct as number) : 100, 0.1, 100);
   const budget = (cash * sizePct) / 100;
-  let notional = budget / (1 + feePct / 100);
+  let margin = budget / (1 + (feePct / 100) * L);
+  let notional = margin * L;
   let qty = notional / entryPrice;
-  const riskPerUnit = entryPrice - stopLoss;
   if (capPct < 100) {
     // Use no more cash than needed for the risk cap, but never more than the budget.
     const maxRisk = (cash * capPct) / 100;
     if (qty * riskPerUnit > maxRisk) {
-      const capNotional = (maxRisk / riskPerUnit) * entryPrice;
-      const cappedBudget = capNotional * (1 + feePct / 100);
-      notional = Math.min(notional, cappedBudget / (1 + feePct / 100));
-      qty = notional / entryPrice;
+      qty = maxRisk / riskPerUnit;
+      notional = qty * entryPrice;
+      margin = notional / L;
     }
   }
   if (!Number.isFinite(qty) || qty <= 0) return fail('Computed quantity is zero');
@@ -115,11 +146,12 @@ export function sizePosition(input: SizeInput): SizeResult {
     ok: true,
     qty,
     notional,
-    margin: notional,
-    leverageUsed: 1,
+    margin,
+    leverageUsed: L,
     riskAmount: qty * riskPerUnit,
     riskPerUnit,
     entryFee: (notional * feePct) / 100,
+    ...(L > 1 ? { liquidationPrice: round(direction === 'long' ? entryPrice * (1 - 1 / L) : entryPrice * (1 + 1 / L), 8) } : {}),
   };
 }
 

@@ -60,6 +60,8 @@ async function call(user: string | null, path: string, body?: unknown, headers: 
   return { status: res.status, text, data: JSON.parse(text) };
 }
 const join = (user: string) => call(user, '/api/join', {});
+/** Bring your own key: a member saves their own AI key. The fetch mock answers any .../chat/completions. */
+const giveAiKey = (user: string) => call(user, '/api/keys', { action: 'ai_save', provider: 'custom', baseUrl: 'https://ai.test/v1', model: 'test-model', key: 'sk-test-12345678' });
 const count = (sql: string) => Number((raw.prepare(sql).get() as { n: number }).n);
 const iso = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 const getMetaText = async (e: Env, key: string): Promise<string> => (await getMeta(e, key)) ?? '';
@@ -193,8 +195,6 @@ describe('signing up', () => {
 
 describe('the wall between owner and members', () => {
   it.each([
-    ['/api/live/enable', { confirmTradeOnly: true }],
-    ['/api/live/disable', {}],
     ['/api/channels', { action: 'remove', handle: 'brainssignals' }],
     ['/api/terminals', { action: 'add', name: 'x' }],
     ['/api/ai/models', { action: 'add', name: 'x', baseUrl: 'https://x.example', model: 'x' }],
@@ -292,7 +292,7 @@ describe('member trading', () => {
     expect(position('dan')).toBeTruthy();
     expect(position('bob')).toBeUndefined();
     expect((await call('bob', '/api/state')).data.signals[0]).toMatchObject({ follow_status: 'ai_skipped', follow_note: expect.stringContaining('95%') });
-    expect((await call('cat', '/api/state')).data.signals[0]).toMatchObject({ follow_status: 'not_followed', follow_note: 'The AI said buy.' });
+    expect((await call('cat', '/api/state')).data.signals[0]).toMatchObject({ follow_status: 'not_followed', follow_note: 'The AI said take the trade.' });
     await autoFollow(1);
     expect(aiCalls).toBe(2);
     expect(count('SELECT COUNT(*) AS n FROM member_positions')).toBe(2);
@@ -415,6 +415,8 @@ describe('the desk agent', () => {
   it('knows who it works for, closes a trade with a tool, and sees only its own desk', async () => {
     await join('ann');
     await join('bob');
+    await giveAiKey('ann');
+    await giveAiKey('bob');
     addSignal(1);
     addSignal(2, { channel: 'terminal:secret' });
     await call('ann', '/api/signals/1/follow', {});
@@ -435,7 +437,7 @@ describe('the desk agent', () => {
     // Bob's prompt: his own identity, practice money, and no sign of Ann's desk or the owner.
     expect(aiPrompts[0]).toContain('SignalDesk Agent');
     expect(aiPrompts[0]).toContain('Name: Name bob');
-    expect(aiPrompts[0]).toContain('member with a private practice desk');
+    expect(aiPrompts[0]).toContain('member with a private desk');
     expect(aiPrompts[0]).toContain('practice money only');
     expect(aiPrompts[0]).toContain('Changes allowed in this run: YES');
     for (const secret of ['OWNER-', 'terminal:', 'Name ann', 'user_id']) expect(aiPrompts[0]).not.toContain(secret);
@@ -502,33 +504,31 @@ describe('the desk agent', () => {
     expect(aiPrompts[2]).toContain('"by_coin"');
   });
 
-  it('only reads when real money is on, and refuses change tools even if the AI asks', async () => {
+  it('allows changes when real money is on, and tells the AI plainly', async () => {
     await setMeta(env, 'settings', JSON.stringify({ mode: 'live' }));
     ai = [
-      { thought: 'Try to change the balance.', tool: 'set_practice_balance', args: { amount: 100 }, reply: '' },
-      { thought: 'Not allowed. Read results instead.', tool: 'performance', args: {}, reply: '' },
-      done('Real money is on, so I only read your desk.'),
+      { thought: 'Turn off automatic trading.', tool: 'update_settings', args: { follow_new: false }, reply: '' },
+      { thought: 'Saved.', tool: null, args: {}, reply: 'Automatic trading is off.' },
     ];
-    const res = await ask('owner', 'Set my balance to 100 and review my trades');
+    const res = await ask('owner', 'Stop following new signals');
     expect(res.status).toBe(200);
-    expect(res.data.changed).toBe(0);
-    expect(res.data.messages[1]).toMatchObject({
-      text: 'Real money is on, so I only read your desk.',
-      steps: [
-        { tool: 'set_practice_balance', ok: false, detail: 'Changes are not allowed in this run. Only read tools can be used.' },
-        { tool: 'performance', ok: true },
-      ],
-    });
+    expect(res.data.changed).toBe(1);
+    expect(res.data.messages[1]).toMatchObject({ text: 'Automatic trading is off.', steps: [{ tool: 'update_settings', ok: true }] });
     expect(aiPrompts[0]).toContain('REAL MONEY');
-    expect(aiPrompts[0]).toContain('Changes allowed in this run: NO');
-    // A live run never shows the change tools to the AI.
-    expect(aiPrompts[0]).not.toContain('set_practice_balance');
-    expect(aiPrompts[0]).not.toContain('close_trade');
-    expect(await getMetaText(env, 'settings')).not.toContain('starting_equity');
+    expect(aiPrompts[0]).toContain('Changes allowed in this run: YES');
+    expect(aiPrompts[0]).toContain('REAL order');
+    // The change tools, including the manual trade tools, are offered in live mode.
+    expect(aiPrompts[0]).toContain('update_settings');
+    expect(aiPrompts[0]).toContain('open_trade');
+    expect(aiPrompts[0]).toContain('place_limit_order');
+    expect(aiPrompts[0]).toContain('close_trade');
+    expect(JSON.parse(await getMetaText(env, 'settings')).follow_new).toBe(false);
+    expect(JSON.parse(await getMetaText(env, 'settings')).mode).toBe('live');
   });
 
   it('handles unknown tools, failed calls and repeated calls without looping forever', async () => {
     await join('ann');
+    await giveAiKey('ann');
     ai = [
       { thought: 'Try a tool that does not exist.', tool: 'make_coffee', args: {}, reply: '' },
       { thought: 'Close a trade that does not exist.', tool: 'close_trade', args: { trade_id: 999, percent: 100 }, reply: '' },
@@ -569,6 +569,7 @@ describe('the desk agent', () => {
 
   it('reports work that already ran when the AI stops answering, and fails cleanly when nothing ran', async () => {
     await join('ann');
+    await giveAiKey('ann');
     addSignal(1);
     await call('ann', '/api/signals/1/follow', {});
     const id = position('ann').id;
@@ -590,6 +591,8 @@ describe('the desk agent', () => {
   it('has daily limits, an owner switch and needs a sign-in from this site', async () => {
     await join('ann');
     await join('bob');
+    await giveAiKey('ann');
+    await giveAiKey('bob');
     ai = done('hi');
     expect((await ask('ann', ' ')).status).toBe(400);
     expect((await ask('ann', 'x'.repeat(501))).status).toBe(400);
@@ -714,6 +717,7 @@ describe('agent automations', () => {
 
   it('runs a due automation with desk tools, records the steps, and respects read-only', async () => {
     await join('ann');
+    await giveAiKey('ann');
     addSignal(1);
     const readOnly = (await make('ann', { instruction: 'Review my open trades.', every_minutes: 60 })).data.automations[0];
     due(readOnly.id);
@@ -767,27 +771,28 @@ describe('agent automations', () => {
     });
   });
 
-  it('never changes anything in an owner automation when real money is on', async () => {
+  it('lets an owner automation that allows changes act in live mode, and tells the AI real money is on', async () => {
     await setMeta(env, 'settings', JSON.stringify({ mode: 'live' }));
-    const auto = (await make('owner', { name: 'Live triage', instruction: 'Open clear buy signals.', every_minutes: 30, allow_changes: true })).data.automations[0];
+    const auto = (await make('owner', { name: 'Live triage', instruction: 'Turn off auto trading when the market is bad.', every_minutes: 30, allow_changes: true })).data.automations[0];
     expect(auto.allow_changes).toBe(true);
     due(auto.id);
-    ai = [{ thought: 'Try to change the balance.', tool: 'set_practice_balance', args: { amount: 100 }, reply: '' }, done('Real money is on, so I did not change anything.')];
+    ai = [{ thought: 'Turn off auto trading.', tool: 'update_settings', args: { follow_new: false }, reply: '' }, done('Automatic trading is off.')];
     expect(await runDueAutomations(env)).toEqual({ ran: 1, ok: 1 });
     expect(aiPrompts[0]).toContain('REAL MONEY');
-    expect(aiPrompts[0]).toContain('Changes allowed: no');
-    expect(aiPrompts[0]).not.toContain('set_practice_balance');
-    expect(await getMetaText(env, 'settings')).not.toContain('starting_equity');
+    expect(aiPrompts[0]).toContain('Changes allowed: yes (real money');
+    expect(aiPrompts[0]).toContain('open_trade');
+    expect(JSON.parse(await getMetaText(env, 'settings')).follow_new).toBe(false);
     expect((await autos('owner')).data.runs[0]).toMatchObject({
       title: 'Live triage',
       status: 'ok',
-      steps: [{ tool: 'set_practice_balance', ok: false, detail: 'Changes are not allowed in this run. Only read tools can be used.' }],
+      steps: [{ tool: 'update_settings', ok: true, label: 'Change trading settings' }],
     });
-    expect((await autos('owner')).data.automations[0]).toMatchObject({ last_status: 'ok', last_summary: 'Real money is on, so I did not change anything.' });
+    expect((await autos('owner')).data.automations[0]).toMatchObject({ last_status: 'ok', last_summary: 'Automatic trading is off.' });
   });
 
   it('lets the chat agent set up and change automations on practice money', async () => {
     await join('ann');
+    await giveAiKey('ann');
     ai = [
       { thought: 'Create the automation.', tool: 'create_automation', args: { name: 'Evening wrap', instruction: 'Tell me how the day went.', daily_at: '21:00', weekdays_only: true, allow_changes: false }, reply: '' },
       { thought: 'Saved.', tool: null, args: {}, reply: 'I set up Evening wrap on weekdays at 21:00 UTC.' },
@@ -817,6 +822,7 @@ describe('agent automations', () => {
 
   it('claims a due automation before running it, one per background call, so it cannot run twice', async () => {
     await join('ann');
+    await giveAiKey('ann');
     const a = (await make('ann', { every_minutes: 60 })).data.automations[0];
     const b = (await make('ann', { name: 'Second task', every_minutes: 60 })).data.automations.find((x: any) => x.name === 'Second task');
     raw.prepare(`UPDATE agent_automations SET next_run_at = ?`).run(iso(-5));
@@ -854,6 +860,7 @@ describe('agent automations', () => {
 
   it('skips when the agent is off for members, stops at the daily limit, and Run now keeps the schedule', async () => {
     await join('ann');
+    await giveAiKey('ann');
     const auto = (await make('ann', { every_minutes: 60 })).data.automations[0];
 
     // Owner switch off: members cannot add, change or run automations, and the due run is skipped without an AI call.
@@ -939,6 +946,7 @@ describe('price alerts and leaderboard', () => {
 
   it('deletes chat, automations, runs, alerts and public name with the account', async () => {
     await join('ann');
+    await giveAiKey('ann');
     ai = { thought: 'Answer.', tool: null, args: {}, reply: 'hi' };
     await call('ann', '/api/agent', { message: 'hi' });
     const made = await call('ann', '/api/automations', { action: 'create', name: 'Morning briefing', instruction: 'Say hello.', daily_at: '08:00' });

@@ -9,6 +9,7 @@ import { FirstSteps } from '../components/FirstSteps';
 import { PositionCard } from '../components/PositionCard';
 import { Relay } from '../components/Relay';
 import { SignalCard } from '../components/SignalCard';
+import { TradeTicket } from '../components/TradeTicket';
 import { Empty, Section, signTone } from '../components/ui';
 import { sourceName, totalOpenPnl } from '../components/shared';
 
@@ -23,7 +24,7 @@ function headline(state: AppState): string {
   return state.settings.follow_new ? `Watching ${where} for the next trade.` : `Watching ${where}. You approve each trade.`;
 }
 
-export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now: number; busy: boolean; onAct: Act; go: (to: string) => void }) {
+export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppState; now: number; busy: boolean; onAct: Act; go: (to: string) => void; refresh: () => Promise<void> }) {
   const { stats } = state;
   const live = state.settings.mode === 'live';
   const openPnl = totalOpenPnl(state);
@@ -93,8 +94,8 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
           {state.positions.length === 0 ? (
             <Empty title="Nothing open right now">
               {state.settings.follow_new
-                ? 'When a clear buy signal arrives and the AI agrees, the trade opens here by itself.'
-                : 'Automatic trading is off. Approve a signal to open a trade here.'}
+                ? 'When a clear signal arrives and the AI agrees, the trade opens here by itself. You can also open one yourself with the trade ticket.'
+                : 'Automatic trading is off. Approve a signal or open a trade yourself with the trade ticket.'}
             </Empty>
           ) : (
             <div className="stack">
@@ -112,6 +113,7 @@ export function DeskView({ state, now, busy, onAct, go }: { state: AppState; now
         </Section>
 
         <div className="stack-sections">
+        <TradeTicket state={state} busy={busy} refresh={refresh} />
         <Section
           title="Latest signals"
           aside={

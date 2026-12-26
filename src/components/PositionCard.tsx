@@ -13,6 +13,8 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
   const events = state.events[pos.id] ?? [];
   const live = pos.mode === 'live';
   const filled = pos.status === 'open' && pos.entry_price !== null;
+  const lev = Math.max(1, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1));
+  const short = pos.direction === 'short';
   const pnl = openPnl(pos, state.settings.fee_pct);
   const r = pos.risk_amount > 0 && filled ? pnl / pos.risk_amount : null;
   const openPct = pos.initial_qty > 0 ? (pos.qty / pos.initial_qty) * 100 : 100;
@@ -21,7 +23,8 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
 
   const close = (percent: number) => {
     const what = percent >= 100 ? `Close all of ${pos.pair}` : `Close ${percent}% of ${pos.pair}`;
-    if ((live || percent >= 100) && !window.confirm(`${what} at the current price?${live ? ' This sends a real Kraken sell order.' : ''}`)) return;
+    const liveNote = ` This sends a real Kraken ${short ? 'buy order (closes the short)' : 'sell order'}.`;
+    if ((live || percent >= 100) && !window.confirm(`${what} at the current price?${live ? liveNote : ''}`)) return;
     void onAct(`close-${pos.id}`, `/api/positions/${pos.id}/close`, { percent }, percent >= 100 ? `${pos.pair} closed` : `Closed ${percent}% of ${pos.pair}`);
   };
 
@@ -38,10 +41,12 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
       <header className="card-head">
         <div>
           <h3>
-            {pos.pair} <span className={pos.direction === 'long' ? 'up' : 'down'}>{pos.direction === 'long' ? 'Long' : 'Short'}</span>
+            {pos.pair} <span className={short ? 'down' : 'up'}>{short ? 'Short' : 'Long'}</span>{' '}
+            <Badge tone={lev > 1 ? 'info' : 'quiet'}>{lev > 1 ? `${lev}x` : 'Cash 1x'}</Badge>
           </h3>
           <p className="meta">
             {sourceName(pos.channel, state.terminals)} · {shortTime(pos.filled_at ?? pos.created_at)}
+            {live && ' · real Kraken order'}
           </p>
         </div>
         {filled ? (
@@ -61,9 +66,11 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
 
       <Facts
         rows={[
-          ['Entry', fmtPrice(pos.entry_price ?? pos.planned_entry)],
+          [filled ? 'Entry' : 'Limit price', fmtPrice(pos.entry_price ?? pos.planned_entry)],
           ['Now', fmtPrice(pos.current_price)],
           ['Size', pos.notional ? fmtUsd(pos.notional) : 'Not filled'],
+          ['Margin', pos.margin ? fmtUsd(pos.margin) : '—'],
+          ['Leverage', lev > 1 ? `${lev}x` : 'Cash 1x'],
           ['Lost if stopped', fmtUsd(pos.risk_amount)],
         ]}
       />
@@ -73,7 +80,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
           <li key={i} className={t.hitAt ? 'hit' : ''}>
             <span>Target {i + 1}</span>
             <b className="num">{fmtPrice(t.price)}</b>
-            <span className="num">{t.hitAt ? `Sold ${t.allocation}%, ${shortTime(t.hitAt)}` : `Sell ${t.allocation}%`}</span>
+            <span className="num">{t.hitAt ? `${short ? 'Bought back' : 'Sold'} ${t.allocation}%, ${shortTime(t.hitAt)}` : `${short ? 'Buy back' : 'Sell'} ${t.allocation}%`}</span>
           </li>
         ))}
       </ul>
@@ -132,7 +139,14 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
             </>
           )}
           {pos.status === 'pending' && (
-            <button className="btn" disabled={busy} onClick={() => onAct(`cancel-${pos.id}`, `/api/positions/${pos.id}/cancel`, {}, `${pos.pair} order cancelled`)}>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                if (live && !window.confirm(`Cancel this real Kraken limit order for ${pos.pair}?`)) return;
+                void onAct(`cancel-${pos.id}`, `/api/positions/${pos.id}/cancel`, {}, `${pos.pair} order cancelled`);
+              }}
+            >
               Cancel order
             </button>
           )}

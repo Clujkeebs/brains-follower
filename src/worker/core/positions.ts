@@ -10,6 +10,7 @@ import { ActionError, PENDING_TTL_MS } from './common';
 import { followSignal } from './follow';
 import { processLiveExitQueue, queueLiveExit } from './live';
 import { rescuePendingEntry } from './rescue';
+import { cancelPendingManual, checkManualPending } from './trade';
 
 /** With no dashboard open, an unchanged trade is saved at most this often. Each check still evaluates every candle. */
 export const QUIET_SAVE_MS = 5 * 60_000;
@@ -65,6 +66,15 @@ async function refForPosition(env: Env, pos: PositionRow, ctx: PriceContext): Pr
 }
 
 async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: number, settings: Settings): Promise<void> {
+  const ref = await refForPosition(env, pos, ctx);
+  if (!ref) return;
+  // A limit order placed by hand on the desk: fill when the price crosses it (paper) or when
+  // Kraken reports the fill (live). It is cancelled after 24 hours (on Kraken too).
+  if (pos.signal_id === null) {
+    await checkManualPending(env, pos, ref, ctx, now, settings);
+    return;
+  }
+  // Old pending rows from when signal entries could be limit orders: the AI fill rescue decides.
   const nowIso = new Date(now).toISOString();
   const created = Date.parse(pos.created_at);
   if (Number.isFinite(created) && now - created > PENDING_TTL_MS) {
@@ -77,10 +87,6 @@ async function checkPending(env: Env, pos: PositionRow, ctx: PriceContext, now: 
     }
     return;
   }
-  const ref = await refForPosition(env, pos, ctx);
-  if (!ref) return;
-  // New entries are always market orders, so a pending position is an old limit order or an order
-  // the AI fill rescue kept waiting. The AI decides: fill at market now, wait, or cancel.
   await rescuePendingEntry(env, settings, pos, ref, ctx, now);
 }
 
@@ -186,8 +192,10 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
     )
     .run();
   if (pos.mode === 'live') {
-    // The desk owns the exits on a cash account: sell the tracked quantity on Kraken at market.
-    // The adapter caps every sell at the free balance, so other coins in the account are never sold.
+    // The desk owns the exits: a market order on the opposite side for the tracked quantity.
+    // 1x long: SELL capped at the free coin balance, so other coins in the account are never sold.
+    // Above 1x (or a short): the tracked quantity at the position's leverage; Kraken nets the
+    // opposite order against the margin position (FIFO).
     for (const x of r.exits) {
       await queueLiveExit(env, {
         posId: pos.id,
@@ -199,6 +207,8 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
         lotDecimals: ref.lotDecimals,
         reason: x.reason,
         at: nowIso,
+        side: pos.direction === 'short' ? 'BUY' : 'SELL',
+        leverage: Math.max(1, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)),
       });
     }
   }
@@ -236,15 +246,17 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
     if (!ex) throw new ActionError('Kraken API keys are missing');
     const liveRef = await refForPosition(env, pos, ctx);
     if (!liveRef) throw new ActionError('No Kraken market is known for this position');
-    const sellQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
-    const r = await ex.closePosition({ symbol: liveRef.symbol, base: liveRef.base, baseAsset: liveRef.baseAsset, qty: sellQty, side: 'SELL', lotDecimals: liveRef.lotDecimals });
+    const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
+    const side: 'BUY' | 'SELL' = pos.direction === 'short' ? 'BUY' : 'SELL';
+    const leverage = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
+    const r = await ex.closePosition({ symbol: liveRef.symbol, base: liveRef.base, baseAsset: liveRef.baseAsset, qty: closeQty, side, lotDecimals: liveRef.lotDecimals, leverage });
     await addLiveLog(
       env,
       `manual close ${pos.pair}`,
       r.ok,
-      r.ok ? `Kraken market SELL sent for ${pct}% of position #${pos.id}. Order ${r.data?.orderId || '(no id)'}` : r.error || 'failed',
+      r.ok ? `Kraken market ${side} sent for ${pct}% of position #${pos.id}${leverage > 1 ? ` at ${leverage}x` : ''}. Order ${r.data?.orderId || '(no id)'}` : r.error || 'failed',
     );
-    if (!r.ok) throw new ActionError(`Kraken sell failed: ${r.error}`, 502);
+    if (!r.ok) throw new ActionError(`Kraken ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
   }
   const ref = await refForPosition(env, pos, ctx);
   const price = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
@@ -330,6 +342,11 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
 export async function cancelPositionManual(env: Env, id: number): Promise<PositionRow> {
   const pos = await getPosition(env, id);
   if (pos.status !== 'pending') throw new ActionError('Only pending orders can be cancelled');
+  // A limit order placed by hand: a live order is cancelled on Kraken first (cancelPendingManual).
+  if (pos.signal_id === null) {
+    await cancelPendingManual(env, pos);
+    return getPosition(env, id);
+  }
   const now = new Date().toISOString();
   await env.DB.prepare(`UPDATE positions SET status = 'cancelled', closed_at = ?, close_reason = 'cancelled_manual', updated_at = ? WHERE id = ?`).bind(now, now, pos.id).run();
   await addEvent(env, pos.id, 'cancelled', { ts: now, message: 'Pending order cancelled manually.' });

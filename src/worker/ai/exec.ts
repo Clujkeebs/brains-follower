@@ -1,7 +1,8 @@
 // AI trade call prompt + reply parser.
 // The AI executes the call: pass 1 locks a call (execute or skip); pass 2 re-checks that call
-// with fresh market facts. The worker applies the final call and keeps every Kraken cash-account
-// rule (buys only, long only, max 1x, no borrowing, market entry, fixed stop and take profits).
+// with fresh market facts. The worker applies the final call and keeps the desk rules (long or
+// short, the maximum Kraken spot-margin leverage up to the desk limit, market entry, fixed
+// direction, stop and take profits).
 
 export type TradeCall = 'execute' | 'skip';
 
@@ -29,11 +30,15 @@ export interface ExecBrief {
   pair: string;
   symbol: string;
   mode: 'paper' | 'live';
+  /** Trade direction from the signal. */
+  direction?: 'long' | 'short';
+  /** Leverage the desk will use (the most Kraken allows for the pair, up to the desk limit). */
+  leverage?: number;
   signalEntryType: string | null;
   signalEntry: number | null;
   /** Fixed stop loss of the order. */
   stopLoss: number;
-  /** Fixed take profits of the order, nearest first (targets at or below the market entry are already dropped). */
+  /** Fixed take profits of the order, nearest first (targets on the wrong side of the market entry are already dropped). */
   takeProfits: number[];
   droppedTakeProfits: number;
   /** Distance from the market entry price to the stop loss, in percent. */
@@ -73,13 +78,16 @@ function signed(n: number | null, suffix = '%'): string {
 }
 
 function factsLines(b: ExecBrief): string[] {
+  const dir = b.direction ?? 'long';
+  const lev = Math.max(1, Math.floor(Number(b.leverage ?? 1) || 1));
+  const margin = b.orderNotional / lev;
   const lines = [
-    `Pair: ${b.pair} (${b.symbol}) · Mode: ${b.mode === 'live' ? 'LIVE (real Kraken cash)' : 'PAPER (simulated with paper cash)'}`,
+    `Pair: ${b.pair} (${b.symbol}) · Direction: ${dir === 'short' ? 'SHORT (sell to open, profit when price falls)' : 'LONG (buy, profit when price rises)'} · Mode: ${b.mode === 'live' ? 'LIVE (real Kraken order)' : 'PAPER (simulated with paper cash)'}`,
     `Signal entry type: ${b.signalEntryType ?? 'unknown'}${b.signalEntry !== null ? ` (signal limit price ${b.signalEntry})` : ''} → filled at MARKET at the current price ${b.market ? fmt(b.market.price, 8) : 'unknown'}`,
-    `Stop loss (fixed): ${b.stopLoss} · Stop distance from entry: ${fmt(b.stopPct)}%`,
-    `Take profits (fixed, nearest first): ${b.takeProfits.length > 0 ? b.takeProfits.join(', ') : 'none'}${b.droppedTakeProfits > 0 ? ` (${b.droppedTakeProfits} target(s) at or below the market price were dropped)` : ''}`,
+    `Stop loss (fixed): ${b.stopLoss} · Stop distance from entry: ${fmt(b.stopPct)}%${dir === 'short' ? ' above entry' : ' below entry'}`,
+    `Take profits (fixed, nearest first): ${b.takeProfits.length > 0 ? b.takeProfits.join(', ') : 'none'}${b.droppedTakeProfits > 0 ? ` (${b.droppedTakeProfits} target(s) on the wrong side of the market price were dropped)` : ''}`,
     `First target distance from entry: ${fmt(b.firstTargetPct)}% · Reward:risk to first target: ${b.rewardRisk !== null ? fmt(b.rewardRisk) : 'n/a'}`,
-    `Order: market buy with ${fmt(b.orderNotional)} ${b.mode === 'live' ? 'quote cash' : 'USD'} (${b.positionSizePct}% of ${fmt(b.freeCash)} free cash, fee ${b.feePct}% per side), max leverage 1x, no borrowing`,
+    `Order: market ${dir === 'short' ? 'sell to open a short' : 'buy to open a long'} with ${fmt(b.orderNotional)} ${b.mode === 'live' ? 'quote notional' : 'USD notional'} (${b.positionSizePct}% of ${fmt(b.freeCash)} free cash, fee ${b.feePct}% per side) at ${lev}x leverage (Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken)`,
   ];
   if (b.openPositions.length === 0) {
     lines.push('Open positions now: none');
@@ -112,9 +120,9 @@ function factsLines(b: ExecBrief): string[] {
 
 const HARD_RULES = [
   'Hard rules (the desk enforces them; never suggest anything else):',
-  '- LONG entries only, paid with free cash. Max leverage 1x: no margin, no borrowing, no shorting.',
-  '- Every entry is a market order at the current Kraken price. A limit or range entry in the post is filled at market now.',
-  '- The stop loss and the take profits below are fixed. Never suggest changing them. Do not ask to wait: the desk cannot place limit orders.',
+  '- LONG and SHORT trades are both supported. The direction is fixed by the signal. The desk uses the most leverage Kraken allows for this pair (spot margin), up to the desk limit, and the stop is placed so it is hit before liquidation. Never suggest another leverage or direction.',
+  '- Every entry of a followed signal is a market order at the current Kraken price. A limit or range entry in the post is filled at market now.',
+  '- The stop loss and the take profits below are fixed. Never suggest changing them. Do not ask to wait: the call is execute now or skip.',
 ];
 
 const JSON_SHAPE = 'Return ONLY one JSON object (no markdown, no prose, no code fences):';
@@ -133,7 +141,7 @@ function ownerRulesLines(b: ExecBrief): string[] {
 /** Pass 1 prompt: lock in execute or skip. */
 export function buildExecPrompt(b: ExecBrief): string {
   return [
-    'You are the trader of an automated crypto signal desk on a Kraken spot cash account. You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it.',
+    'You are the trader of an automated crypto signal desk on a Kraken spot account (cash or spot margin). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.',
     '',
     ...HARD_RULES,
     '',

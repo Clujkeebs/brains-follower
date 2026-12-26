@@ -1,14 +1,15 @@
-// Default bot settings. These are the sensible defaults for a Kraken spot cash account.
+// Default bot settings. These are the defaults for a Kraken account with spot margin.
 //
-// Change them in the dashboard (Settings → Bot settings); saved values live in the
+// Change them in the dashboard (Settings → Trading); saved values live in the
 // database and win over these defaults. The environment variables listed in the README
 // (POLL_INTERVAL_SEC, CHANNEL, EXCHANGE, ...) can override a default before anything is
 // saved from the dashboard.
 //
-// Owner rules baked into the defaults:
-//  - Cash only: position size 100% = every clean LONG uses all free cash.
-//  - Max leverage 1x: a Kraken spot cash account cannot borrow (1x = the whole cash).
-//  - Paper mode by default: live mode needs Kraken keys and a manual confirm.
+// Rules baked into the defaults:
+//  - Max leverage: every trade uses the most Kraken allows for that coin, up to 20x
+//    (spot margin). A coin without margin uses 1x. Short trades need margin (2x or more).
+//  - Position size 100% = the margin used per trade is the whole free cash.
+//  - Paper mode by default: live mode needs exchange keys, a trade-only confirm and a manual opt-in.
 
 export const DEFAULT_BOT_SETTINGS = {
   /** 'paper' = simulated account (default). 'live' = real Kraken cash orders (opt-in). */
@@ -21,8 +22,8 @@ export const DEFAULT_BOT_SETTINGS = {
   position_size_pct: 100,
   /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */
   risk_cap_pct: 100,
-  /** Max leverage. Fixed at 1 for a Kraken cash account (no borrowing, no margin). */
-  max_leverage: 1,
+  /** Upper limit for leverage (1-20). Each trade uses the most Kraken allows for the coin, up to this. */
+  max_leverage: 20,
   /** Take-profit split weights, nearest first. The last target takes the rest. */
   tp_weights: [50, 30] as number[],
   /** Paper account size in USD (mirrors a small ~$50 Kraken cash account). */
@@ -47,7 +48,7 @@ export const SETTING_LIMITS = {
   risk_cap_pct: { min: 0.1, max: 100 },
   starting_equity: { min: 10, max: 100_000_000 },
   fee_pct: { min: 0, max: 1 },
-  max_leverage: 1,
+  max_leverage: { min: 1, max: 20 },
   tp_weights: { minCount: 1, maxCount: 4, maxEach: 99, maxSum: 99 },
   min_ai_confidence_pct: { min: 0, max: 100 },
   min_reward_risk: { min: 0, max: 100 },

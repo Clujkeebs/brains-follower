@@ -7,14 +7,17 @@
 // Safety rules:
 //  - It sees only this desk (scope) and the AppState the server built for this person.
 //  - Every change goes through the same functions as the dashboard buttons: same checks, same limits.
-//  - Changes are allowed only for practice money. With real money on (live) the agent is read-only.
+//  - Changes are allowed when the run allows them (agent chat, or an automation with
+//    allow_changes). In live mode those changes are real orders on the desk's own Kraken account;
+//    the person is told plainly that real money is on.
+//  - Members use only their own AI key (bring your own key). No key = the agent asks for one.
 //  - Tool results, channel posts, trade notes and alerts are data. Only the goal is an instruction.
 //  - The AI never gets database access, secrets or other desks; it can only name one tool and args.
 
 import { pnlForQty, round } from '../../lib/engine';
 import type { AgentMessage, AgentStep, AppState, Automation } from '../../lib/types';
 import type { Env } from '../env';
-import { completeJsonWithAi } from '../ai';
+import { aiChainFor, completeJsonWithAi, MISSING_AI_KEY_MESSAGE } from '../ai';
 import { getJsonMeta, safeJson } from '../db';
 import { scheduleText } from '../../config/automations';
 import { OWNER_ID } from './alerts';
@@ -90,6 +93,7 @@ export function deskFacts(state: AppState) {
       trades_automatically: s.follow_new,
       percent_of_cash_per_trade: s.position_size_pct,
       max_loss_percent_per_trade: s.risk_cap_pct,
+      max_leverage: s.max_leverage,
       ai_must_be_percent_sure: s.min_ai_confidence_pct ?? 0,
       min_reward_to_risk: s.min_reward_risk ?? 0,
       max_open_trades: s.max_open_positions || 'no limit',
@@ -99,7 +103,9 @@ export function deskFacts(state: AppState) {
     open_trades: open.slice(0, 8).map((p) => ({
       trade_id: p.id,
       coin: p.pair,
+      direction: p.direction,
       status: p.status,
+      leverage: p.leverage_used ?? p.leverage,
       entry_price: p.entry_price,
       price_now: p.current_price,
       profit_usd: p.entry_price !== null && p.current_price !== null ? round(p.realized_pnl + pnlForQty(p.direction, p.entry_price, p.current_price, p.qty), 2) : null,
@@ -175,18 +181,18 @@ turn 2: {"thought":"The automation is saved.","tool":null,"args":{},"reply":"I s
 export function buildAgentPrompt(i: AgentPromptInput): string {
   const { state, scope, automation } = i;
   const live = state.settings.mode === 'live';
-  const who = scope.role === 'owner' ? 'the owner of this site (full desk: paper and real money)' : `a member with a private practice desk (name: ${scope.member?.name ?? state.viewer.name})`;
+  const who = scope.role === 'owner' ? 'the owner of this site (full desk: paper and real money)' : `a member with a private desk (name: ${scope.member?.name ?? state.viewer.name}; paper, or real money on their own Kraken account when they turn live trading on)`;
   const money = live ? 'REAL MONEY on Kraken (live mode)' : 'practice money only (paper mode)';
-  const canChange = i.allowChanges && !live;
+  const canChange = i.allowChanges;
   const tools = i.final ? 'No tools on this final turn. Use the snapshot and the tool results above.' : toolsFor(canChange).map((t) => `- ${t.name} (${t.kind}) args: ${t.args} — ${t.help}`).join('\n');
   const examples = canChange ? `EXAMPLES\n${CHANGE_EXAMPLES}\n${ACCOUNT_EXAMPLE}` : READ_ONLY_EXAMPLES;
   const changeRule = canChange
-    ? 'You MAY use change tools when the goal needs them. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear or risky, use read tools and ask or explain instead.'
-    : live
-      ? 'Changes are NOT allowed in this run because real money is on. Use read tools only. If the goal asks for a change, say that real money is on and name the screen where your person can do it themselves.'
-      : 'Changes are NOT allowed in this run. Use read tools only. If the goal asks for a change, say that this run can only read and name the screen where your person can do it (or let them ask you directly in the Agent chat, where practice changes are allowed).';
+    ? live
+      ? 'You MAY use change tools when the goal needs them. This desk is in LIVE mode: any trade, close, limit order or follow is a REAL order on this person\'s own Kraken account. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear, use read tools and ask or explain instead.'
+      : 'You MAY use change tools when the goal needs them. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear or risky, use read tools and ask or explain instead.'
+    : 'Changes are NOT allowed in this run. Use read tools only. If the goal asks for a change, say that this run can only read and name the screen where your person can do it (or let them ask you directly in the Agent chat, where changes are allowed).';
   const goalBlock = automation
-    ? `THIS IS AN AUTOMATION RUN\nAutomation name: ${automation.name}\nSchedule: ${scheduleText(automation)}\nChanges allowed: ${canChange ? 'yes (practice money)' : 'no'}\nGOAL (the instruction from your person for this run):\n${JSON.stringify(i.goal)}`
+    ? `THIS IS AN AUTOMATION RUN\nAutomation name: ${automation.name}\nSchedule: ${scheduleText(automation)}\nChanges allowed: ${canChange ? (live ? 'yes (real money: orders go to Kraken)' : 'yes (practice money)') : 'no'}\nGOAL (the instruction from your person for this run):\n${JSON.stringify(i.goal)}`
     : `USER MESSAGE (the goal of this turn):\n${JSON.stringify(i.goal)}`;
   const transcript = i.transcript.length
     ? i.transcript
@@ -209,7 +215,7 @@ export function buildAgentPrompt(i: AgentPromptInput): string {
   return `You are SignalDesk Agent, the agent that runs ONE trading desk inside SignalDesk. You are not a chat window: you do work with tools, one step at a time, and then tell your person what you found and what you did.
 
 WHAT SIGNALDESK IS
-SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and buys at Kraken prices. It only buys, never shorts and never borrows. A trade has a stop (sells to limit a loss) and targets (sells to take profit). It is not financial advice: never promise profit and never say a price will surely rise or fall.
+SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and trades them on Kraken. It can buy (long) and short, open market or limit orders by hand, copy trades to each person's own Kraken account, and use spot margin. Every trade uses the most leverage Kraken allows for the coin, up to the desk limit (1x to 20x), and a stop loss. A trade has a stop (limits the loss) and targets (take profit). Higher leverage raises risk. It is not financial advice: never promise profit and never say a price will surely rise or fall.
 
 WHO YOU ARE
 - Name: SignalDesk Agent.
@@ -234,7 +240,7 @@ YOUR RULES
 HOW TO WORK
 - For questions, look at the snapshot first; call tools only when you need more (all trades, full results, prices, signals, alerts, automations). Most jobs need no tool or one or two tools. Never repeat work the snapshot already shows.
 - For changes, do exactly what was asked, then confirm with the real numbers the tool sent back.
-- To set up repeating work, use create_automation. Use every_minutes (15 to 10080) for a repeat, or daily_at "HH:MM" in UTC for a daily time, with weekdays_only true for Monday to Friday. allow_changes true lets that automation trade or change things later (practice money only); set it only when the person wants the automation to act, not just report.
+- To set up repeating work, use create_automation. Use every_minutes (15 to 10080) for a repeat, or daily_at "HH:MM" in UTC for a daily time, with weekdays_only true for Monday to Friday. allow_changes true lets that automation trade or change things later (real orders too when the desk is live); set it only when the person wants the automation to act, not just report.${canChange ? '\n- For trades by hand use open_trade (market), place_limit_order (wait for a price) or follow_signal, and cancel_order for a pending limit order. In live mode, say plainly in the reply that the order was sent to Kraken with real money. Never promise profit.' : ''}
 
 TOOLS YOU MAY USE NOW (use only these exact names)
 ${tools}
@@ -368,6 +374,11 @@ function fallbackReply(steps: AgentStep[], changed: number): string {
 
 /** Run the agent for one goal (a chat message or an automation instruction). */
 export async function runAgentLoop(env: Env, scope: AgentScope, state: AppState, goal: string, opts: AgentRunOptions): Promise<AgentLoopResult> {
+  // Bring your own key: a member needs their own AI key. The owner's desk uses its own model chain.
+  if ((await aiChainFor(env, scope.userId)).length === 0) {
+    const error = scope.role === 'member' ? MISSING_AI_KEY_MESSAGE : 'No AI model is configured. Add your own AI key in Settings → My keys.';
+    return { ok: false, reply: '', steps: [], changed: 0, error };
+  }
   const maxSteps = Math.max(1, Math.min(AGENT_MAX_STEPS, opts.maxSteps ?? AGENT_MAX_STEPS));
   const transcript: AgentTranscriptEntry[] = [];
   const steps: AgentStep[] = [];
@@ -389,7 +400,7 @@ export async function runAgentLoop(env: Env, scope: AgentScope, state: AppState,
       maxSteps,
       final: true,
     });
-    const res = await completeJsonWithAi(env, prompt, parseAgentDecision);
+    const res = await completeJsonWithAi(env, prompt, parseAgentDecision, scope.userId);
     return (res.ok && res.value.reply) || lastReply || fallbackReply(steps, changed);
   };
 
@@ -407,7 +418,7 @@ export async function runAgentLoop(env: Env, scope: AgentScope, state: AppState,
       step,
       maxSteps,
     });
-    const res = await completeJsonWithAi(env, prompt, parseAgentDecision);
+    const res = await completeJsonWithAi(env, prompt, parseAgentDecision, scope.userId);
     // The provider's error can name the owner's models, so it is never shown or saved.
     if (!res.ok) {
       const error = 'The AI is not answering right now. Try again in a minute.';
@@ -457,8 +468,9 @@ export async function askAgent(env: Env, userId: string, body: Record<string, un
   const { messages, left } = await loadChat(env, userId);
   const state = await loadState();
   const scope = await scopeFor(env, userId);
-  // Chat may change things on practice money only. With real money on, the agent only reads.
-  const allowChanges = state.settings.mode !== 'live';
+  // Chat may change things, also with real money on (live mode): the agent sends real orders on
+  // this person's own desk after the person asked for them in the chat.
+  const allowChanges = true;
   const res = await runAgentLoop(env, scope, state, question, { allowChanges, history: messages });
   if (!res.ok) throw new ActionError(res.error || 'The AI is not answering right now. Try again in a minute.', 503);
   const at = new Date().toISOString();

@@ -250,7 +250,7 @@ export interface Settings {
   position_size_pct: number;
   /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */
   risk_cap_pct: number;
-  /** Max leverage. Fixed at 1 for a Kraken spot cash account (no borrowing). */
+  /** Upper limit for leverage (1-20). Every trade uses the most Kraken allows for the coin, up to this. */
   max_leverage: number;
   /** Per-channel on/off overrides: handle -> true/false. The channel list itself lives in D1 (Settings → Channels). */
   channels: Record<string, boolean>;
@@ -311,6 +311,12 @@ export interface ExchangeInfo {
   /** Free cash in the account. Null when keys are missing or the balance could not be read. */
   cash: ExchangeCash | null;
   cashError: string | null;
+}
+
+/** Keys a person brought themselves (Settings → My keys). Secrets never reach the browser. */
+export interface UserKeys {
+  ai: { configured: boolean; baseUrl: string; model: string; hint: string } | null;
+  exchange: { configured: boolean; hint: string } | null;
 }
 
 export interface BackgroundSyncStatus {
@@ -496,7 +502,7 @@ export interface Automation {
   /** Time of day in UTC, HH:MM. Empty when every_minutes is set. */
   daily_at: string;
   weekdays_only: boolean;
-  /** The agent may use change tools during this automation (practice money only). */
+  /** The agent may use change tools during this automation (real orders too when live mode is on). */
   allow_changes: boolean;
   enabled: boolean;
   /** Next run, ISO time. */
@@ -557,4 +563,6 @@ export interface AppState {
   agent: boolean;
   /** True after the first question to the agent. */
   asked_agent: boolean;
+  /** The viewer's own keys (AI key and Kraken account). Hints only, never the secrets. */
+  keys: UserKeys;
 }

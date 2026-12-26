@@ -1,6 +1,6 @@
 {
   "name": "signaldeck",
-  "description": "SignalDesk: open-core, self-hosted Telegram signal desk with an AI trader. Any public channel, any AI model (hosted or local), configurable desk rules, paper by default, Kraken cash account live mode.",
+  "description": "SignalDesk: open-core, self-hosted Telegram signal desk with an AI trader. Any public channel, any AI model (hosted or local), configurable desk rules, paper by default, Kraken live mode with max leverage, limit orders, copy trading and own keys.",
   "license": "MIT",
   "version": "2.0.0",
   "type": "module",

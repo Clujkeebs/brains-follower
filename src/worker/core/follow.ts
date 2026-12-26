@@ -15,13 +15,18 @@
 // (status ai_skipped); the custom rules text goes into both AI prompts.
 // If a live market buy fails, the AI fill rescue (core/rescue.ts) decides: retry or cancel.
 //
-// Kraken cash account rules (owner rules):
-//  - Buys only: short signals are skipped.
-//  - Cash only: max leverage is 1x (the account cannot borrow). Default position size is 100%
-//    of free cash, so every clean LONG uses all free cash minus the fee.
-//  - The AI never changes the stop loss, the take profits or the size.
+// Leverage and direction rules:
+//  - Every trade uses the most leverage it can: the pair's Kraken spot-margin maximum (AssetPairs
+//    leverage_buy / leverage_sell), capped by Settings → Trading → max leverage (default 20x) and
+//    by the stop distance, so the stop loss is hit before the approximate liquidation price.
+//  - Long and short are both followed when Kraken offers margin on the pair. A pair without
+//    margin trades at 1x (cash) and short signals on it are skipped (skipped_spot_short).
+//  - Leverage only changes the margin that is tied up: the notional (qty × price) is the same as
+//    at 1x, so the fee, stop and targets stay where the signal put them. Default position size is
+//    100% of free cash, so every clean trade uses all free cash as margin minus the fee.
+//  - The AI never changes the stop loss, the take profits, the direction or the size.
 
-import { allocateTakeProfits, round, sizePosition } from '../../lib/engine';
+import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import type { Direction, PositionRow, Settings, SignalRow, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, mapPosition } from '../db';
@@ -64,11 +69,6 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const pair = sig.pair as string;
   const direction = sig.direction as Direction;
   const stopLoss = sig.stop_loss as number;
-  // Kraken cash account rule: only buys. A cash account cannot borrow coins to open a short.
-  if (direction !== 'long') {
-    await setStatus('skipped_spot_short', 'Kraken cash account can only buy. Short signals are not followed.');
-    return;
-  }
   const mode = settings.mode;
   let liveCash: { quote: QuoteCurrency; amount: number } | null = null;
   if (mode === 'live') {
@@ -111,6 +111,15 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   }
   let price: number = firstPrice;
 
+  // Max leverage for this trade: the most Kraken allows for this pair and side, capped by the
+  // owner's setting and by the stop distance. Shorts need spot margin (at least 2x).
+  const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
+  if (direction !== 'long' && pairMax < 2) {
+    await setStatus('skipped_spot_short', `Kraken spot margin is not available for ${pair} on the short side. Short signals need a margin-enabled pair.`);
+    return;
+  }
+  let leverage = maxLeverageForStop(pairMax, settings.max_leverage, price, stopLoss);
+
   // Every entry is a market order at the current Kraken price: limit and range signals fill now too.
   const cash = mode === 'live' && liveCash ? liveCash.amount : await paperCash(env, settings);
   if (!(cash > 0)) {
@@ -128,6 +137,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     feePct: settings.fee_pct,
     positionSizePct: settings.position_size_pct,
     riskCapPct: settings.risk_cap_pct,
+    leverage,
   });
   if (!size.ok) {
     await setStatus('skipped_invalid', size.reason || 'Sizing failed');
@@ -145,9 +155,11 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   let validTpPrices = sig.take_profits.filter((tp) => (direction === 'long' ? tp > price : tp < price));
   let dropped = sig.take_profits.length - validTpPrices.length;
   if (validTpPrices.length === 0) {
-    await setStatus('skipped_invalid', 'All take profits are at or below the market entry');
+    await setStatus('skipped_invalid', direction === 'long' ? 'All take profits are at or below the market entry' : 'All take profits are at or above the market entry');
     return;
   }
+  const rrOf = (entry: number, stop: number, target: number): number =>
+    direction === 'long' ? (entry > stop ? (target - entry) / (entry - stop) : 0) : stop > entry ? (entry - target) / (stop - entry) : 0;
 
   const now = new Date().toISOString();
 
@@ -178,7 +190,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     }
     if (minRr > 0) {
       const firstTp = validTpPrices[0];
-      const rr = price > stopLoss ? (firstTp - price) / (price - stopLoss) : 0;
+      const rr = rrOf(price, stopLoss, firstTp);
       if (!(rr >= minRr)) {
         await setStatus('skipped_invalid', `Owner rule: reward:risk ${round(rr, 2)} to the first target is below the minimum ${minRr}. No trade was taken.`);
         return;
@@ -212,6 +224,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       freeCash: cash,
       notional: size.notional,
       qty: size.qty,
+      leverage,
       openPositions,
       ownerRules: customRules,
     });
@@ -234,18 +247,20 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       await setStatus('skipped_invalid', 'AI call EXECUTE, but the fresh price for the re-check was missing. No trade was taken.');
       return;
     }
-    if (!(stopLoss < execPrice)) {
+    const stopOk = direction === 'long' ? stopLoss < execPrice : stopLoss > execPrice;
+    if (!stopOk) {
       await setStatus(
         'skipped_invalid',
-        `AI call EXECUTE, but the price moved to ${execPrice} during the call and the stop loss ${stopLoss} is no longer below the market entry. No trade was taken.`,
+        `AI call EXECUTE, but the price moved to ${execPrice} during the call and the stop loss ${stopLoss} is no longer ${direction === 'long' ? 'below' : 'above'} the market entry. No trade was taken.`,
       );
       return;
     }
-    const movedTps = sig.take_profits.filter((tp) => tp > execPrice);
+    const movedTps = sig.take_profits.filter((tp) => (direction === 'long' ? tp > execPrice : tp < execPrice));
     if (movedTps.length === 0) {
-      await setStatus('skipped_invalid', `AI call EXECUTE, but the price moved to ${execPrice} during the call and no take profit is above it. No trade was taken.`);
+      await setStatus('skipped_invalid', `AI call EXECUTE, but the price moved to ${execPrice} during the call and no take profit is ${direction === 'long' ? 'above' : 'below'} it. No trade was taken.`);
       return;
     }
+    const execLeverage = maxLeverageForStop(pairMax, settings.max_leverage, execPrice, stopLoss);
     const execSize = sizePosition({
       cash,
       entryPrice: execPrice,
@@ -254,6 +269,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       feePct: settings.fee_pct,
       positionSizePct: settings.position_size_pct,
       riskCapPct: settings.risk_cap_pct,
+      leverage: execLeverage,
     });
     if (!execSize.ok) {
       await setStatus('skipped_invalid', `AI call EXECUTE, but sizing failed at the new price ${execPrice}: ${execSize.reason || 'sizing failed'}. No trade was taken.`);
@@ -265,7 +281,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     }
     // The owner's reward:risk rule is checked again at the price the trade will really pay.
     if (minRr > 0) {
-      const movedRr = execPrice > stopLoss ? (movedTps[0] - execPrice) / (execPrice - stopLoss) : 0;
+      const movedRr = rrOf(execPrice, stopLoss, movedTps[0]);
       if (!(movedRr >= minRr)) {
         await setStatus('skipped_invalid', `Owner rule: reward:risk ${round(movedRr, 2)} at the new price ${execPrice} is below the minimum ${minRr}. No trade was taken.`);
         return;
@@ -273,6 +289,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     }
     price = execPrice;
     size = execSize;
+    leverage = execLeverage;
     validTpPrices = movedTps;
     dropped = sig.take_profits.length - movedTps.length;
   }
@@ -280,6 +297,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const noteParts: string[] = [];
   if (dropped > 0) noteParts.push(`${dropped} take profit(s) at or below the market entry were dropped`);
   if (sig.entry_type && sig.entry_type !== 'market') noteParts.push(`Signal gave a ${sig.entry_type} entry; filled as a market order`);
+  if (leverage > 1) noteParts.push(`${leverage > 1 ? `${leverage}x leverage` : '1x cash'} (${direction === 'long' ? 'long' : 'short'})${size.liquidationPrice ? `, approximate liquidation ${round(size.liquidationPrice, 6)}` : ''}`);
   if (call) noteParts.push(aiCallShort(call));
 
   const allocations = allocateTakeProfits(validTpPrices.length, settings.tp_weights);
@@ -307,7 +325,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       stopLoss,
       stopLoss,
       JSON.stringify(tps),
-      1,
+      leverage,
       size.leverageUsed,
       size.qty,
       size.qty,
@@ -327,8 +345,9 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     )
     .run();
   const posId = Number(res.meta?.last_row_id ?? 0);
-  const cashLabel = settings.position_size_pct >= 100 ? 'all free cash' : `${settings.position_size_pct}% of free cash`;
+  const cashLabel = settings.position_size_pct >= 100 ? (leverage > 1 ? 'all free cash as margin' : 'all free cash') : `${settings.position_size_pct}% of free cash${leverage > 1 ? ' as margin' : ''}`;
   const riskNote = settings.risk_cap_pct < 100 ? `, risk cap ${settings.risk_cap_pct}%` : '';
+  const levNote = leverage > 1 ? `${leverage}x max leverage` : 'max leverage 1x, cash only';
   const callLine =
     call && call.lock && call.recheck
       ? ` Trader AI: ${call.final === 'execute' ? 'EXECUTE' : 'SKIP'}${call.reversed ? ` (re-check reversed the locked ${call.lock.call})` : `, re-check confirmed (${Math.round(call.recheck.confidence * 100)}%)`}.`
@@ -338,7 +357,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     price,
     qty: size.qty,
     pnl: realized,
-    message: `${manual ? 'Manually approved. ' : ''}Entered long ${pair} at market ${price} with ${round(size.notional, 2)} ${mode === 'live' ? ref.quote : 'USD'} (${cashLabel}${riskNote}, max leverage 1x, no borrowing).${callLine}`,
+    message: `${manual ? 'Manually approved. ' : ''}Entered ${direction} ${pair} at market ${price} with ${round(size.notional, 2)} ${mode === 'live' ? ref.quote : 'USD'} notional (${cashLabel}${riskNote}, ${levNote}).${callLine}`,
   });
   await setStatus('followed', `${mode === 'live' ? 'Live' : 'Paper'} position #${posId}`);
 

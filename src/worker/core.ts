@@ -4,17 +4,19 @@
 //   sync.ts       Telegram poll -> posts -> parse -> AI review -> AI trade call -> follow; background sync
 //   watch.ts      message watch: edits, deletes confirmed with Telegram, channel gaps
 //   exec.ts       AI trade call: lock in execute/skip, re-check with fresh market facts
-//   follow.ts     signal -> AI trade call -> position decision and sizing (Kraken cash rules)
-//   live.ts       opt-in live Kraken execution, sell queue, live enable/disable
+//   follow.ts     signal -> AI trade call -> position decision and sizing (max leverage, long/short)
+//   trade.ts      manual trades and limit orders (paper and live, owner and members)
+//   live.ts       opt-in live Kraken execution (cash and spot margin), exit queues, live enable/disable
+//   keys.ts       bring-your-own keys: encrypted AI keys and Kraken keys per person
 //   positions.ts  pending fills, stop/target checks, manual actions
 //   channels.ts   runtime channel store: add, remove and switch public Telegram channels
 //   terminals.ts  memecoin terminal connections: webhook intake, feed polling, status
 //   analytics.ts  privacy-friendly daily usage counters in D1
 //   backups.ts    private R2 database backups (manual + daily)
 //   people.ts     sign-up limits, joining, leaving, owner controls
-//   members.ts    private paper desks of people who signed up
+//   members.ts    member desks: paper by default, live copy trading with the member's own keys
 //   agent.ts      desk agent: prompt, JSON tool loop, chat with step traces
-//   agent-tools.ts  tools the agent may use (read + paper changes), scoped to one desk
+//   agent-tools.ts  tools the agent may use (read + changes, also live), scoped to one desk
 //   automations.ts  scheduled agent tasks: storage, checks, schedules
 //   agent-runner.ts runs due automations and manual runs from the background sync
 //   alerts.ts     price alerts
@@ -32,7 +34,26 @@ export type { WatchResult } from './core/watch';
 export { followSignal } from './core/follow';
 export { runEntryCall, saveAiCall, aiCallShort, aiCallSummary } from './core/exec';
 export type { EntryCallInput } from './core/exec';
-export { enableLive, disableLive, executeLiveEntry, processLiveExitQueue } from './core/live';
+export {
+  enableLive,
+  disableLive,
+  enableMemberLive,
+  disableMemberLive,
+  executeLiveEntry,
+  processLiveExitQueue,
+  processMemberLiveExits,
+  queueLiveExit,
+  liveQueueKey,
+  rejectLivePosition,
+  memberOpenLive,
+  memberExchange,
+  loadMemberKrakenCash,
+} from './core/live';
+export type { LiveExitItem } from './core/live';
+export { encryptSecret, decryptSecret, saveUserAiKey, removeUserAiKey, saveUserExchangeKeys, removeUserExchangeKeys, userKeysStatus, getUserAiSpec, getUserExchangeCreds, hasUserExchange, verifyKrakenKeys, AI_KEY_PROVIDERS } from './core/keys';
+export { openManualTrade, checkManualPending, cancelPendingManual, LIMIT_TTL_MS } from './core/trade';
+export type { ManualTradeResult } from './core/trade';
+export { aiChainFor, MISSING_AI_KEY_MESSAGE } from './ai';
 export {
   checkPositions,
   closePositionManual,
@@ -43,9 +64,9 @@ export {
   ignoreSignal,
 } from './core/positions';
 export { buildState, updateSettings, resetPaperAccount, setPaperBalance, parsePracticeBalance, runAiReviewForSignal, regionFlagActive } from './core/state';
-export { agentOn, signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, MEMBER_ACTIONS_PER_DAY } from './core/people';
+export { agentOn, signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, mapMember, MEMBER_ACTIONS_PER_DAY } from './core/people';
 export type { Member } from './core/people';
-export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberReset, setMemberBalance } from './core/members';
+export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberCancelOrder, memberReset, setMemberBalance } from './core/members';
 export { askAgent, loadChat, clearChat, runAgentLoop, AGENT_PER_DAY, AGENT_MEMBERS_PER_DAY, AGENT_MAX_STEPS } from './core/agent';
 export { AGENT_TOOL_SPECS, CHANGE_TOOL_NAMES } from './core/agent-tools';
 export { listAutomations, createAutomation, updateAutomation, deleteAutomation, listAgentRuns, AUTOMATION_RUNS_PER_DAY, AUTOMATION_MEMBER_RUNS_PER_DAY, MAX_AUTOMATIONS } from './core/automations';

@@ -19,6 +19,8 @@
 import type { AiProvider, AiReview, SignalRow } from '../lib/types';
 import type { Env } from './env';
 import { AI_MODELS, normalizeCustomModel, type AiModelConfig } from '../config/models';
+import { OWNER_ID } from './core/alerts';
+import { getUserAiSpec } from './core/keys';
 import { makePriceContext } from './prices';
 import { isAllowedTelegramImageUrl } from './telegram';
 import { loadCustomModels, modelIdFor, modelUsable, kiloModel } from './ai/models';
@@ -110,8 +112,9 @@ export async function reviewSignalPost(env: Env, sig: SignalRow, post: AiPostInp
 
   const errors: string[] = [];
   let firstMeta: AiReviewMeta | null = null;
+  const chain = await aiChainFor(env);
 
-  for (const spec of [...(await loadCustomModels(env)), ...AI_MODELS]) {
+  for (const spec of chain) {
     if (!modelUsable(env, spec)) continue;
     const model = modelIdFor(env, spec);
     if (!model) continue;
@@ -149,7 +152,22 @@ export interface AiTextResult {
   error: string;
 }
 
-const NO_MODEL_ERROR = 'No AI model is configured. Add a model in Settings → AI models, or add a key (for example GEMINI_API_KEY or OPENAI_API_KEY).';
+const NO_MODEL_ERROR = 'No AI model is configured. Add your own AI key in Settings → My keys, or add a key in the site secrets (for example GEMINI_API_KEY or OPENAI_API_KEY).';
+/** Shown to a member who has not brought their own AI key yet. */
+export const MISSING_AI_KEY_MESSAGE = 'Add your own AI key in Settings → My keys to use your agent.';
+
+/**
+ * Models one person may use. A member uses ONLY their own saved AI key (bring your own key).
+ * The owner's desk uses custom models from Settings → AI models plus the built-in list (env keys
+ * and the free fallback models).
+ */
+export async function aiChainFor(env: Env, userId?: string): Promise<AiModelConfig[]> {
+  if (userId && userId !== OWNER_ID) {
+    const own = await getUserAiSpec(env, userId).catch(() => null);
+    return own ? [own] : [];
+  }
+  return [...(await loadCustomModels(env)), ...AI_MODELS];
+}
 
 type ModelText = { ok: true; text: string; model?: string } | { ok: false; error: string };
 
@@ -168,19 +186,20 @@ async function completeWithModel(env: Env, spec: AiModelConfig, model: string, p
   }
 }
 
-/** Models in try order: custom models from the dashboard first, then the built-in list. */
-async function textModelChain(env: Env): Promise<AiModelConfig[]> {
-  return [...(await loadCustomModels(env)), ...AI_MODELS];
+/** Models in try order for one person: their own key for members, the desk list for the owner. */
+async function textModelChain(env: Env, userId?: string): Promise<AiModelConfig[]> {
+  return aiChainFor(env, userId);
 }
 
 /**
  * Plain text completion with the same model list as the reviewer (no images).
  * Used by the AI fill rescue. Never throws.
  */
-export async function completeWithAi(env: Env, prompt: string): Promise<AiTextResult> {
+export async function completeWithAi(env: Env, prompt: string, userId?: string): Promise<AiTextResult> {
   const errors: string[] = [];
   let first: { provider: AiProvider; model: string | null } | null = null;
-  for (const spec of await textModelChain(env)) {
+  const chain = await textModelChain(env, userId);
+  for (const spec of chain) {
     if (!modelUsable(env, spec)) continue;
     if (spec.visionOnly) continue;
     const model = modelIdFor(env, spec);
@@ -190,8 +209,9 @@ export async function completeWithAi(env: Env, prompt: string): Promise<AiTextRe
     if (res.ok) return { ok: true, text: res.text, provider: spec.provider, model: res.model ?? model, error: '' };
     errors.push(`${spec.name}: ${res.error}`);
   }
-  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : NO_MODEL_ERROR;
-  return { ok: false, text: '', provider: first?.provider ?? 'kilo', model: first?.model ?? null, error };
+  const noKey = userId && userId !== OWNER_ID;
+  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : chain.length === 0 && noKey ? MISSING_AI_KEY_MESSAGE : NO_MODEL_ERROR;
+  return { ok: false, text: '', provider: first?.provider ?? 'openai-compatible', model: first?.model ?? null, error };
 }
 
 export type AiJsonResult<T> =
@@ -203,10 +223,11 @@ export type AiJsonResult<T> =
  * counts as a failure, and the next usable model is tried. Never throws.
  * Used by the AI trade call (lock in + re-check) and the AI fill rescue.
  */
-export async function completeJsonWithAi<T>(env: Env, prompt: string, parse: (text: string) => T | null): Promise<AiJsonResult<T>> {
+export async function completeJsonWithAi<T>(env: Env, prompt: string, parse: (text: string) => T | null, userId?: string): Promise<AiJsonResult<T>> {
   const errors: string[] = [];
   let first: { provider: AiProvider; model: string | null } | null = null;
-  for (const spec of await textModelChain(env)) {
+  const chain = await textModelChain(env, userId);
+  for (const spec of chain) {
     if (!modelUsable(env, spec)) continue;
     if (spec.visionOnly) continue;
     const model = modelIdFor(env, spec);
@@ -224,6 +245,7 @@ export async function completeJsonWithAi<T>(env: Env, prompt: string, parse: (te
     }
     return { ok: true, value, provider: spec.provider, model: res.model ?? model, error: '' };
   }
-  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : NO_MODEL_ERROR;
-  return { ok: false, value: null, provider: first?.provider ?? 'kilo', model: first?.model ?? null, error };
+  const noKey = userId && userId !== OWNER_ID;
+  const error = errors.length > 0 ? errors.join(' | ').slice(0, 420) : chain.length === 0 && noKey ? MISSING_AI_KEY_MESSAGE : NO_MODEL_ERROR;
+  return { ok: false, value: null, provider: first?.provider ?? 'openai-compatible', model: first?.model ?? null, error };
 }

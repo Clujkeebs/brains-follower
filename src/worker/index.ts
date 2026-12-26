@@ -37,6 +37,7 @@ import {
   leaveDesk,
   loadMember,
   memberApply,
+  memberCancelOrder,
   memberClose,
   memberEdit,
   memberFollow,
@@ -46,6 +47,13 @@ import {
   signupStatus,
   updateMemberSettings,
   updatePeople,
+  disableMemberLive,
+  enableMemberLive,
+  openManualTrade,
+  removeUserAiKey,
+  removeUserExchangeKeys,
+  saveUserAiKey,
+  saveUserExchangeKeys,
   agentOn,
   askAgent,
   clearChat,
@@ -316,9 +324,10 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
   if (method !== 'POST') return json({ error: 'not_found' }, 404);
   if (path === '/api/analytics/view') return json({ ok: true });
 
-  const pos = path.match(/^\/api\/positions\/(\d+)\/(close|edit)$/);
+  const pos = path.match(/^\/api\/positions\/(\d+)\/(close|edit|cancel)$/);
   const sig = path.match(/^\/api\/signals\/(\d+)\/(follow|ignore|apply)$/);
-  if (!pos && !sig && !['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/paper/balance', '/api/account/delete'].includes(path)) return json({ error: 'not_found' }, 404);
+  const memberPost = ['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/paper/balance', '/api/account/delete', '/api/keys', '/api/trade', '/api/live/enable', '/api/live/disable'];
+  if (!pos && !sig && !memberPost.includes(path)) return json({ error: 'not_found' }, 404);
   const body = await readJson(request);
   // Leaving is always possible, also after the daily limit.
   if (path !== '/api/account/delete') await countMemberAction(env, member);
@@ -337,10 +346,40 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
     if (body.confirm !== 'DELETE') return json({ error: 'Type DELETE to remove your account' }, 400);
     await leaveDesk(env, member);
     return json({ ok: true });
+  } else if (path === '/api/keys') {
+    // Bring your own keys: the member's own AI key and the member's own Kraken API key.
+    // Secrets are encrypted before storage and never come back in the state.
+    const action = String(body.action || '');
+    if (action === 'ai_save') {
+      await saveUserAiKey(env, member.user_id, body);
+      return done({ message: 'AI key saved. Your agent and automations will use it.' });
+    } else if (action === 'ai_remove') {
+      await removeUserAiKey(env, member.user_id);
+      return done({ message: 'AI key removed.' });
+    } else if (action === 'exchange_save') {
+      await saveUserExchangeKeys(env, member.user_id, body);
+      return done({ message: 'Kraken keys checked and saved. You can now turn on live trading and copy trades.' });
+    } else if (action === 'exchange_remove') {
+      await removeUserExchangeKeys(env, member.user_id);
+      return done({ message: 'Kraken keys removed. Your desk is back on paper.' });
+    }
+    return json({ error: 'Send {"action":"ai_save"|"ai_remove"|"exchange_save"|"exchange_remove", ...}' }, 400);
+  } else if (path === '/api/trade') {
+    // Manual ticket: market or limit, long or short, paper or live with the member's own keys.
+    const res = await openManualTrade(env, member.user_id, body);
+    return done({ message: res.message, id: res.id });
+  } else if (path === '/api/live/enable') {
+    // Members turn live mode on with THEIR OWN Kraken keys; the owner's keys are never used.
+    await enableMemberLive(env, member, body.confirmTradeOnly);
+    return done({ message: 'Live trading is on. Trades go to your own Kraken account.' });
+  } else if (path === '/api/live/disable') {
+    await disableMemberLive(env, member);
+    return done({ message: 'Back on paper. Open live positions are not changed.' });
   } else if (pos) {
     const id = Number(pos[1]);
     if (pos[2] === 'close') await memberClose(env, member, id, body.percent);
-    else await memberEdit(env, member, id, { stopLoss: body.stopLoss, takeProfits: body.takeProfits });
+    else if (pos[2] === 'edit') await memberEdit(env, member, id, { stopLoss: body.stopLoss, takeProfits: body.takeProfits });
+    else await memberCancelOrder(env, member, id);
   } else if (sig) {
     const id = Number(sig[1]);
     if (sig[2] === 'follow') await memberFollow(env, member, id);
@@ -488,6 +527,15 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       const backup = await createBackup(env, 'manual');
       const kb = Math.max(0.1, Math.round((backup.bytes / 1024) * 10) / 10);
       return json({ ok: true, backup, message: `Backup saved (${kb} KB) to private R2 storage`, state: await buildState(env) });
+    }
+    if (path === '/api/keys') {
+      // The owner desk brings its keys from the site secrets and Settings → AI models.
+      throw new ActionError('The owner desk takes its keys from the site secrets (Kraken: KRAKEN_API_KEY and KRAKEN_API_SECRET; AI: Settings → AI models or *_API_KEY secrets). Settings → My keys is for members.', 400);
+    }
+    if (path === '/api/trade') {
+      // Manual ticket for the owner desk (paper or live with the site Kraken keys).
+      const res = await openManualTrade(env, OWNER_ID, await readJson(request));
+      return json({ ok: true, message: res.message, id: res.id, state: await buildState(env) });
     }
     if (path === '/api/live/enable') {
       if (!tokenSet) {

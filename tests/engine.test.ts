@@ -5,6 +5,7 @@ import {
   computeStats,
   duplicateKey,
   evaluateCandle,
+  maxLeverageForStop,
   pnlForQty,
   sizePosition,
   targetProgress,
@@ -90,11 +91,52 @@ describe('sizePosition (cash only, no leverage)', () => {
     expect(r.riskAmount).toBe(50);
   });
 
-  it('refuses short signals: a cash account can only buy', () => {
+  it('refuses short trades at 1x: a short needs spot margin (2x or more)', () => {
     const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 105, direction: 'short' });
     expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/can only buy/);
+    expect(r.reason).toMatch(/need margin/);
     expect(r.qty).toBe(0);
+  });
+
+  it('uses leverage: margin = budget / (1 + fee * L), notional = margin * L', () => {
+    const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 95, direction: 'long', feePct: 0.26, leverage: 10 });
+    expect(r.ok).toBe(true);
+    expect(r.leverageUsed).toBe(10);
+    expect(r.margin).toBeCloseTo(50 / (1 + 0.0026 * 10), 8);
+    expect(r.notional).toBeCloseTo(r.margin * 10, 8);
+    expect(r.qty).toBeCloseTo(r.notional / 100, 10);
+    expect(r.entryFee).toBeCloseTo(r.notional * 0.0026, 10);
+    expect(r.margin + r.entryFee).toBeCloseTo(50, 8);
+    expect(r.liquidationPrice).toBeCloseTo(90, 8);
+  });
+
+  it('opens a short with leverage and puts liquidation on the other side', () => {
+    const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 102, direction: 'short', feePct: 0.26, leverage: 20 });
+    expect(r.ok).toBe(true);
+    expect(r.leverageUsed).toBe(20);
+    expect(r.qty).toBeCloseTo(r.notional / 100, 10);
+    expect(r.liquidationPrice).toBeCloseTo(105, 8);
+    expect(r.riskAmount).toBeCloseTo(r.qty * 2, 10);
+  });
+
+  it('refuses a stop so far away that liquidation would come first', () => {
+    const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 90, direction: 'long', leverage: 20 });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/liquidation would come first/);
+  });
+
+  it('picks the highest leverage that keeps the stop before liquidation', () => {
+    // Pair max, desk cap and 0.9 * (entry / stop distance); never below 1 and never above 20.
+    expect(maxLeverageForStop(20, 20, 100, 95)).toBe(18);
+    expect(maxLeverageForStop(20, 20, 100, 99)).toBe(20);
+    expect(maxLeverageForStop(5, 20, 100, 99)).toBe(5);
+    expect(maxLeverageForStop(20, 4, 100, 99)).toBe(4);
+    expect(maxLeverageForStop(1, 20, 100, 95)).toBe(1);
+    expect(maxLeverageForStop(20, 20, 100, 10)).toBe(1);
+    expect(maxLeverageForStop(50, 50, 100, 99)).toBe(20);
+    expect(maxLeverageForStop(20, 20, 100, 100)).toBe(1);
+    // A 2% stop can use the desk max of 20x.
+    expect(maxLeverageForStop(20, 20, 200, 196)).toBe(20);
   });
 
   it('rejects a stop at or above the long entry', () => {

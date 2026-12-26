@@ -9,15 +9,15 @@ import type { CashBalances, QuoteCurrency } from '../exchange/types';
 
 /**
  * Free paper cash: start + realized PnL of closed trades and banked parts of open trades,
- * minus the cost of coins still held or reserved by old pending orders (entries are market-only now).
- * This mirrors a cash account: one trade uses the cash, so a second trade waits for free cash.
+ * minus the margin tied in open trades and pending orders. With leverage the margin is the
+ * cash that is tied (notional / leverage); the fee is already counted in realized PnL.
  */
 export async function paperCash(env: Env, settings: Settings): Promise<number> {
   const realized = await env.DB.prepare(
     `SELECT COALESCE(SUM(realized_pnl), 0) AS pnl FROM positions WHERE mode = 'paper' AND status IN ('closed', 'open')`,
   ).first<{ pnl: number }>();
   const tied = await env.DB.prepare(
-    `SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN COALESCE(entry_price, 0) * qty ELSE COALESCE(planned_entry, 0) * qty END), 0) AS tied FROM positions WHERE mode = 'paper' AND status IN ('open', 'pending')`,
+    `SELECT COALESCE(SUM(COALESCE(margin, CASE WHEN status = 'open' THEN COALESCE(entry_price, 0) * qty ELSE COALESCE(planned_entry, 0) * qty END)), 0) AS tied FROM positions WHERE mode = 'paper' AND status IN ('open', 'pending')`,
   ).first<{ tied: number }>();
   const cash = settings.starting_equity + Number(realized?.pnl ?? 0) - Number(tied?.tied ?? 0);
   return Math.max(0, round(cash, 8));

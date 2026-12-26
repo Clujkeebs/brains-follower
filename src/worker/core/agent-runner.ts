@@ -10,7 +10,8 @@
 //  - Every run is bounded by daily AI limits (owner and members) and by the agent on/off switch.
 //  - A failing automation never breaks the background sync. Its error is saved on the run and shown
 //    to the person.
-//  - Changes only happen when allow_changes is on AND the desk uses practice money.
+//  - Changes only happen when allow_changes is on. In live mode those changes are real orders on
+//    the desk's own Kraken account (the owner's for the owner desk, the member's own keys for a member).
 
 import type { AgentRun, AppState, Automation } from '../../lib/types';
 import type { Env } from '../env';
@@ -102,8 +103,8 @@ async function executeRun(env: Env, userId: string, auto: Automation, opts: { ma
     return run;
   }
 
-  // Real money is always read-only for the agent, also when the automation allows changes.
-  const allowChanges = auto.allow_changes && state.settings.mode !== 'live';
+  // Automations that allow changes may trade and change things, in paper and in live mode.
+  const allowChanges = auto.allow_changes;
   const result = await runAgentLoop(env, scope, state, auto.instruction, { allowChanges, automation: auto, maxSteps: AUTOMATION_MAX_STEPS });
   const summary = (result.ok ? result.reply : result.error || 'The AI is not answering right now.') || 'Done.';
   const status: AgentRun['status'] = result.ok ? 'ok' : 'error';

@@ -604,7 +604,7 @@ describe('AI fill rescue for failed live market buys', () => {
     expect(pos.status).toBe('rejected');
     expect(pos.close_reason).toBe('live_rejected');
     expect(String(pos.note)).toContain('state is unknown');
-    expect(String(pos.note)).toContain('no second buy was sent');
+    expect(String(pos.note)).toContain('no second order was sent');
     const sig = raw.prepare(`SELECT follow_status FROM signals WHERE id = ?`).get(sigId) as { follow_status: string };
     expect(sig.follow_status).toBe('live_failed');
     const evs = raw.prepare(`SELECT type, message FROM events WHERE position_id = ? ORDER BY id`).all(Number(pos.id)) as Array<{ type: string; message: string }>;
@@ -653,12 +653,13 @@ describe('fill rescue prompt and reply parsing', () => {
 
     const live = buildFillPrompt({ ...base, trigger: 'live_buy_failed', mode: 'live', limitPrice: null, problem: 'Kraken rejected the market buy: EOrder:Insufficient funds' }, LIVE_FILL_ACTIONS);
     expect(live).toContain('LIVE MARKET BUY FAILED');
-    expect(live).toContain('"retry": send the Kraken market buy again now');
-    expect(live).toContain('Kraken clearly rejected the first buy, so no order exists');
+    expect(live).toContain('"retry": send the Kraken market order again now');
+    expect(live).toContain('Kraken clearly rejected the first order, so no order exists');
     expect(live).toContain('The action must be one of: retry, cancel.');
     expect(live).not.toContain('"market": fill the old pending order');
     expect(live).not.toContain('"wait": leave the order pending');
-    expect(live).toContain('no borrowing');
+    expect(live).toContain('Direction: LONG · Leverage: 1x');
+    expect(live).toContain('Never suggest changing them');
 
     const locked = { action: 'market' as const, confidence: 0.88, reason: 'Price is above the stop.', raw: '' };
     const recheck = buildFillRecheckPrompt(base, PENDING_FILL_ACTIONS, locked);

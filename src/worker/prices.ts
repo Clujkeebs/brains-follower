@@ -29,6 +29,10 @@ export interface MarketRef {
   costmin: number;
   lotDecimals: number;
   pairDecimals: number;
+  /** Highest spot-margin leverage Kraken offers for longs on this pair (1 = cash only). */
+  maxLeverageLong: number;
+  /** Highest spot-margin leverage Kraken offers for shorts on this pair (1 = no margin short). */
+  maxLeverageShort: number;
 }
 
 const KRAKEN_BASE = 'https://api.kraken.com';
@@ -78,6 +82,15 @@ interface RawPair {
   costmin?: string | number;
   lot_decimals?: number;
   pair_decimals?: number;
+  leverage_buy?: Array<string | number>;
+  leverage_sell?: Array<string | number>;
+}
+
+/** Highest value in a Kraken leverage list (e.g. ["2","3","5"] -> 5). 1 when the list is empty. */
+function maxLeverage(list: Array<string | number> | undefined): number {
+  if (!Array.isArray(list)) return 1;
+  const nums = list.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x >= 1);
+  return nums.length > 0 ? Math.min(20, Math.max(1, Math.floor(Math.max(...nums)))) : 1;
 }
 
 /** Read the AssetPairs reply. Keeps only online pairs quoted in USD, USDT or USDC. */
@@ -110,6 +123,8 @@ export function parseKrakenPair(candidate: string, json: unknown): PairInfo | nu
     costmin: Number.isFinite(costmin) && costmin > 0 ? costmin : 0,
     lotDecimals: Number.isFinite(lotDecimals) && lotDecimals >= 0 ? Math.min(8, Math.floor(lotDecimals)) : 8,
     pairDecimals: Number.isFinite(pairDecimals) && pairDecimals >= 0 ? Math.floor(pairDecimals) : 8,
+    maxLeverageLong: maxLeverage(row.leverage_buy),
+    maxLeverageShort: maxLeverage(row.leverage_sell),
   };
 }
 
@@ -118,7 +133,8 @@ export async function krakenPair(env: Env, candidate: string): Promise<PairInfo 
   const key = `kpair:${candidate.toUpperCase()}`;
   const cached = await getJsonMeta<PairCache>(env, key);
   if (cached) {
-    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS) return cached.ref;
+    // Entries saved before leverage was read have no maxLeverage fields: refetch them once.
+    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS && typeof cached.ref.maxLeverageLong === 'number') return cached.ref;
     if (!cached.ref && cached.at && Date.now() - cached.at < TTL_MISS_MS) return null;
   }
   try {

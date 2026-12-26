@@ -32,6 +32,7 @@ import { loadBoard } from './board';
 import { buildPeople } from './people';
 import { pollIntervalMs } from './sync';
 import { buildTerminalStatuses } from './terminals';
+import { userKeysStatus } from './keys';
 
 /** Run (or re-run) the AI review for one signal. The verdict is saved for display only. */
 export async function runAiReviewForSignal(env: Env, signalId: number): Promise<AiReview> {
@@ -121,8 +122,12 @@ export function patchSettings(current: Settings, patch: Record<string, unknown>)
     next.risk_cap_pct = round(v, 2);
   }
   if (patch.max_leverage !== undefined) {
-    if (Number(patch.max_leverage) !== 1) throw new ActionError('Max leverage is fixed at 1x: a Kraken spot cash account cannot borrow');
-    next.max_leverage = 1;
+    const v = Number(patch.max_leverage);
+    const { min, max } = SETTING_LIMITS.max_leverage;
+    if (!Number.isFinite(v) || !Number.isInteger(v) || v < min || v > max) {
+      throw new ActionError(`Max leverage must be a whole number between ${min}x and ${max}x`);
+    }
+    next.max_leverage = v;
   }
   if (patch.min_ai_confidence_pct !== undefined) {
     const v = Number(patch.min_ai_confidence_pct);
@@ -403,6 +408,7 @@ export async function buildState(env: Env): Promise<AppState> {
     board: await loadBoard(env, OWNER_ID),
     agent: true,
     asked_agent: true,
+    keys: await userKeysStatus(env, OWNER_ID),
   };
 }
 

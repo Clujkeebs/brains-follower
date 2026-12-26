@@ -7,8 +7,12 @@ edit it in a core pull request.
 ## Ground rules
 
 - Paper is the default. Never make live trading, keys or real orders the default path.
-- Live trading is opt-in only, reads keys from env/secrets, and never asks for keys in chat or UI.
-- A Kraken cash account can only buy: long only, max leverage 1x, no shorting, no borrowing.
+- Live trading is opt-in only and never makes real orders the default path. Owner keys come from
+  env/secrets. Member keys are entered only in Settings → My keys, checked against Kraken,
+  encrypted at rest, and never shown again, logged or sent in chat.
+- All trades use the most leverage Kraken allows for the pair and side, capped by the max
+  leverage setting and the stop loss. Pairs without margin stay at 1x cash; short signals on
+  them are skipped. Never promise profit.
 - Never fake live trading, prices or trade results. If a check cannot run, say so.
 - Never commit secrets, `.dev.vars`, `.env*` files with real values, or build output.
 
@@ -34,7 +38,7 @@ model, start Ollama (`ollama serve`, `ollama pull llama3.1`) and add
 | --- | --- |
 | `src/config/` | Defaults: channels, AI models, settings limits |
 | `src/worker/core/` | Sync, parsing, AI trade call, follow, positions, channels store, state |
-| `src/worker/core/people.ts`, `members.ts` | Sign-up and members' private practice desks. Scope every query by `user_id` |
+| `src/worker/core/people.ts`, `members.ts` | Sign-up and members' private desks (paper by default, own keys for live copy trading). Scope every query by `user_id` |
 | `src/worker/core/agent.ts` | Desk agent. It may only suggest actions; `checkAction` turns a valid one into a button |
 | `src/worker/ai/` | Prompts, reply parsers, model providers, model status |
 | `src/views/` | Dashboard pages: Desk, Signals, Trades, System, Settings |

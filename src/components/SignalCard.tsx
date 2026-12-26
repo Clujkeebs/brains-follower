@@ -52,7 +52,7 @@ function Pass({ step, pass }: { step: string; pass: AiCallPass }) {
   return (
     <li>
       <b>
-        {step}: {pass.call === 'execute' ? 'buy' : 'skip'}, {Math.round(pass.confidence * 100)}% sure
+        {step}: {pass.call === 'execute' ? 'take the trade' : 'skip'}, {Math.round(pass.confidence * 100)}% sure
       </b>
       <p>{pass.reason}</p>
       <span className="meta">{pass.model ? shortModel(pass.model) : providerLabel(pass.provider)}</span>
@@ -111,7 +111,8 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
     void onAct(`apply-${sig.id}`, `/api/signals/${sig.id}/apply`, { action, percent }, `Applied to ${linked?.pair}`);
   };
   const approve = () => {
-    if (live && !window.confirm(`Send a real buy order for ${sig.pair ?? 'this signal'} on Kraken?`)) return;
+    const short = sig.direction === 'short';
+    if (live && !window.confirm(`Send a real ${short ? 'short sell' : 'buy'} order for ${sig.pair ?? 'this signal'} on Kraken? It uses the most leverage Kraken allows for the coin, up to your cap.`)) return;
     void onAct(`follow-${sig.id}`, `/api/signals/${sig.id}/follow`, {}, `${sig.pair ?? 'Signal'} trade opened`);
   };
 
@@ -168,9 +169,10 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
   const ai = sig.ai_review;
   const override = call !== null && call.final !== 'execute' && sig.follow_status === 'followed';
   const decision = call?.recheck ?? call?.lock ?? null;
-  // The server refuses a trade without a coin, stop or target, and a cash account cannot short.
+  // The server refuses a trade without a coin, stop or target. Long and short are both supported;
+  // shorts need Kraken spot margin on the pair and pay margin from free cash.
   const complete = sig.pair !== null && sig.stop_loss !== null && sig.take_profits.length > 0 && (sig.entry_type !== null || sig.entry !== null);
-  const canApprove = APPROVABLE.includes(sig.follow_status) && complete && sig.direction === 'long';
+  const canApprove = APPROVABLE.includes(sig.follow_status) && complete;
   // The facts row already says "Missing" for these.
   const issues = sig.issues.filter((i) => !PARTS_MISSING.includes(i));
   const canIgnore = IGNORABLE.includes(sig.follow_status);
@@ -196,6 +198,7 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
             ['Targets', sig.take_profits.length > 0 ? sig.take_profits.map((t) => fmtPrice(t)).join(', ') : <span className="warn">Missing</span>],
           ]}
         />
+        {sig.direction === 'short' && <p className="meta">Short trades use Kraken spot margin. If the pair has no margin, the trade is skipped.</p>}
         {issues.length > 0 && (
           <ul className="issues">
             {issues.map((iss, i) => (
@@ -210,7 +213,7 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
           <p className="verdict">You approved this trade after the AI said skip.</p>
         ) : decision ? (
           <p className="verdict">
-            <b>AI said {call?.final === 'execute' ? 'buy' : 'skip'}.</b> {decision.reason}
+            <b>AI said {call?.final === 'execute' ? 'take the trade' : 'skip'}.</b> {decision.reason}
           </p>
         ) : sig.follow_note && !(sig.follow_status === 'needs_review' && !complete) ? (
           <p className="verdict">{plainNote(sig.follow_note)}</p>
@@ -220,7 +223,15 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
           <div className="actions">
             {canApprove && (
               <button className={`btn ${live ? 'danger' : sig.follow_status === 'needs_review' ? 'primary' : ''}`} disabled={busy} onClick={approve}>
-                {live ? 'Buy with real money' : sig.follow_status === 'ai_skipped' ? 'Open it anyway' : state.viewer.role === 'member' ? 'Open practice trade' : 'Open paper trade'}
+                {live
+                  ? sig.direction === 'short'
+                    ? 'Short with real money'
+                    : 'Buy with real money'
+                  : sig.follow_status === 'ai_skipped'
+                    ? 'Open it anyway'
+                    : state.viewer.role === 'member'
+                      ? 'Open practice trade'
+                      : 'Open paper trade'}
               </button>
             )}
             {canIgnore && (

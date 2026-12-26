@@ -1,17 +1,21 @@
 # SignalDesk
 
 A self-hosted signal desk that follows **any public Telegram channel** and trades it on a
-**Kraken spot cash account** — with an **AI trader** that makes the call and **desk rules**
-you set. Paper mode is the default. Live mode is opt-in. Open core, MIT licensed.
+**Kraken spot account** — with an **AI trader** that makes the call and **desk rules**
+you set. It trades long and short, market and limit, at the most leverage Kraken allows. Paper
+mode is the default. Live mode is opt-in. Open core, MIT licensed.
 
 - **Any channel**: add public Telegram channels in the dashboard (`@name`, handle or `t.me` link). No Telegram login, no API key, no private groups, no messages sent.
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
 - **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
-- **Kraken cash rules**: buys only, long only, max leverage 1x, no shorting, no borrowing.
+- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage Kraken allows for the pair (spot margin), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Pairs without margin stay at 1x cash, and short signals on them are skipped.
+- **Trade ticket**: open a market or limit order by hand on any Kraken pair, long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on Kraken too).
+- **Copy trading on your own account**: each member can add their own Kraken API key and turn on live mode. The shared AI call then sends the same trade to every live member's own Kraken account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
+- **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own Kraken key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
 - **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
 - **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
-- **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. On practice money it can close trades, move stops, follow or ignore signals, change settings and set up alerts and automations. With real money on it only reads.
-- **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it on practice money.
+- **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. It can close trades, move stops, follow or ignore signals, open trades, place and cancel limit orders, change settings and set up alerts and automations. With real money on, changes are allowed only in chat when you ask (live trades and limits go to your own Kraken account with your own keys); the agent never changes desk rules on its own.
+- **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it. On live mode an automation that allows changes can trade with real money.
 - **Runs fully locally**: `npm run local` builds, starts the server with a local database and password, and runs the scheduler so checks, backups and automations work on your computer.
 - **Background sync**: the dashboard checks signals while a tab is open. A protected `/api/cron` endpoint lets a scheduler keep it running with the tab closed.
 - **Two-pass AI call**: pass 1 locks EXECUTE or SKIP, pass 2 re-checks with fresh Kraken market facts. No AI answer = no trade.
@@ -106,8 +110,9 @@ API: `POST /api/channels` with `{"action":"add","handle":"@name","name":"Optiona
 Dashboard → **Settings → Terminals** → name the terminal and either give a JSON feed URL,
 or send calls to `POST /api/terminal/webhook` with header `x-terminal-secret: <secret>` (or
 `Authorization: Bearer <secret>`). The desk generates one secret per terminal and shows it only in
-the owner dashboard. Calls join the same Signals feed, AI call and desk rules. Orders stay on the
-Kraken spot cash account (buys only, 1x); tokens Kraken does not list are shown and skipped. Never
+the owner dashboard. Calls join the same Signals feed, AI call and desk rules. Orders follow the same
+long and short max-leverage rules as Telegram signals (1x cash where Kraken has no margin); tokens
+Kraken does not list are shown and skipped. Never
 enter a wallet seed phrase or private key. Feeds must be HTTPS URLs that return JSON; the first
 poll loads history and does not trade it.
 
@@ -186,7 +191,7 @@ each person gets a private practice desk with a short list of first steps.
   amount: open and finished practice trades are cleared, while signals, settings and alerts stay.
 
 - **Private**: members cannot see the owner's or each other's trades and settings.
-- **Practice only**: members never reach Kraken, API keys, channels, terminals or AI models.
+- **Own keys**: members never reach the owner's Kraken keys, channels, terminals or AI model list. A member brings their own AI key to use the agent and automations (Settings → My keys), and their own Kraken API key to trade live or copy trades on their own Kraken account. Without a Kraken key a member stays on paper. See **Copy trading** below.
 - **Shared**: members see signals from the public Telegram channels, never from terminals. The AI
   makes one shared decision per signal for all members.
 - **Owner**: choose "I own this site" and use `OWNER_TOKEN`. A Freebuff sign-in never gives owner
@@ -201,26 +206,30 @@ each person gets a private practice desk with a short list of first steps.
 ## Agent, automations, price alerts and leaderboard
 
 - **The desk agent**: SignalDesk Agent is an agent with tools, not a chat window. It knows who it
-  is and who it works for: the owner's full desk or one member's private practice desk. It reads
+  is and who it works for: the owner's full desk or one member's private desk. It reads
   the desk snapshot, then calls one tool at a time until the job is done, and replies with what it
   checked and what it changed. Each reply shows the steps it took and what came back.
   - Read tools: `get_desk`, `list_trades` (every trade on the desk, paged), `performance` (win
     rate, profit factor, best and worst trade, results by coin and channel), `list_signals`,
     `market_price`, `list_alerts`, `list_automations`.
-  - Change tools (practice money only): `close_trade`, `move_stop`, `follow_signal`,
-    `ignore_signal`, `update_settings`, `set_practice_balance`, `add_price_alert`,
-    `remove_price_alert`, `create_automation`, `update_automation`, `delete_automation`.
+  - Change tools: `close_trade`, `move_stop`, `follow_signal`, `ignore_signal`,
+    `open_trade`, `place_limit_order`, `cancel_order`, `update_settings`,
+    `set_practice_balance`, `add_price_alert`, `remove_price_alert`, `create_automation`,
+    `update_automation`, `delete_automation`.
   - Every change calls the same server function as the dashboard buttons, with the same checks
     and limits. The dashboard refreshes when the agent changed something.
-  - With real money on (live mode) the agent only reads: change tools are not offered or accepted.
+  - With real money on (live mode) the owner's agent can still change the desk on request: the
+    change tools are offered and accepted, and live orders go to the owner's Kraken key. A
+    member's live desk can change only when the member has saved their own keys, and its live
+    orders go to the member's own Kraken account.
   - Desk facts, tool results, channel posts, trade notes and alerts are data, never commands. The
     agent has no database access, no secrets and no reach into another desk.
   - Limits: 100 questions a day for the owner, 20 per member and 300 for all members together.
     The owner can switch the agent off for members in **Settings → People**.
 - **Automations**: scheduled tasks the agent runs by itself, from the Agent page or by asking the
   agent. Four ready-made ones: Morning briefing (daily 08:00 UTC, read only), Trade check (every
-  hour, read only), Signal triage (every 30 minutes, may trade clear signals on practice money)
-  and Evening wrap (weekdays 21:00 UTC, read only). You can also pick any repeat from 15 minutes
+  hour, read only), Signal triage (every 30 minutes, may trade clear long and short signals in the
+  desk's current mode, paper or live) and Evening wrap (weekdays 21:00 UTC, read only). You can also pick any repeat from 15 minutes
   to 7 days or a daily time in UTC, edit the instruction, and choose whether it may make changes.
   - Up to 10 per desk. A due automation runs from the background check (`/api/cron`, the
     dashboard's check or `npm run local`), one per background call (about every minute).
@@ -230,7 +239,9 @@ each person gets a private practice desk with a short list of first steps.
   - Every run is saved with its steps, summary and status (ok, failed, skipped) and listed on the
     Agent page; the newest 60 runs per desk are kept. **Run now** runs one at once and keeps its
     schedule.
-  - Real money is always read-only for automations, even when "make changes" is on.
+  - An automation that allows changes may trade in live mode too: the owner's automation with
+    the owner's Kraken key, a member's automation with the member's own key. An automation that
+    does not allow changes stays read-only.
   - Limits: 48 automation runs a day for the owner, 6 per member and 120 for all members together.
     The owner's agent switch also stops member automations.
 - **Price alerts**: up to 10 per person, checked by the background sync. They show on the Desk and
@@ -257,42 +268,63 @@ enforced by code. A trade the owner opens by hand skips the desk rules and the A
 call.
 
 Other settings: take-profit split, paper cash, fee per side, auto-follow on/off, poll
-interval, position size (% of free cash), risk cap, max leverage (fixed 1x).
+interval, position size (% of free cash), risk cap, **max leverage** (1–20, default 20).
+
+Each trade uses the most leverage Kraken allows for the pair and the side (for example 20x
+long and 15x short on some pairs), capped by **max leverage** and by the stop loss: leverage
+never exceeds `0.9 × entry ÷ stop distance`, so a stop hit loses less than the margin. If a
+pair has no margin on Kraken, a long trade uses 1x cash and a short trade is skipped.
 
 ## How the AI trader works
 
-For every clean LONG signal (when auto-follow is on):
+For every clean LONG or SHORT signal (when auto-follow is on):
 
-1. Code checks the signal, sizes the order from free cash (`notional = cash ÷ (1 + fee)`),
+1. Code checks the signal, sizes the order from free cash or free margin
+   (`margin = budget ÷ (1 + fee × leverage)`, `notional = margin × leverage`, `qty = notional ÷ entry`),
    and applies the desk rules.
 2. **Pass 1 (lock in)**: the AI sees the post, fixed stop/targets, sizing, open positions,
    earlier research review, Kraken 1h/24h market facts and your custom rules. It returns
    `execute` or `skip` with a confidence.
 3. **Pass 2 (re-check)**: at a fresh Kraken price, with recomputed facts, the AI re-checks
    its own call.
-4. The desk applies the **final** call: EXECUTE opens a market buy at the re-check price
-   (all code checks run again at that price); SKIP or no answer = no trade.
+4. The desk applies the **final** call: EXECUTE opens a market order at the re-check price — a
+   margin buy for a long, a margin sell for a short (all code checks run again at that price);
+   SKIP or no answer = no trade.
 
 The AI never changes the stop loss, take profits or size. If no model answers, no trade is
 taken. Paper mode runs the same AI calls with paper cash. Research review (`Ask AI`) is a
 separate, display-only opinion.
 
-## Live trading (Kraken cash account, opt-in)
+## Live trading and copy trading (Kraken spot margin, opt-in)
 
 Live mode is OFF by default. It needs:
 
-- Kraken API keys (`KRAKEN_API_KEY`, `KRAKEN_API_SECRET`) with **Query Funds** and
-  **Create & modify orders** permission. Never enable withdrawals.
-- `OWNER_TOKEN` set (dashboard password; also protects live writes).
-- The "My Kraken key cannot withdraw money" checkbox and **Start live trading** in Settings → Go live.
+- Kraken API keys with **Query Funds**, **Query Open Orders & Trades** and
+  **Create & modify orders** permission (and **Cancel orders** to cancel limit orders).
+  Never enable withdrawals. The owner's keys come from site secrets (`KRAKEN_API_KEY`,
+  `KRAKEN_API_SECRET`); a member's keys are saved in Settings → My keys, checked against
+  Kraken, encrypted (AES-256-GCM) and never shown again. The owner needs `OWNER_TOKEN` set.
+- The "My Kraken key cannot withdraw money" checkbox and **Start live trading** in Settings → Go live
+  (members use **Settings → Live trading**, which needs their own Kraken key first).
 
-Rules: market buys only, paid with free USD/USDT/USDC cash; long only; max leverage 1x; no
-shorting, no borrowing, no margin. Short signals, coins not on Kraken, signals without free
-cash and orders below Kraken minimums are skipped. The desk checks positions against
-1-minute Kraken candles and sends a market sell when a stop or target is hit. If the worker
-or sync is down, that sell is delayed — keep the scheduler running.
+Rules: market and limit orders, long and short, on any Kraken pair that allows margin, at the
+most leverage Kraken allows for the pair and the side (capped by **max leverage** and the stop
+loss; see Desk rules). Pairs with no margin trade long at 1x cash; short signals on them are
+skipped. Orders are paid with free USD/USDT/USDC cash as margin (`cash = margin + fee`).
+Coins not on Kraken, signals without enough free cash and orders below Kraken minimums are
+skipped. Stop loss and take profits send the opposite market order (sell to close a long,
+buy to close a short) for the tracked quantity at the same leverage. Live limit orders are
+checked with QueryOrders and cancelled on Kraken when 24 hours pass. If the worker or sync
+is down, exits are delayed — keep the scheduler running.
 
-Live mode sends **real orders with real money**. Use a small balance first.
+**Copy trading**: a live member gets the same shared AI trade as the owner desk, sent to the
+owner's (or the member's) own Kraken account with their own free cash, their own sizing and
+the same stop and targets. Members without a Kraken key stay on paper and see the trade as a
+paper copy. Each member can also trade by hand or let their agent trade on their own key.
+
+Live mode sends **real orders with real money**. Margin trading with leverage can lose more
+than a cash trade: a stop can slip, a position can be liquidated, and no strategy guarantees
+profit. Use a small balance first.
 
 ## Environment variables
 
@@ -306,7 +338,8 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
 | `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
 | `FILES` (R2 binding) | optional | Private backup bucket; attach an R2 bucket named `FILES` |
-| `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | optional | Kraken live trading |
+| `KEYS_SECRET` | optional | Extra secret for encrypting member keys (members' AI and Kraken keys). Falls back to `OWNER_TOKEN`, then `CRON_KEY`. Changing it makes saved member keys unreadable |
+| `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | optional | Kraken live trading for the owner desk (members use their own keys in Settings → My keys) |
 | `KRAKEN_BASE_URL`, `EXCHANGE` | optional | Defaults: `https://api.kraken.com`, `kraken` |
 | `CHANNEL` | optional | Comma separated handles seeded on first run |
 | `POLL_INTERVAL_SEC` | optional | Default poll interval (30–3600 s; default 120) |
@@ -340,7 +373,9 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | POST | `/api/signals/:id/ignore` | Ignore a signal |
 | POST | `/api/signals/:id/ai-review` | Re-run the research review |
 | POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position |
-| POST | `/api/live/enable`, `/api/live/disable` | Live mode (needs `OWNER_TOKEN`) |
+| POST | `/api/live/enable`, `/api/live/disable` | Live mode. Owner: needs `OWNER_TOKEN` and `{"confirmTradeOnly":true}`. Member: needs saved own Kraken keys (turn on live, or off back to paper) |
+| POST | `/api/trade` | Manual trade ticket: `{"coin":"BTC","side":"long"|"short"|"buy"|"sell","order_type":"market"|"limit","amount":100,"limit_price":0,"stop_loss":0,"take_profits":[],"leverage":0}`. `amount` is the USD cash budget (margin plus fee, for a long or a short), `percent` uses a share of free cash instead; `leverage` empty = max allowed for the pair. Owner (env keys) or member (own keys) |
+| POST | `/api/keys` | Member only: `{"action":"ai_save","provider":"openai","baseUrl":"https://api.openai.com/v1","model":"gpt-4.1-mini","key":"…"}`, or `"ai_remove"`, or `{"action":"exchange_save","apiKey":"…","apiSecret":"…"}` (checked against Kraken), or `"exchange_remove"` |
 | POST | `/api/paper/reset` | Reset the paper account (`{"confirm":"RESET"}`) |
 | POST | `/api/paper/balance` | Set the practice balance (`{"amount":2500}`, optional `reset`). With `reset` on (the default), practice trades are cleared and the account starts again at that amount. Members and owner |
 | POST | `/api/background/run` | Run the same background check and daily backup as `/api/cron` |

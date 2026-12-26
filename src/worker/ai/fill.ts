@@ -1,8 +1,8 @@
 // AI fill rescue prompt + reply parser.
 // Separate from the research review and the entry trade call (ai/exec.ts).
 // The AI picks one action from the list the caller allows, first as a locked action and then
-// again in a re-check pass (core/rescue.ts); the worker applies the final action and keeps
-// every Kraken cash-account rule (buys only, long only, max 1x, no borrowing).
+// again in a re-check pass (core/rescue.ts); the worker applies the final action and keeps every
+// desk rule (the signal's direction, the maximum Kraken leverage for the pair, fixed stop/targets).
 
 export type FillTrigger = 'live_buy_failed' | 'pending_unfilled';
 export type FillAction = 'retry' | 'market' | 'wait' | 'cancel';
@@ -16,6 +16,10 @@ export interface FillContext {
   trigger: FillTrigger;
   mode: 'paper' | 'live';
   pair: string;
+  /** Direction of the trade. Defaults to long for old rows. */
+  direction?: 'long' | 'short';
+  /** Leverage the retry will use (same as the position was sized with). */
+  leverage?: number;
   symbol: string | null;
   postText: string;
   entryType: string | null;
@@ -43,9 +47,9 @@ export interface FillDecision {
 
 const ACTION_HELP: Record<FillAction, string> = {
   retry:
-    '"retry": send the Kraken market buy again now, after the bot reads the cash balance and the price again. Kraken clearly rejected the first buy, so no order exists. Use it only when the rejection looks temporary (for example funds on hold or a rate limit) and the setup is still valid at the current price.',
+    '"retry": send the Kraken market order again now, after the bot reads the cash balance and the price again. Kraken clearly rejected the first order, so no order exists. Use it only when the rejection looks temporary (for example funds on hold or a rate limit) and the setup is still valid at the current price.',
   market:
-    '"market": fill the old pending order now at the current Kraken market price. Use it only when the setup is still valid at the current price (market price above the stop loss and at least one take profit above the market price).',
+    '"market": fill the old pending order now at the current Kraken market price. Use it only when the setup is still valid at the current price (price on the stop side and at least one take profit on the profit side of the market price).',
   wait: '"wait": leave the order pending and let the bot check again in 15 minutes. Use it when the setup is still valid and the price may become better.',
   cancel:
     '"cancel": drop this trade. No position is opened and the cash stays free. Use it when the setup is no longer valid (price at or below the stop loss, all targets already passed) or the order error is permanent (minimum size, invalid pair, insufficient funds).',
@@ -54,18 +58,21 @@ const ACTION_HELP: Record<FillAction, string> = {
 export function buildFillPrompt(ctx: FillContext, allowed: FillAction[]): string {
   const tps = ctx.takeProfits.length > 0 ? ctx.takeProfits.join(', ') : 'none';
   const postText = ctx.postText.replace(/\s+/g, ' ').trim().slice(0, 1200) || '(no post text stored)';
+  const dir = ctx.direction === 'short' ? 'short' : 'long';
+  const lev = Math.max(1, Math.floor(Number(ctx.leverage ?? 1) || 1));
   const lines = [
-    'You are the fill rescue for a Kraken spot cash-account Telegram signal follower.',
-    'The follower always enters with a market order: buys only, long only, max leverage 1x, no borrowing, no shorting.',
+    'You are the fill rescue for a Kraken spot Telegram signal follower (cash and spot margin).',
+    `The follower enters with a market order: ${dir === 'short' ? 'sell to open a SHORT' : 'buy to open a LONG'} at ${lev}x leverage (spot margin when above 1x).`,
     'One entry order did not fill. Pick ONE action from the allowed list.',
     '',
     'Hard rules:',
-    '- Only long entries paid with free cash. Never suggest leverage, margin, borrowing, shorting, or changes to the stop loss or take profits.',
+    '- The direction, the leverage, the stop loss and the take profits are fixed by the signal. Never suggest changing them.',
     '- You only pick the action. The bot applies it with its own Kraken price, cash and minimum-size checks.',
     '- "market" and "retry" must only be picked when the setup is still valid at the current price.',
     '',
-    `Case: ${ctx.trigger === 'live_buy_failed' ? 'LIVE MARKET BUY FAILED' : 'OLD PENDING ORDER NOT FILLED'}`,
+    `Case: ${ctx.trigger === 'live_buy_failed' ? (dir === 'short' ? 'LIVE MARKET SHORT SELL FAILED' : 'LIVE MARKET BUY FAILED') : 'OLD PENDING ORDER NOT FILLED'}`,
     `Pair: ${ctx.pair}${ctx.symbol ? ` (${ctx.symbol})` : ''}`,
+    `Direction: ${dir.toUpperCase()} · Leverage: ${lev}x`,
     `Mode: ${ctx.mode}`,
     `Signal post text: """${postText}"""`,
     `Signal entry type: ${ctx.entryType ?? 'unknown'}${ctx.limitPrice !== null ? ` (old limit price ${ctx.limitPrice})` : ''}`,

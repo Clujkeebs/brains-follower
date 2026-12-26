@@ -15,6 +15,8 @@
 //   agent_chats     the last messages with the desk agent and today's question count
 //   shared_calls    the AI decision used by every member desk
 //   live_log        every live Kraken call (visible in Settings)
+//   user_ai         each person's own AI key (encrypted with AES-GCM; never sent back)
+//   user_exchange   each person's own Kraken API key (encrypted; trade-only, never sent back)
 
 import type { D1Database, Env } from './env';
 import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
@@ -256,6 +258,23 @@ const SCHEMA = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_agent_runs_user ON agent_runs(user_id, id)`,
+  // Bring-your-own keys. Every value is encrypted at rest (core/keys.ts); hints hold the last 4 characters only.
+  `CREATE TABLE IF NOT EXISTS user_ai (
+    user_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    key_enc TEXT NOT NULL,
+    key_hint TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_exchange (
+    user_id TEXT PRIMARY KEY,
+    api_key_enc TEXT NOT NULL,
+    api_secret_enc TEXT NOT NULL,
+    key_hint TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 let schemaReady = false;
@@ -415,8 +434,8 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
     poll_interval_sec: Math.round(clampNumber(num(stored.poll_interval_sec, pollDefault), 30, 3600)),
     position_size_pct: clampNumber(num(stored.position_size_pct, DEFAULT_SETTINGS.position_size_pct), 1, 100),
     risk_cap_pct: clampNumber(num(stored.risk_cap_pct, DEFAULT_SETTINGS.risk_cap_pct), 0.1, 100),
-    // A Kraken spot cash account cannot borrow: 1x is the maximum, always.
-    max_leverage: 1,
+    // Every trade uses the most leverage Kraken allows for the coin, up to this limit.
+    max_leverage: Math.round(clampNumber(num(stored.max_leverage, DEFAULT_SETTINGS.max_leverage), 1, 20)),
     // Desk rules (optional; 0 or empty = off).
     min_ai_confidence_pct: clampNumber(num(stored.min_ai_confidence_pct, DEFAULT_SETTINGS.min_ai_confidence_pct ?? 0), 0, 100),
     min_reward_risk: clampNumber(num(stored.min_reward_risk, DEFAULT_SETTINGS.min_reward_risk ?? 0), 0, 100),
@@ -432,7 +451,7 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
 }
 
 export async function saveSettings(env: Env, settings: Settings): Promise<Settings> {
-  const next = { ...settings, max_leverage: 1, updated_at: new Date().toISOString() };
+  const next = { ...settings, max_leverage: Math.round(clampNumber(Number(settings.max_leverage) || DEFAULT_SETTINGS.max_leverage, 1, 20)), updated_at: new Date().toISOString() };
   await setMeta(env, 'settings', JSON.stringify(next));
   return next;
 }

@@ -33,6 +33,8 @@ export interface AiModelConfig {
   enabled?: boolean;
   /** true = added in the dashboard (Settings → AI models) and stored in the database. */
   custom?: boolean;
+  /** Runtime-only decrypted key of a person's own AI key (Settings → My keys). Never stored on the spec. */
+  apiKey?: string;
 }
 
 export interface CustomModelInput {

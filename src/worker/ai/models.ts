@@ -51,8 +51,9 @@ export function modelIdFor(env: Env, spec: AiModelConfig): string {
   return OFF_WORDS.test(raw) ? '' : raw;
 }
 
-/** API key for one list entry from its keyEnv name ('' when unset or when the model needs no key). */
+/** API key for one model: the person's own decrypted key first, else the keyEnv value ('' when unset). */
 export function modelKey(env: Env, spec: AiModelConfig): string {
+  if (spec.apiKey) return spec.apiKey;
   return spec.keyEnv ? readEnv(env, spec.keyEnv) : '';
 }
 

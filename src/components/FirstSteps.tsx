@@ -73,8 +73,8 @@ export function FirstSteps({ state, go }: { state: AppState; go: (to: string) =>
       id: 'trade',
       title: 'Get your first trade',
       text: state.settings.follow_new
-        ? 'Nothing to do. It opens by itself after the next clear signal. That can take hours or days.'
-        : 'When a new signal arrives, open it in Signals and approve it. That can take hours or days.',
+        ? 'Nothing to do. It opens by itself after the next clear signal. You can also open one yourself with the trade ticket on the Desk. Signals can take hours or days.'
+        : 'When a new signal arrives, open it in Signals and approve it, or open a trade yourself with the ticket on the Desk. That can take hours or days.',
     },
   ];
   const count = steps.filter((s) => done.has(s.id)).length;

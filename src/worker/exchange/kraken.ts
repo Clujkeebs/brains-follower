@@ -1,17 +1,28 @@
-// Kraken cash-account (spot) adapter.
+// Kraken spot adapter: cash (leverage 1) and spot margin (leverage 2-20, long and short).
 // Docs: https://docs.kraken.com/api-reference/
-// Public data (prices, pairs, candles) lives in src/worker/prices.ts.
-// Private calls used here: /0/private/BalanceEx (or Balance), /0/private/AddOrder.
+// Public data (prices, pairs, candles, per-pair leverage) lives in src/worker/prices.ts.
+// Private calls used here: BalanceEx (or Balance), AddOrder, CancelOrder, QueryOrders.
 // Signing: API-Sign = base64(HMAC-SHA512(base64decode(secret), path + SHA256(nonce + postData)))
 // Headers: API-Key, API-Sign. Body: URL-encoded form data that includes the nonce.
 //
-// Owner rule: Kraken is a cash account. Buys spend the free cash balance (no leverage,
-// no margin, no shorting); sells use the coins held in the account.
-// NOTE: Written from the public Kraken REST docs. It has NOT placed a real order in this
-// build. Validate it with a small amount first.
+// Orders:
+//   - Cash buy (leverage 1): market buy with viqc (volume = quote cash to spend).
+//   - Cash sell (leverage 1): market sell of coins held in the account.
+//   - Margin order (leverage 2-20): AddOrder with `leverage`; volume is in base units for buys
+//     and sells. A buy opens or adds to a long; a sell opens a short or closes a long. AddOrder
+//     needs a margin-eligible Kraken account and a margin-enabled pair (AssetPairs leverage_buy /
+//     leverage_sell).
+//   - Limit orders: ordertype=limit, price, timeinforce=GTC.
+// NOTE: Written from the public Kraken REST docs. Margin and limit orders have NOT been placed
+// with real money in this build. Validate with a small amount first.
 
 import type { Env } from '../env';
-import type { CashBalances, ExchangeAdapter, ExchangeResult, MarketOrderRequest } from './types';
+import type { CashBalances, ExchangeAdapter, ExchangeResult, LimitOrderRequest, MarketOrderRequest, OrderStatus } from './types';
+
+export interface KrakenCreds {
+  apiKey: string;
+  secret: string;
+}
 
 const DEFAULT_BASE = 'https://api.kraken.com';
 
@@ -81,10 +92,10 @@ export class KrakenAdapter implements ExchangeAdapter {
   private apiKey: string;
   private secret: string;
 
-  constructor(env: Env) {
+  constructor(env: Env, creds?: KrakenCreds) {
     this.base = (env.KRAKEN_BASE_URL || DEFAULT_BASE).replace(/\/$/, '');
-    this.apiKey = (env.KRAKEN_API_KEY || '').trim();
-    this.secret = (env.KRAKEN_API_SECRET || '').trim();
+    this.apiKey = (creds?.apiKey ?? env.KRAKEN_API_KEY ?? '').trim();
+    this.secret = (creds?.secret ?? env.KRAKEN_API_SECRET ?? '').trim();
   }
 
   configured(): boolean {
@@ -159,12 +170,20 @@ export class KrakenAdapter implements ExchangeAdapter {
 
   async placeMarketOrder(req: MarketOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>> {
     if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set', rejected: true };
+    const leverage = Math.floor(Number(req.leverage ?? 1) || 1);
     const params: Record<string, string> = {
       ordertype: 'market',
       type: req.side === 'BUY' ? 'buy' : 'sell',
       pair: req.symbol,
     };
-    if (req.side === 'BUY') {
+    if (leverage > 1) {
+      // Spot margin (long or short): Kraken takes volume in the base asset for buys and sells.
+      const dp = Math.max(0, Math.min(8, Math.floor(req.lotDecimals ?? 8)));
+      const qty = floorTo(req.qty, dp);
+      if (!(qty > 0)) return { ok: false, error: 'Order quantity is zero', rejected: true };
+      params.volume = fmtDecimal(qty, dp);
+      params.leverage = String(leverage);
+    } else if (req.side === 'BUY') {
       // viqc: market buy volume is in the quote currency (e.g. spend 49.87 USD).
       const quote = floorTo(req.quoteAmount ?? 0, 2);
       if (!(quote > 0)) return { ok: false, error: 'Buy amount is zero', rejected: true };
@@ -182,10 +201,38 @@ export class KrakenAdapter implements ExchangeAdapter {
     return { ok: true, data: { orderId: String(r.data?.txid?.[0] ?? ''), description: r.data?.descr?.order } };
   }
 
+  /** Resting limit order, good till cancelled. Volume is always in base units. */
+  async placeLimitOrder(req: LimitOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>> {
+    if (!this.configured()) return { ok: false, error: 'Kraken API keys are not set', rejected: true };
+    const leverage = Math.floor(Number(req.leverage ?? 1) || 1);
+    const dp = Math.max(0, Math.min(8, Math.floor(req.lotDecimals ?? 8)));
+    const pp = Math.max(0, Math.min(8, Math.floor(req.pairDecimals ?? 8)));
+    const qty = floorTo(req.qty, dp);
+    if (!(qty > 0)) return { ok: false, error: 'Order quantity is zero', rejected: true };
+    const limit = floorTo(req.limitPrice, pp);
+    if (!(limit > 0)) return { ok: false, error: 'Limit price is zero', rejected: true };
+    const params: Record<string, string> = {
+      ordertype: 'limit',
+      type: req.side === 'BUY' ? 'buy' : 'sell',
+      pair: req.symbol,
+      volume: fmtDecimal(qty, dp),
+      price: fmtDecimal(limit, pp),
+      timeinforce: req.timeInForce ?? 'GTC',
+    };
+    if (leverage > 1) params.leverage = String(leverage);
+    if (req.clientOrderId) params.cl_ord_id = req.clientOrderId;
+    const r = await this.privateRequest<{ txid?: string[]; descr?: { order?: string } }>('/0/private/AddOrder', params);
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+    return { ok: true, data: { orderId: String(r.data?.txid?.[0] ?? ''), description: r.data?.descr?.order } };
+  }
+
   /**
-   * Sell coins held in the account (close a long). Sells at most the requested quantity AND
-   * never more than the free balance (rounded down to the pair lot size). Coins that were
-   * already in the account before the desk bought are never touched.
+   * Close all or part of a position with a market order on the opposite side.
+   * Margin (leverage > 1): sends the opposite-side order for the tracked quantity. Kraken nets it
+   * against the open margin position (FIFO); the pair must be open for settlement. Nothing is
+   * capped by the free coin balance because margin positions are held apart from balances.
+   * Cash long (leverage 1): sells at most the requested quantity AND never more than the free
+   * balance (rounded down to the pair lot size). Coins held before the desk bought are untouched.
    */
   async closePosition(req: {
     symbol: string;
@@ -194,8 +241,18 @@ export class KrakenAdapter implements ExchangeAdapter {
     qty: number;
     side: 'BUY' | 'SELL';
     lotDecimals?: number;
+    leverage?: number;
   }): Promise<ExchangeResult<{ orderId?: string }>> {
-    if (req.side !== 'SELL') return { ok: false, error: 'Kraken cash account can only close a long by selling coins' };
+    const leverage = Math.floor(Number(req.leverage ?? 1) || 1);
+    const dp = Math.max(0, Math.min(8, Math.floor(req.lotDecimals ?? 8)));
+    if (leverage > 1) {
+      const qty = floorTo(req.qty, dp);
+      if (!(qty > 0)) return { ok: false, error: 'Close quantity is zero', rejected: true };
+      const order = await this.placeMarketOrder({ symbol: req.symbol, side: req.side, qty, leverage, lotDecimals: dp, base: req.base });
+      if (!order.ok) return { ok: false, error: order.error, rejected: order.rejected === true };
+      return { ok: true, data: { orderId: order.data?.orderId } };
+    }
+    if (req.side !== 'SELL') return { ok: false, error: 'A cash position can only be closed by selling coins' };
     const balances = await this.getBalances();
     if (!balances.ok) return { ok: false, error: balances.error };
     const raw = balances.data ?? {};
@@ -207,12 +264,33 @@ export class KrakenAdapter implements ExchangeAdapter {
       .map((k) => k.toUpperCase());
     const keys = [...new Set(candidates)].filter((k) => k in raw);
     const available = keys.reduce((a, k) => Math.max(a, raw[k] ?? 0), 0);
-    const dp = Math.max(0, Math.min(8, Math.floor(req.lotDecimals ?? 8)));
     const wanted = Math.min(req.qty, available);
     const qty = floorTo(wanted, dp);
     if (!(qty > 0)) return { ok: false, error: `No free ${base} coins on Kraken to sell` };
     const order = await this.placeMarketOrder({ symbol: req.symbol, side: 'SELL', qty, lotDecimals: dp, base });
     if (!order.ok) return { ok: false, error: order.error, rejected: order.rejected === true };
     return { ok: true, data: { orderId: order.data?.orderId } };
+  }
+
+  /** Status of one order (used to see if a live limit order filled or was cancelled). */
+  async getOrder(orderId: string): Promise<ExchangeResult<OrderStatus>> {
+    const r = await this.privateRequest<Record<string, { status?: string; vol_exec?: string | number; price?: string | number; descr?: { price?: string } }>>(
+      '/0/private/QueryOrders',
+      { txid: orderId },
+    );
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+    const row = r.data?.[orderId];
+    if (!row) return { ok: false, error: 'Kraken did not return this order' };
+    const st = String(row.status ?? 'unknown').toLowerCase();
+    const status: OrderStatus['status'] = st === 'closed' || st === 'canceled' || st === 'expired' || st === 'open' || st === 'pending' ? st : 'unknown';
+    const price = Number(row.price) || Number(row.descr?.price) || null;
+    return { ok: true, data: { status, price: price !== null && price > 0 ? price : null, volExec: Number(row.vol_exec) || 0 } };
+  }
+
+  /** Cancel one open order (a pending limit order, for example). */
+  async cancelOrder(orderId: string): Promise<ExchangeResult<{ count?: number }>> {
+    const r = await this.privateRequest<{ count?: number }>('/0/private/CancelOrder', { txid: orderId });
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+    return { ok: true, data: r.data };
   }
 }

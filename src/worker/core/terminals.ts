@@ -4,8 +4,9 @@
 // sends calls to a per-connection webhook, and an optional JSON feed URL can be polled during
 // sync. Calls become posts and signals with the synthetic channel terminal:<id>, then go
 // through the same AI review, AI trade call and desk rules as Telegram signals. Execution
-// stays on the Kraken spot cash account (buys only, 1x); tokens not listed on Kraken are
-// stored and shown, but no trade is taken.
+// follows the same max-leverage long/short rules as Telegram signals (spot margin where
+// Kraken allows it, 1x cash otherwise); tokens not listed on Kraken are stored and shown,
+// but no trade is taken.
 //
 // Secrets: the webhook secret is only an intake token. It never gives access to exchange
 // keys or a wallet. Never ask for a wallet seed phrase or private key.

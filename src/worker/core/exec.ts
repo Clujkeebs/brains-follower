@@ -1,4 +1,4 @@
-// AI trade call for one clean LONG signal (paper and live).
+// AI trade call for one clean signal, long or short (paper and live).
 //
 // Pass 1 locks in a call: execute or skip. Pass 2 re-checks that call with fresh Kraken market
 // facts (price, 1h and 24h change, 24h range). The desk applies the final call:
@@ -8,7 +8,7 @@
 // The AI never changes the stop loss, the take profits or the size: those stay fixed by code.
 
 import { round } from '../../lib/engine';
-import type { AiCall, AiCallPass, Mode, Settings, SignalRow } from '../../lib/types';
+import type { AiCall, AiCallPass, Direction, Mode, Settings, SignalRow } from '../../lib/types';
 import { buildExecPrompt, buildRecheckPrompt, completeJsonWithAi, parseTradeCall, type ExecBrief } from '../ai';
 import type { Env } from '../env';
 import { makePriceContext, summarizeMarket, type MarketRef } from '../prices';
@@ -27,6 +27,10 @@ export interface EntryCallInput {
   freeCash: number;
   notional: number;
   qty: number;
+  /** Signal direction; defaults to the signal's own direction. */
+  direction?: Direction;
+  /** Leverage the desk will use for this trade (Kraken max for the pair, capped by Settings). */
+  leverage?: number;
   openPositions: Array<{ pair: string; pnlPct: number | null }>;
   /** Free-text owner rules (Settings → Desk rules), sent to the AI in both prompts. */
   ownerRules?: string | null;
@@ -43,6 +47,8 @@ function briefBase(input: EntryCallInput, price: number, takeProfits: number[], 
     pair: input.sig.pair ?? input.ref.pair,
     symbol: input.ref.symbol,
     mode: input.mode,
+    direction: input.direction ?? input.sig.direction ?? 'long',
+    leverage: input.leverage ?? 1,
     signalEntryType: input.sig.entry_type,
     signalEntry: input.sig.entry,
     stopLoss: input.stopLoss,
@@ -99,7 +105,8 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
   }
   const freshHourly = await reCtx.hourly(input.ref, 30);
   // Every fact in the re-check brief is recomputed at the fresh price, which becomes the entry price.
-  const movedTps = input.takeProfits.filter((tp) => tp > freshPrice);
+  const dir = input.direction ?? input.sig.direction ?? 'long';
+  const movedTps = input.takeProfits.filter((tp) => (dir === 'long' ? tp > freshPrice : tp < freshPrice));
   const movedDropped = input.droppedTakeProfits + (input.takeProfits.length - movedTps.length);
   const reBrief = briefBase(input, freshPrice, movedTps, movedDropped, summarizeMarket(freshHourly, freshPrice));
   const second = await completeJsonWithAi(env, buildRecheckPrompt(reBrief, locked), parseTradeCall);

@@ -1,25 +1,36 @@
-// Member desks: private paper accounts for people who signed up.
+// Member desks: private accounts for people who signed up.
 //
-// Members share the owner's public Telegram channels, their parsed signals and one AI decision
-// per signal. Everything else is their own. Every query here is scoped by user_id, which comes
-// from the verified sign-in and never from the request. Nothing here can place a real order.
+// Members share the owner's public Telegram channels, their parsed signals, one AI trade call
+// per signal and one copy-trading strategy: when the shared call says execute, every member desk
+// with automatic trading on opens the same trade in its own mode, with its own limits.
+//   - Paper (default): simulated with the member's practice money.
+//   - Live (copy trading, opt-in): the member brings their own Kraken API key (Settings → My keys).
+//     The same trade is sent to THAT member's Kraken account only, with that member's own free
+//     cash, the maximum leverage Kraken allows for the pair (up to their setting) and their own
+//     stop and targets. Exits are mirrored with the member's own keys. The owner's keys and the
+//     owner's orders are never reachable from member code.
+// Every query is scoped by user_id, which comes from the verified sign-in and never from the request.
 
-import { allocateTakeProfits, round, sizePosition } from '../../lib/engine';
-import type { AppState, Direction, PositionRow, Settings, SignalRow, TradeEvent } from '../../lib/types';
+import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import type { AppState, Direction, PositionRow, Settings, SignalRow, TakeProfit, TradeEvent } from '../../lib/types';
 import type { D1PreparedStatement, Env } from '../env';
-import { getAiStatus, loadCustomModels } from '../ai';
 import { cronKeyConfigured } from '../auth';
-import { getJsonMeta, getMeta, loadSettings, mapPosition, mapPostChange, mapSignal, safeJson } from '../db';
+import { cleanSettings, getJsonMeta, getMeta, loadSettings, mapPosition, mapPostChange, mapSignal, safeJson } from '../db';
+import type { ExchangeAdapter } from '../exchange/types';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { loadAlerts } from './alerts';
 import { loadBoard } from './board';
 import { loadChannels } from './channels';
+import { pickCash } from './cash';
 import { ActionError } from './common';
 import { aiCallShort, aiCallSummary, runEntryCall } from './exec';
+import { hasUserExchange, userKeysStatus } from './keys';
+import { executeLiveEntry, loadMemberKrakenCash, memberExchange, memberOpenLive, processMemberLiveExits, queueLiveExit, rejectLivePosition } from './live';
 import { agentOn, mapMember, type Member } from './people';
 import { evaluatePosition, planClose, planEdit, type LogEntry } from './positions';
-import { buildLedger, keylessAiProblems, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
+import { buildLedger, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
 import { pollIntervalMs } from './sync';
+import { cancelPendingManual, checkManualPending } from './trade';
 
 /** Terminal feeds are the owner's own connections. Members only see public Telegram channels. */
 const PUBLIC_ONLY = `s.channel NOT LIKE 'terminal:%'`;
@@ -27,8 +38,10 @@ const PUBLIC_ONLY = `s.channel NOT LIKE 'terminal:%'`;
 export const MEMBER_SAVE_MS = 6 * 60 * 60_000;
 const MAX_LOG = 20;
 const BATCH = 40;
+/** How many live member orders one signal may send on the same shared call. Keeps one cron run short. */
+const MAX_LIVE_COPIES_PER_SIGNAL = 25;
 
-/** Settings a member may change. Everything else in a request is ignored. */
+/** Settings a member may change. Everything else in a request is ignored (live is its own endpoint). */
 const MEMBER_FIELDS = [
   'follow_new',
   'tp_weights',
@@ -36,6 +49,7 @@ const MEMBER_FIELDS = [
   'fee_pct',
   'position_size_pct',
   'risk_cap_pct',
+  'max_leverage',
   'min_ai_confidence_pct',
   'min_reward_risk',
   'max_open_positions',
@@ -55,44 +69,91 @@ function outcomeStatement(env: Env, userId: string, signalId: number, status: st
   ).bind(userId, signalId, status, note);
 }
 
+/** Reward:risk to the first target, for a long or a short. */
+function rrFor(direction: Direction, entry: number, stop: number, target: number): number {
+  return direction === 'long' ? (entry > stop ? (target - entry) / (entry - stop) : 0) : stop > entry ? (entry - target) / (stop - entry) : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Opening trades
 // ---------------------------------------------------------------------------
 
-type EntryPlan = { ok: true; statement: D1PreparedStatement } | { ok: false; status: string; note: string };
+type EntryHow = {
+  direction: Direction;
+  leverage: number;
+  /** Member's own Kraken adapter when the desk is live. Null/undefined = paper. */
+  liveEx?: ExchangeAdapter | null;
+  ai?: { provider: string; model: string | null; note: string };
+};
+type EntryPlan =
+  | { ok: true; statement: D1PreparedStatement; direction: Direction; leverage: number; live: boolean }
+  | { ok: false; status: string; note: string };
 
-function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow, ref: MarketRef, price: number, cash: number, how: { ai?: { provider: string; model: string | null; note: string } }): EntryPlan {
+function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow, ref: MarketRef, price: number, cash: number, how: EntryHow): EntryPlan {
   const no = (status: string, note: string): EntryPlan => ({ ok: false, status, note });
   const stopLoss = sig.stop_loss as number;
-  if (!(cash > 0)) return no('skipped_no_cash', 'No free practice cash. Close a trade first.');
-  const size = sizePosition({ cash, entryPrice: price, stopLoss, direction: 'long', feePct: settings.fee_pct, positionSizePct: settings.position_size_pct, riskCapPct: settings.risk_cap_pct });
+  const { direction, leverage } = how;
+  const live = !!how.liveEx;
+  const mode = live ? 'live' : 'paper';
+  if (!(cash > 0)) return no('skipped_no_cash', live ? 'No free cash in your Kraken account. Close a trade or add cash first.' : 'No free practice cash. Close a trade first.');
+  const size = sizePosition({
+    cash,
+    entryPrice: price,
+    stopLoss,
+    direction,
+    feePct: settings.fee_pct,
+    positionSizePct: settings.position_size_pct,
+    riskCapPct: settings.risk_cap_pct,
+    leverage,
+  });
   if (!size.ok) return no('skipped_invalid', size.reason || 'The trade size could not be worked out');
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) return no('skipped_invalid', `The trade would be smaller than Kraken allows for ${sig.pair}.`);
-  const targets = sig.take_profits.filter((tp) => tp > price);
+  const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > price : tp < price));
   if (targets.length === 0) return no('skipped_invalid', 'The price is already past every target.');
-  if (how.ai && (settings.min_reward_risk ?? 0) > 0 && (targets[0] - price) / (price - stopLoss) < (settings.min_reward_risk ?? 0))
+  if (how.ai && (settings.min_reward_risk ?? 0) > 0 && rrFor(direction, price, stopLoss, targets[0]) < (settings.min_reward_risk ?? 0))
     return no('skipped_invalid', `Your rule: the reward is below ${settings.min_reward_risk} times the risk.`);
 
   const now = new Date().toISOString();
   const allocations = allocateTakeProfits(targets.length, settings.tp_weights);
   const tps = targets.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));
   const fee = round(-size.entryFee, 8);
-  const log: LogEntry[] = [
-    { ts: now, type: 'opened', price, qty: size.qty, pnl: fee, message: `${how.ai ? '' : 'You approved this trade. '}Bought ${sig.pair} at ${price} with $${round(size.notional, 2)} of practice money.` },
-  ];
+  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'} (spot margin)` : 'cash, 1x';
+  const message = how.ai
+    ? `Copied signal: ${direction === 'long' ? 'bought' : 'shorted'} ${sig.pair} at ${price} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).`
+    : `${live ? 'You sent a live order:' : 'You approved this trade.'} ${direction === 'long' ? 'Long' : 'Short'} ${sig.pair} at ${price} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).`;
+  const log: LogEntry[] = [{ ts: now, type: 'opened', price, qty: size.qty, pnl: fee, message }];
   // The NOT EXISTS part stops a double click from opening the same trade twice.
   const statement = env.DB.prepare(
     `INSERT INTO member_positions (user_id, log, mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, filled_at, last_checked_at, ai_provider, ai_model, note, created_at, updated_at)
-     SELECT ?, ?, 'paper', ?, ?, ?, ?, ?, ?, 'long', 'open', 'market', ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-     WHERE NOT EXISTS (SELECT 1 FROM member_positions WHERE user_id = ? AND signal_id = ? AND status = 'open')`,
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'market', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM member_positions WHERE user_id = ? AND signal_id = ? AND status IN ('open', 'pending'))`,
   ).bind(
-    userId, JSON.stringify(log), sig.id, sig.message_id, sig.channel, sig.pair, ref.symbol, ref.source,
-    price, stopLoss, stopLoss, JSON.stringify(tps), size.qty, size.qty, size.notional, size.margin,
-    round(size.qty * (price - stopLoss), 8), fee, size.entryFee, price, now, now,
+    userId, JSON.stringify(log), mode, sig.id, sig.message_id, sig.channel, sig.pair, ref.symbol, ref.source, direction,
+    price, stopLoss, stopLoss, JSON.stringify(tps), leverage, size.leverageUsed, size.qty, size.qty, size.notional, size.margin,
+    round(size.qty * Math.abs(price - stopLoss), 8), fee, size.entryFee, price, now, now,
     how.ai?.provider ?? null, how.ai?.model ?? null, how.ai?.note ?? null, now, now,
     userId, sig.id,
   );
-  return { ok: true, statement };
+  return { ok: true, statement, direction, leverage, live };
+}
+
+/** Send the Kraken order for a member's own live copy trade, right after its row was saved. */
+async function sendMemberLiveEntry(env: Env, userId: string, sigId: number, posId: number, ref: MarketRef, ex: ExchangeAdapter): Promise<{ ok: true; posId: number } | { ok: false; error: string }> {
+  const raw = await env.DB.prepare(`SELECT * FROM member_positions WHERE id = ? AND user_id = ?`).bind(posId, userId).first<Record<string, unknown>>();
+  if (!raw) return { ok: false, error: 'The trade row was not saved' };
+  const pos = mapPosition(raw);
+  const sent = await executeLiveEntry(env, pos, ref, ex, userId);
+  if (sent.ok) return { ok: true, posId };
+  if (sent.rejected) {
+    await rejectLivePosition(env, pos, `Kraken rejected the order: ${sent.error}`, userId);
+    await outcomeStatement(env, userId, sigId, 'live_failed', `Kraken rejected your order: ${sent.error}`.slice(0, 280)).run();
+    return { ok: false, error: sent.error };
+  }
+  // Network error, timeout or a bad HTTP answer: Kraken may have accepted the order. Never send a second one.
+  const unknown = `Kraken order failed: ${sent.error}. Kraken did not clearly reject it (network or HTTP error), so the order state is unknown and no second order was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
+  await rejectLivePosition(env, pos, unknown, userId);
+  await outcomeStatement(env, userId, sigId, 'live_failed', 'Kraken did not confirm your order: the order state is unknown. Check Kraken open orders and trades.').run();
+  return { ok: false, error: unknown };
 }
 
 const tradable = (sig: SignalRow) => sig.kind === 'signal' && sig.pair !== null && sig.stop_loss !== null && sig.take_profits.length > 0 && (sig.entry_type !== null || sig.entry !== null);
@@ -100,16 +161,17 @@ const tradable = (sig: SignalRow) => sig.kind === 'signal' && sig.pair !== null 
 /** SQL for one member's free practice cash and open trades. */
 const ACCOUNT_COLUMNS = `
   (SELECT COALESCE(SUM(realized_pnl), 0) FROM member_positions p WHERE p.user_id = m.user_id AND p.status IN ('open', 'closed')) AS pnl,
-  (SELECT COALESCE(SUM(entry_price * qty), 0) FROM member_positions p WHERE p.user_id = m.user_id AND p.status = 'open') AS tied`;
+  (SELECT COALESCE(SUM(COALESCE(margin, COALESCE(entry_price, planned_entry, 0) * qty)), 0) FROM member_positions p WHERE p.user_id = m.user_id AND p.status IN ('open', 'pending')) AS tied`;
 
 const freeCash = (settings: Settings, row: Record<string, unknown>) => Math.max(0, round(settings.starting_equity + Number(row.pnl ?? 0) - Number(row.tied ?? 0), 8));
 
 /**
- * One new clean signal, for every member who trades automatically. The AI is asked once, with
- * neutral facts and none of the owner's trades or rules, and each member's own limits decide the rest.
+ * One new clean signal, for every member who trades automatically (copy trading). The AI is asked
+ * once, with neutral facts and none of the owner's trades or rules, and each member's own limits,
+ * cash and mode decide the rest. Live members get the same trade sent to their own Kraken account.
  */
 export async function followForMembers(env: Env, sig: SignalRow, post: { text: string; postedAt: string }, ctx: PriceContext): Promise<void> {
-  if (!tradable(sig) || sig.needs_review || sig.direction !== 'long' || sig.channel.startsWith('terminal:')) return;
+  if (!tradable(sig) || sig.needs_review || sig.channel.startsWith('terminal:')) return;
   if (await env.DB.prepare(`SELECT signal_id FROM shared_calls WHERE signal_id = ?`).bind(sig.id).first()) return;
   const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
   const rows = (
@@ -117,7 +179,7 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
       `SELECT m.*, ${ACCOUNT_COLUMNS},
          (SELECT COUNT(*) FROM member_positions p WHERE p.user_id = m.user_id AND p.status = 'open') AS open_n,
          (SELECT COUNT(*) FROM member_positions p WHERE p.user_id = m.user_id AND p.created_at >= ?) AS day_n,
-         (SELECT COUNT(*) FROM member_positions p WHERE p.user_id = m.user_id AND p.status = 'open' AND p.pair = ? AND ABS(p.stop_loss - ?) < 0.000000000001) AS dup_n
+         (SELECT COUNT(*) FROM member_positions p WHERE p.user_id = m.user_id AND p.status IN ('open', 'pending') AND p.pair = ? AND ABS(p.stop_loss - ?) < 0.000000000001) AS dup_n
        FROM members m
        WHERE m.status = 'active' AND m.joined_at <= ?
          AND NOT EXISTS (SELECT 1 FROM member_signals ms WHERE ms.user_id = m.user_id AND ms.signal_id = ?)`,
@@ -125,20 +187,28 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
       .bind(dayStart, sig.pair, sig.stop_loss, post.postedAt, sig.id)
       .all<Record<string, unknown>>()
   ).results;
-  const members = rows.map((row) => ({ row, ...mapMember(env, row) })).filter((m) => m.settings.follow_new);
+  // Live copy trading needs the member's own saved Kraken keys; mapMember keeps everyone else on paper.
+  const members = (
+    await Promise.all(rows.map(async (row) => ({ row, ...mapMember(env, row, await hasUserExchange(env, String(row.user_id))) })))
+  ).filter((m) => m.settings.follow_new && m.settings.mode === 'live' ? m.hasKeys === true : m.settings.follow_new);
   if (members.length === 0) return;
 
   const share = (status: string, note: string | null, call: unknown = null) =>
     env.DB.prepare(`INSERT OR REPLACE INTO shared_calls (signal_id, status, note, ai_call) VALUES (?, ?, ?, ?)`).bind(sig.id, status, note, call ? JSON.stringify(call) : null);
 
+  const direction = sig.direction as Direction;
   const ref = await ctx.resolve(sig.pair as string);
   const first = ref ? await ctx.price(ref) : null;
   if (!ref || first === null) return void (await share('skipped_no_price', `No Kraken price for ${sig.pair}. No trade was opened.`).run());
   const stopLoss = sig.stop_loss as number;
-  const targets = sig.take_profits.filter((tp) => tp > first);
-  if (stopLoss >= first || targets.length === 0) return void (await share('skipped_invalid', 'The price is already past the stop or every target.').run());
+  const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
+  if (direction === 'short' && pairMax < 2) return void (await share('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.').run());
+  const stopSide = (price: number) => (direction === 'long' ? stopLoss < price : stopLoss > price);
+  const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > first : tp < first));
+  if (!stopSide(first) || targets.length === 0) return void (await share('skipped_invalid', 'The price is already past the stop or every target.').run());
 
   const neutral = members[0].settings;
+  const sharedLeverage = maxLeverageForStop(pairMax, neutral.max_leverage, first, stopLoss);
   const call = await runEntryCall(env, {
     sig,
     postText: post.text,
@@ -152,62 +222,149 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
     freeCash: 1000,
     notional: 350,
     qty: 350 / first,
+    direction,
+    leverage: sharedLeverage,
     openPositions: [],
     ownerRules: null,
   });
   if (call.final !== 'execute') return void (await share(call.lock === null ? 'ai_unavailable' : 'ai_skipped', aiCallSummary(call), call).run());
   const price = call.recheck_price;
-  if (price === null || !(price > stopLoss)) return void (await share('skipped_invalid', 'The price moved past the stop during the check.', call).run());
+  if (price === null || !stopSide(price)) return void (await share('skipped_invalid', 'The price moved past the stop during the check.', call).run());
 
   const pass = call.recheck ?? call.lock;
   const sure = Math.round((pass?.confidence ?? 0) * 100);
-  const statements: D1PreparedStatement[] = [share('not_followed', 'The AI said buy.', call)];
+  const statements: D1PreparedStatement[] = [share('not_followed', 'The AI said take the trade.', call)];
+  const liveJobs: Array<{ userId: string; statement: D1PreparedStatement; ref: MarketRef; ex: ExchangeAdapter }> = [];
   for (const m of members) {
     const s = m.settings;
     const skip = (status: string, note: string) => statements.push(outcomeStatement(env, m.user_id, sig.id, status, note));
-    if (Number(m.row.dup_n) > 0) skip('skipped_duplicate', 'You already have this trade open.');
-    else if (s.max_open_positions && Number(m.row.open_n) >= s.max_open_positions) skip('skipped_invalid', `Your rule: at most ${s.max_open_positions} trades open at once.`);
-    else if (s.max_trades_per_day && Number(m.row.day_n) >= s.max_trades_per_day) skip('skipped_invalid', `Your rule: at most ${s.max_trades_per_day} new trades a day.`);
-    else if (s.min_ai_confidence_pct && sure < s.min_ai_confidence_pct) skip('ai_skipped', `Your rule: the AI was ${sure}% sure and you ask for ${s.min_ai_confidence_pct}%.`);
-    else {
-      const plan = planEntry(env, m.user_id, s, sig, ref, price, freeCash(s, m.row), { ai: { provider: pass?.provider ?? 'kilo', model: pass?.model ?? null, note: aiCallShort(call) } });
-      if (plan.ok) statements.push(plan.statement, outcomeStatement(env, m.user_id, sig.id, 'followed', null));
-      else skip(plan.status, plan.note);
+    if (Number(m.row.dup_n) > 0) {
+      skip('skipped_duplicate', 'You already have this trade open.');
+      continue;
     }
+    if (s.max_open_positions && Number(m.row.open_n) >= s.max_open_positions) {
+      skip('skipped_invalid', `Your rule: at most ${s.max_open_positions} trades open at once.`);
+      continue;
+    }
+    if (s.max_trades_per_day && Number(m.row.day_n) >= s.max_trades_per_day) {
+      skip('skipped_invalid', `Your rule: at most ${s.max_trades_per_day} new trades a day.`);
+      continue;
+    }
+    if (s.min_ai_confidence_pct && sure < s.min_ai_confidence_pct) {
+      skip('ai_skipped', `Your rule: the AI was ${sure}% sure and you ask for ${s.min_ai_confidence_pct}%.`);
+      continue;
+    }
+    const ai = { provider: pass?.provider ?? 'kilo', model: pass?.model ?? null, note: aiCallShort(call) };
+    if (s.mode === 'live') {
+      // Copy trading into the member's own Kraken account, with the member's own keys and cash.
+      if (liveJobs.length >= MAX_LIVE_COPIES_PER_SIGNAL) {
+        skip('not_followed', 'Too many live copies on this signal in one pass. It will be tried again on the next check.');
+        continue;
+      }
+      const ex = await memberExchange(env, m.user_id);
+      if (!ex) {
+        skip('skipped_no_cash', 'Add your own Kraken API key in Settings → My keys to copy live.');
+        continue;
+      }
+      const read = await loadMemberKrakenCash(env, m.user_id, 0);
+      if (!read.ok) {
+        skip('needs_review', `Your Kraken cash could not be read: ${read.error}. No trade was taken.`);
+        continue;
+      }
+      const picked = pickCash(read.cash);
+      if (!picked) {
+        skip('skipped_no_cash', 'No USD, USDT or USDC cash in your Kraken account. No trade was taken.');
+        continue;
+      }
+      const mref = picked.quote === ref.quote ? ref : await ctx.resolve(sig.pair as string, picked.quote);
+      const mprice = mref ? (picked.quote === ref.quote ? price : await ctx.price(mref)) : null;
+      if (!mref || mprice === null || !stopSide(mprice)) {
+        skip('skipped_no_price', `No Kraken ${picked.quote} market for ${sig.pair} right now. No trade was taken.`);
+        continue;
+      }
+      // The member's own pair may differ (USDT cash on a USD-quote signal): use that pair's margin limits.
+      const mPairMax = Math.max(1, Math.floor(Number(direction === 'long' ? mref.maxLeverageLong ?? 1 : mref.maxLeverageShort ?? 1) || 1));
+      if (direction === 'short' && mPairMax < 2) {
+        skip('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.');
+        continue;
+      }
+      const mLev = maxLeverageForStop(mPairMax, s.max_leverage, mprice, stopLoss);
+      const plan = planEntry(env, m.user_id, s, sig, mref, mprice, picked.amount, { direction, leverage: mLev, liveEx: ex, ai });
+      if (plan.ok) liveJobs.push({ userId: m.user_id, statement: plan.statement, ref: mref, ex });
+      else skip(plan.status, plan.note);
+      continue;
+    }
+    const lev = maxLeverageForStop(pairMax, s.max_leverage, price, stopLoss);
+    const plan = planEntry(env, m.user_id, s, sig, ref, price, freeCash(s, m.row), { direction, leverage: lev, ai });
+    if (plan.ok) statements.push(plan.statement, outcomeStatement(env, m.user_id, sig.id, 'followed', null));
+    else skip(plan.status, plan.note);
   }
   await runBatches(env, statements);
+  for (const job of liveJobs) {
+    const res = await job.statement.run();
+    const posId = Number(res.meta?.last_row_id ?? 0);
+    if (!(posId > 0)) continue; // NOT EXISTS guard: already open from a double click
+    const sent = await sendMemberLiveEntry(env, job.userId, sig.id, posId, job.ref, job.ex);
+    if (sent.ok) await outcomeStatement(env, job.userId, sig.id, 'followed', `Live position #${posId}`).run();
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Checking open trades
+// Checking open trades and pending limit orders
 // ---------------------------------------------------------------------------
 
 const UPDATE_AFTER_CHECK = `UPDATE member_positions SET take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ?, log = ?
   WHERE id = ? AND status = 'open' AND updated_at = ?`;
 
-/** Check stops and targets of every member trade. Reads each coin's candles once and saves only hits and an hourly mark. */
+/**
+ * Check stops and targets of every member trade, and the member limit orders. Reads each coin's
+ * candles once and saves only hits and an hourly mark. Live exits go to each member's own queue.
+ */
 export async function checkMemberPositions(env: Env): Promise<{ checked: number; error: string }> {
   const rows = (
-    await env.DB.prepare(`SELECT p.*, m.settings AS member_settings FROM member_positions p JOIN members m ON m.user_id = p.user_id WHERE p.status = 'open' AND m.status = 'active'`).all<Record<string, unknown>>()
+    await env.DB.prepare(`SELECT p.*, m.settings AS member_settings FROM member_positions p JOIN members m ON m.user_id = p.user_id WHERE p.status IN ('open', 'pending') AND m.status = 'active'`).all<Record<string, unknown>>()
   ).results;
-  if (rows.length === 0) return { checked: 0, error: '' };
+  if (rows.length === 0) {
+    await processMemberLiveExits(env);
+    return { checked: 0, error: '' };
+  }
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const ctx = makePriceContext(env);
+  const failed: string[] = [];
+  let checked = 0;
+
+  // Limit orders placed by hand: price cross (paper) or Kraken order poll (live), 24h TTL.
+  const pending = rows.map((row) => ({ row, pos: mapPosition(row) })).filter((x) => x.pos.status === 'pending');
+  const open = rows.map((row) => ({ row, pos: mapPosition(row) })).filter((x) => x.pos.status === 'open');
+  for (const { row, pos } of pending) {
+    try {
+      const settings = cleanSettings(env, safeJson<Partial<Settings>>(row.member_settings as string, {}));
+      const ref = pos.symbol ? await ctx.bySymbol(pos.symbol) : await ctx.resolve(pos.pair);
+      if (!ref) throw new Error('price feed not found');
+      await checkManualPending(env, pos, { ...ref, pair: pos.pair }, ctx, now, settings, String(row.user_id));
+      checked++;
+    } catch (e) {
+      failed.push(`${pos.pair}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (open.length === 0) {
+    await processMemberLiveExits(env);
+    return { checked, error: failed.length > 0 ? `Member orders: ${failed.join('; ')}` : '' };
+  }
+
   const since = (p: PositionRow) => {
     const filled = Date.parse(p.filled_at ?? p.created_at);
     const last = p.last_checked_at ? Date.parse(p.last_checked_at) : NaN;
     return Math.max(filled, Number.isFinite(last) ? last - 90_000 : 0);
   };
   const bySymbol = new Map<string, Array<{ row: Record<string, unknown>; pos: PositionRow }>>();
-  for (const row of rows) {
-    const pos = mapPosition(row);
-    const key = pos.symbol ?? '';
-    bySymbol.set(key, [...(bySymbol.get(key) ?? []), { row, pos }]);
+  for (const item of open) {
+    const key = item.pos.symbol ?? '';
+    bySymbol.set(key, [...(bySymbol.get(key) ?? []), item]);
   }
   const statements: D1PreparedStatement[] = [];
-  const failed: string[] = [];
-  let checked = 0;
+  const exitJobs: Array<{ userId: string; pos: PositionRow; ref: MarketRef; qty: number; reason: string }> = [];
   await Promise.all(
     [...bySymbol].map(async ([symbol, list]) => {
       const oldest = Math.min(...list.map((x) => since(x.pos)));
@@ -226,11 +383,39 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
             r.closed ? 'closed' : 'open', r.closedAt, r.closeReason, addLog(row.log, r.events), pos.id, pos.updated_at,
           ),
         );
+        if (pos.mode === 'live' && r.exits.length > 0 && ref) {
+          for (const x of r.exits) exitJobs.push({ userId: String(row.user_id), pos, ref: { ...ref, pair: pos.pair }, qty: x.qty, reason: x.reason });
+        }
       }
     }),
   );
   await runBatches(env, statements);
-  return { checked, error: failed.length > 0 ? `No Kraken prices for ${failed.join(', ')} (member trades)` : '' };
+  // Mirrored exits: an opposite-side market order on the member's own Kraken account.
+  for (const job of exitJobs) {
+    try {
+      await queueLiveExit(
+        env,
+        {
+          posId: job.pos.id,
+          pair: job.pos.pair,
+          symbol: job.ref.symbol,
+          base: job.ref.base,
+          baseAsset: job.ref.baseAsset,
+          qty: job.qty,
+          lotDecimals: job.ref.lotDecimals,
+          reason: job.reason,
+          at: nowIso,
+          side: job.pos.direction === 'short' ? 'BUY' : 'SELL',
+          leverage: Math.max(1, Math.floor(Number(job.pos.leverage_used ?? job.pos.leverage ?? 1) || 1)),
+        },
+        job.userId,
+      );
+    } catch (e) {
+      failed.push(`${job.pos.pair}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  await processMemberLiveExits(env);
+  return { checked, error: failed.length > 0 ? `No Kraken prices for ${[...new Set(failed)].join(', ')} (member trades)` : '' };
 }
 
 // ---------------------------------------------------------------------------
@@ -241,8 +426,11 @@ export async function updateMemberSettings(env: Env, member: Member, body: Recor
   const patch: Record<string, unknown> = {};
   for (const key of MEMBER_FIELDS) if (body[key] !== undefined) patch[key] = body[key];
   const next = patchSettings(member.settings, patch);
-  const stored: Partial<Settings> = { updated_at: new Date().toISOString() };
-  for (const key of MEMBER_FIELDS) Object.assign(stored, { [key]: next[key] });
+  // Keep the live fields already stored (mode, confirmations) and replace only the editable ones.
+  const row = await env.DB.prepare(`SELECT settings FROM members WHERE user_id = ?`).bind(member.user_id).first<{ settings: string }>();
+  const stored = safeJson<Record<string, unknown>>(row?.settings ?? null, {});
+  stored.updated_at = new Date().toISOString();
+  for (const key of MEMBER_FIELDS) stored[key] = next[key];
   await env.DB.prepare(`UPDATE members SET settings = ? WHERE user_id = ?`).bind(JSON.stringify(stored), member.user_id).run();
   return next;
 }
@@ -265,20 +453,50 @@ const mustChange = (res: { meta?: { changes?: number } }) => {
   if (Number(res.meta?.changes ?? 0) === 0) throw new ActionError('This trade changed a moment ago. Look at it again and retry.', 409);
 };
 
-const openFor = (env: Env, member: Member, signalId: number) => env.DB.prepare(`SELECT id FROM member_positions WHERE user_id = ? AND signal_id = ? AND status = 'open'`).bind(member.user_id, signalId).first();
+const openFor = (env: Env, member: Member, signalId: number) => env.DB.prepare(`SELECT id FROM member_positions WHERE user_id = ? AND signal_id = ? AND status IN ('open', 'pending')`).bind(member.user_id, signalId).first();
 
 export async function memberFollow(env: Env, member: Member, signalId: number): Promise<void> {
   const sig = mapSignal(await memberSignal(env, signalId));
   if (!tradable(sig)) throw new ActionError('This signal has missing parts, so it cannot be traded.');
-  if ((sig.direction as Direction) !== 'long') throw new ActionError('Only buy signals can be traded.');
+  const direction = sig.direction as Direction;
   if (await openFor(env, member, signalId)) throw new ActionError('You already have this trade open.');
+  const live = member.settings.mode === 'live';
   const ctx = makePriceContext(env);
-  const ref = await ctx.resolve(sig.pair as string);
+  let ex: ExchangeAdapter | null = null;
+  let quote: 'USD' | 'USDT' | 'USDC' | undefined;
+  let cash: number;
+  if (live) {
+    ex = await memberExchange(env, member.user_id);
+    if (!ex) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
+    const read = await loadMemberKrakenCash(env, member.user_id, 0);
+    if (!read.ok) throw new ActionError(`Kraken balance could not be read: ${read.error}. No trade was taken.`, 502);
+    const picked = pickCash(read.cash);
+    if (!picked) throw new ActionError('No USD, USDT or USDC cash in your Kraken account.');
+    quote = picked.quote;
+    cash = picked.amount;
+  } else {
+    const account = await env.DB.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM members m WHERE m.user_id = ?`).bind(member.user_id).first<Record<string, unknown>>();
+    cash = freeCash(member.settings, account ?? {});
+  }
+  const ref = await ctx.resolve(sig.pair as string, quote);
   const price = ref ? await ctx.price(ref) : null;
   if (!ref || price === null) throw new ActionError(`No Kraken price for ${sig.pair} right now.`);
-  const account = await env.DB.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM members m WHERE m.user_id = ?`).bind(member.user_id).first<Record<string, unknown>>();
-  const plan = planEntry(env, member.user_id, member.settings, sig, ref, price, freeCash(member.settings, account ?? {}), {});
+  const stopLoss = sig.stop_loss as number;
+  if (direction === 'long' ? stopLoss >= price : stopLoss <= price) throw new ActionError('The price is already past the stop loss.');
+  const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
+  if (direction === 'short' && pairMax < 2) throw new ActionError('Kraken spot margin is not available for this pair on the short side.');
+  const leverage = maxLeverageForStop(pairMax, member.settings.max_leverage, price, stopLoss);
+  const plan = planEntry(env, member.user_id, member.settings, sig, ref, price, cash, { direction, leverage, liveEx: ex });
   if (!plan.ok) throw new ActionError(plan.note);
+  if (live && ex) {
+    const res = await plan.statement.run();
+    const posId = Number(res.meta?.last_row_id ?? 0);
+    if (!(posId > 0)) throw new ActionError('You already have this trade open.');
+    const sent = await sendMemberLiveEntry(env, member.user_id, sig.id, posId, ref, ex);
+    if (!sent.ok) throw new ActionError(`Kraken rejected the order: ${sent.error}`, 502);
+    await outcomeStatement(env, member.user_id, sig.id, 'followed', `Live position #${posId}`).run();
+    return;
+  }
   await env.DB.batch([plan.statement, outcomeStatement(env, member.user_id, sig.id, 'followed', null)]);
 }
 
@@ -295,9 +513,20 @@ export async function memberClose(env: Env, member: Member, id: number, percent:
   const ref = pos.symbol ? await ctx.bySymbol(pos.symbol) : null;
   const price = ref ? await ctx.price({ ...ref, pair: pos.pair }) : null;
   if (price === null) throw new ActionError('Kraken did not send a price. Try again in a moment.', 503);
+  const livePrefix = pos.mode === 'live' ? 'Kraken order sent. ' : '';
+  if (pos.mode === 'live') {
+    const ex = await memberExchange(env, member.user_id);
+    if (!ex) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
+    if (!ref) throw new ActionError('No Kraken market is known for this trade');
+    const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
+    const side: 'BUY' | 'SELL' = pos.direction === 'short' ? 'BUY' : 'SELL';
+    const leverage = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
+    const r = await ex.closePosition({ symbol: ref.symbol, base: ref.base, baseAsset: ref.baseAsset, qty: closeQty, side, lotDecimals: ref.lotDecimals, leverage });
+    if (!r.ok) throw new ActionError(`Kraken ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+  }
   const { closeQty, pnl, fee, remaining, fully } = planClose(pos, pct, price, member.settings.fee_pct);
   const now = new Date().toISOString();
-  const entry: LogEntry = { ts: now, type: fully ? 'manual_close' : 'partial_close', price, qty: closeQty, pnl, message: `You closed ${fully ? 'the trade' : `${pct}%`} at ${price}. Result ${round(pnl, 4)}.` };
+  const entry: LogEntry = { ts: now, type: fully ? 'manual_close' : 'partial_close', price, qty: closeQty, pnl, message: `${livePrefix}You closed ${fully ? 'the trade' : `${pct}%`} at ${price}. Result ${round(pnl, 4)}.` };
   mustChange(
     await env.DB.prepare(
       `UPDATE member_positions SET qty = ?, realized_pnl = ?, fees = ?, current_price = ?, status = ?, closed_at = ?, close_reason = ?, log = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'open' AND updated_at = ?`,
@@ -305,6 +534,15 @@ export async function memberClose(env: Env, member: Member, id: number, percent:
       .bind(fully ? 0 : remaining, round(pos.realized_pnl + pnl, 8), round(pos.fees + fee, 8), price, fully ? 'closed' : 'open', fully ? now : null, fully ? reason : null, addLog(log, [entry]), now, id, member.user_id, pos.updated_at)
       .run(),
   );
+}
+
+/** Cancel a member's pending limit order (on Kraken too when it is a live order). */
+export async function memberCancelOrder(env: Env, member: Member, id: number): Promise<void> {
+  const raw = await env.DB.prepare(`SELECT * FROM member_positions WHERE id = ? AND user_id = ?`).bind(id, member.user_id).first<Record<string, unknown>>();
+  if (!raw) throw new ActionError('Order not found', 404);
+  const pos = mapPosition(raw);
+  if (pos.status !== 'pending') throw new ActionError(pos.status === 'open' ? 'This order already filled. Close the trade instead.' : 'This order is no longer pending');
+  await cancelPendingManual(env, pos, member.user_id);
 }
 
 export async function memberEdit(env: Env, member: Member, id: number, patch: { stopLoss?: unknown; takeProfits?: unknown }): Promise<void> {
@@ -332,12 +570,26 @@ export async function memberApply(env: Env, member: Member, signalId: number, ac
   else throw new ActionError('Unknown action');
 }
 
+/** Practice-only actions must never strand real-money positions or live limit orders on Kraken. */
+async function assertPracticeChange(env: Env, member: Member): Promise<void> {
+  if (member.settings.mode === 'live') throw new ActionError('Switch your desk back to paper before you reset or change your practice balance.');
+  if ((await memberOpenLive(env, member.user_id)) > 0) {
+    throw new ActionError('You still have live positions or live limit orders open. Close or cancel them before you reset or change your practice balance.');
+  }
+}
+
+/** Clear a member's practice trades. Live positions are never touched. */
 export async function memberReset(env: Env, member: Member): Promise<void> {
-  await env.DB.batch(['member_positions', 'member_signals'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)));
+  await assertPracticeChange(env, member);
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM member_positions WHERE user_id = ? AND mode = 'paper'`).bind(member.user_id),
+    env.DB.prepare(`DELETE FROM member_signals WHERE user_id = ?`).bind(member.user_id),
+  ]);
 }
 
 /** Set a member's practice balance. With `reset`, their practice trades are cleared first. */
 export async function setMemberBalance(env: Env, member: Member, amountRaw: unknown, opts: { reset?: boolean } = {}): Promise<Settings> {
+  await assertPracticeChange(env, member);
   const amount = parsePracticeBalance(amountRaw);
   const next = await updateMemberSettings(env, member, { starting_equity: amount });
   if (opts.reset) await memberReset(env, member);
@@ -370,7 +622,6 @@ function memberOutcome(r: Record<string, unknown>, sig: SignalRow, member: Membe
   if (sig.kind === 'noise') return ['ignored', null];
   if ((sig.post?.posted_at ?? '') < member.joined_at) return ['backfill', 'Posted before you joined.'];
   if (r.shared_status) return [String(r.shared_status), (r.shared_note as string | null) ?? null];
-  if (sig.direction === 'short') return ['skipped_spot_short', 'Only buy signals are traded here.'];
   if (sig.needs_review || !tradable(sig)) return ['needs_review', null];
   return ['not_followed', null];
 }
@@ -379,7 +630,7 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
   const now = new Date().toISOString();
   const { settings } = member;
   const id = member.user_id;
-  const [signalRes, posRes, changeRes, owner, poll, cron] = await Promise.all([
+  const [signalRes, posRes, changeRes, owner, poll, cron, keys, hasKeys] = await Promise.all([
     env.DB.prepare(
       `SELECT ${SIGNAL_POST_COLUMNS}, ms.status AS member_status, ms.note AS member_note, sc.status AS shared_status, sc.note AS shared_note, sc.ai_call AS shared_call
        FROM signals s JOIN posts p ON p.uid = s.uid
@@ -394,6 +645,8 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     loadSettings(env),
     getJsonMeta<{ at: number; channels?: Record<string, { at: number; ok: boolean }> }>(env, 'last_poll_result'),
     getJsonMeta<{ at: number; ok: boolean }>(env, 'last_cron'),
+    userKeysStatus(env, id),
+    hasUserExchange(env, id),
   ]);
 
   const signals = signalRes.results.map((r) => {
@@ -414,16 +667,46 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
   const { openPositions, trades, stats, equityCurve } = buildLedger(positions, settings);
   const events: Record<number, TradeEvent[]> = {};
   for (const r of posRes.results.slice(0, 150)) events[Number(r.id)] = safeJson<LogEntry[]>(r.log as string, []).map((e, i) => ({ ...e, id: i, position_id: Number(r.id) }));
-  const tied = openPositions.reduce((sum, p) => sum + (p.entry_price ?? 0) * p.qty, 0);
+  // Paper cash tied = margin of open positions and pending limit orders (notional / leverage).
+  const tied = openPositions.reduce((sum, p) => sum + (p.margin ?? (p.entry_price ?? p.planned_entry ?? 0) * p.qty), 0);
   const banked = positions.reduce((sum, p) => sum + p.realized_pnl, 0);
 
   const counts = new Map<string, number>();
   for (const s of signals) counts.set(s.channel, (counts.get(s.channel) ?? 0) + 1);
   const channels = (await loadChannels(env, owner)).filter((c) => c.enabled);
-  const ai = getAiStatus(env, await keylessAiProblems(env), await loadCustomModels(env));
   const at = (ms?: number) => (ms ? new Date(ms).toISOString() : null);
   // Private error texts can name the owner's feeds, so members only learn that a read failed.
   const pollOk = poll?.channels ? channels.every((c) => poll.channels?.[c.handle]?.ok !== false) : null;
+
+  // The member's own account: their key status, their Kraken cash when they brought keys.
+  let exchange: AppState['exchange'];
+  if (hasKeys && keys.exchange) {
+    const read = await loadMemberKrakenCash(env, id, 20_000);
+    exchange = {
+      name: 'Kraken',
+      configured: true,
+      apiKeyHint: keys.exchange.hint,
+      missing: [],
+      canTrade: true,
+      note: 'Your own Kraken account. Live orders, limit orders and copy trades use only your keys and your cash.',
+      cash: read.ok ? { ...read.cash, total: round(read.cash.USD + read.cash.USDT + read.cash.USDC, 4), at: read.at } : null,
+      cashError: read.ok ? null : read.error,
+    };
+  } else {
+    exchange = {
+      name: 'Kraken',
+      configured: false,
+      apiKeyHint: null,
+      missing: ['your Kraken API key and secret'],
+      canTrade: false,
+      note: 'Add your own Kraken API key and secret in Settings → My keys to copy trades live. Paper mode works without keys.',
+      cash: null,
+      cashError: null,
+    };
+  }
+  const ai: AppState['ai'] = keys.ai
+    ? { provider: 'openai-compatible', model: keys.ai.model, vision: false, ready: true, note: 'Your agent and automations use your own AI key.', models: [] }
+    : { provider: 'openai-compatible', model: '', vision: false, ready: false, note: 'Add your own AI key in Settings → My keys to use your agent and automations.', models: [] };
 
   return {
     now,
@@ -431,7 +714,7 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     people: null,
     locked: false,
     needsToken: false,
-    liveAvailable: false,
+    liveAvailable: hasKeys,
     settings,
     account: { equity: stats.equity, startingEquity: settings.starting_equity, freePaperCash: Math.max(0, round(settings.starting_equity + banked - tied, 4)) },
     stats,
@@ -440,8 +723,8 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     positions: openPositions,
     trades,
     events,
-    exchange: { name: 'Kraken', configured: false, apiKeyHint: null, missing: [], canTrade: false, note: '', cash: null, cashError: null },
-    ai: { provider: ai.provider, model: '', vision: false, ready: ai.ready, note: '', models: [] },
+    exchange,
+    ai,
     sync: {
       last_poll_at: at(poll?.at),
       last_poll_ok: pollOk,
@@ -479,5 +762,6 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     board: await loadBoard(env, id),
     agent: await agentOn(env, id),
     asked_agent: (await env.DB.prepare(`SELECT user_id FROM agent_chats WHERE user_id = ?`).bind(id).first()) !== null,
+    keys,
   };
 }

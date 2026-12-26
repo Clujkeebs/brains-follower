@@ -40,7 +40,7 @@ export const AUTOMATION_PRESETS: AutomationPreset[] = [
     name: 'Signal triage',
     text: 'Reviews waiting signals and may trade the clear ones',
     instruction:
-      'Review the latest signals that are waiting for a decision. For a clear buy signal that fits my settings and limits, open the trade. Ignore signals that are shorts, invalid or do not fit my rules. Change nothing else. Tell me what you did in a few sentences.',
+      'Review the latest signals that are waiting for a decision. For a clear buy or short signal that fits my settings and limits, open the trade. Ignore signals that are invalid or do not fit my rules. Change nothing else. Tell me what I did in a few sentences.',
     every_minutes: 30,
     daily_at: '',
     weekdays_only: false,

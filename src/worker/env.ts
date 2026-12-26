@@ -58,7 +58,7 @@ export interface Env {
   POLL_INTERVAL_SEC?: string;
   /** Exchange name for live mode. Default: kraken. */
   EXCHANGE?: string;
-  /** Kraken API key (permissions: Query Funds + Create & modify orders, never withdrawals). */
+  /** Kraken API key for the owner desk (permissions: Query Funds, Query Orders, Create/Cancel orders; never withdrawals). */
   KRAKEN_API_KEY?: string;
   KRAKEN_API_SECRET?: string;
   /** Override for the Kraken API host. Default: https://api.kraken.com. */
@@ -75,6 +75,11 @@ export interface Env {
   KILO_MODEL?: string;
   /** Kilo vision model id used for attached images. Default: nvidia/nemotron-3.5-super-vl:free. Set to "off" to skip images. */
   KILO_VISION_MODEL?: string;
+  /**
+   * Secret that encrypts the keys members save themselves (Settings → My keys). Any long random
+   * string. When unset, OWNER_TOKEN (else CRON_KEY) is used. Changing it makes saved keys unreadable.
+   */
+  KEYS_SECRET?: string;
   /** Secret for the protected /api/cron endpoint that external schedulers call. */
   CRON_KEY?: string;
   /** Optional second scheduler key, so a backup scheduler keeps working when the first one is late. */

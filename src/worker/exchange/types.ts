@@ -1,6 +1,7 @@
 // Pluggable exchange layer for LIVE mode.
-// Kraken (cash account, spot) is implemented. Paper mode never touches this code.
-// Keys always come from environment variables (Wrangler secrets / Sites secrets).
+// Kraken (spot: cash by default, spot margin when leverage > 1) is implemented. Paper mode
+// never touches this code. Keys come from environment secrets (the owner) or from the person's
+// own encrypted key store (every member who goes live brings their own Kraken account).
 
 /** Free cash per cash currency. All three count as $1 each. */
 export interface CashBalances {
@@ -15,9 +16,9 @@ export interface MarketOrderRequest {
   /** Kraken pair name (altname), e.g. XBTUSD. */
   symbol: string;
   side: 'BUY' | 'SELL';
-  /** Sell: base coin quantity. */
+  /** Base coin quantity (always used for sells and for every margin order). */
   qty: number;
-  /** Buy: quote cash to spend (USD/USDT/USDC). Buys never use more than this. */
+  /** Cash buy at 1x: quote cash to spend (USD/USDT/USDC). Buys never use more than this. */
   quoteAmount?: number;
   /** Base coin name (e.g. XBT) for notes and error text. */
   base?: string;
@@ -26,6 +27,32 @@ export interface MarketOrderRequest {
   /** Max decimals allowed for the base quantity on this pair. */
   lotDecimals?: number;
   clientOrderId?: string;
+  /** 1 = cash (default). 2-20 = Kraken spot margin: the order uses leverage and volume is in base units. */
+  leverage?: number;
+}
+
+export interface LimitOrderRequest {
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  /** Base coin quantity to buy or sell. */
+  qty: number;
+  limitPrice: number;
+  leverage?: number;
+  base?: string;
+  lotDecimals?: number;
+  /** Price decimals allowed for this pair. */
+  pairDecimals?: number;
+  timeInForce?: 'GTC' | 'IOC';
+  clientOrderId?: string;
+}
+
+/** What Kraken says about one order (used to see if a limit order filled). */
+export interface OrderStatus {
+  status: 'open' | 'closed' | 'canceled' | 'expired' | 'pending' | 'unknown';
+  /** Average fill price when Kraken reports it, else the order price. */
+  price: number | null;
+  /** Base quantity that was executed. */
+  volExec: number;
 }
 
 export interface ExchangeResult<T = unknown> {
@@ -48,7 +75,14 @@ export interface ExchangeAdapter {
   /** Free cash in USD, USDT and USDC. */
   getCash(): Promise<ExchangeResult<CashBalances>>;
   placeMarketOrder(req: MarketOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>>;
-  /** Sell at most qty coins (and never more than the free balance) to close or partly close a long. No leverage. */
+  /** Resting limit order (GTC by default). */
+  placeLimitOrder?(req: LimitOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>>;
+  /**
+   * Close all or part of a position with a market order on the opposite side.
+   * Cash long (leverage 1): sells at most qty coins and never more than the free balance.
+   * Margin (leverage > 1): sends the opposite-side order for the tracked quantity; Kraken nets
+   * it against the open margin position (first in, first out).
+   */
   closePosition(req: {
     symbol: string;
     base: string;
@@ -56,5 +90,10 @@ export interface ExchangeAdapter {
     qty: number;
     side: 'BUY' | 'SELL';
     lotDecimals?: number;
+    leverage?: number;
   }): Promise<ExchangeResult<{ orderId?: string }>>;
+  /** Status of one order (limit order fills, cancellations). */
+  getOrder?(orderId: string): Promise<ExchangeResult<OrderStatus>>;
+  /** Cancel one open order. */
+  cancelOrder?(orderId: string): Promise<ExchangeResult<{ count?: number }>>;
 }

@@ -227,7 +227,8 @@ describe('single-channel database migration (ensureSchema)', () => {
     expect(settings.poll_interval_sec).toBe(120);
     expect(settings.position_size_pct).toBe(100);
     expect(settings.risk_cap_pct).toBe(100);
-    expect(settings.max_leverage).toBe(1);
+    // A stored leverage cap inside 1..20 is kept (10 here); higher values clamp to 20.
+    expect(settings.max_leverage).toBe(10);
     expect(settings.channels).toEqual({});
     expect('risk_pct' in settings).toBe(false);
     expect('ai_gate' in settings).toBe(false);

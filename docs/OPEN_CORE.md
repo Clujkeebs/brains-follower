@@ -16,7 +16,10 @@ Everything in the core repository is MIT licensed (see root `LICENSE`):
 - Desk rules: minimum AI confidence, minimum reward:risk, max open positions, max new
   trades per day, and free-text rules sent to the AI.
 - Paper account, position management, trade log, equity curve.
-- Opt-in live trading on a Kraken spot cash account (buys only, long only, max 1x).
+- Opt-in live trading on a Kraken spot account: long and short, market and limit orders,
+  maximum leverage per pair (capped by the max leverage setting and the stop loss).
+- Trade ticket, copy trading on each member's own Kraken account with their own encrypted
+  keys, bring-your-own AI keys for members, and an agent that can trade in live mode.
 - The full dashboard UI, API, D1 schema and tests.
 
 You can self-host it, fork it, rebrand it, embed it in a service, or run it for your own
@@ -33,7 +36,7 @@ Planned commercial additions (not shipped in the open core):
 
 - Managed hosting: the desk runs for you, with scheduled sync, updates and backups.
 - Team workspaces: several owners, roles, audit log.
-- Extra exchange adapters and order types (limit entries, break-even automation).
+- Extra exchange adapters and order types (break-even automation, trailing stops).
 - Alert channels and notifications (email, chat webhooks).
 - Priority support and setup help.
 

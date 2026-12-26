@@ -10,6 +10,7 @@ import type { Env } from '../env';
 import { cleanSettings, getJsonMeta, safeJson, setMeta } from '../db';
 import { OWNER_ID } from './alerts';
 import { ActionError } from './common';
+import { hasUserExchange } from './keys';
 
 export const SIGNUP_KEY = 'signup';
 export const DEFAULT_MAX_MEMBERS = 100;
@@ -35,6 +36,8 @@ export interface Member {
   name: string;
   settings: Settings;
   joined_at: string;
+  /** True when the member has saved their own Kraken API key (Settings → My keys). */
+  hasKeys?: boolean;
 }
 
 export function authConfigured(env: Env): boolean {
@@ -65,17 +68,31 @@ export async function loadMember(env: Env, sub: string): Promise<Member | null> 
   const row = await env.DB.prepare(`SELECT * FROM members WHERE user_id = ?`).bind(sub).first<Record<string, unknown>>();
   if (!row) return null;
   if (row.status !== 'active') throw new ActionError('The owner of this site has paused your account.', 403);
-  return mapMember(env, row);
+  return mapMember(env, row, await hasUserExchange(env, sub));
 }
 
-export function mapMember(env: Env, row: Record<string, unknown>): Member {
+/**
+ * Build a member from their stored row. A member desk can be live ONLY when the member has their
+ * own Kraken keys saved and confirmed the keys are trade-only. The owner's keys are never reachable.
+ */
+export function mapMember(env: Env, row: Record<string, unknown>, hasKeys = false): Member {
   const stored = safeJson<Partial<Settings>>(row.settings as string, {});
+  const clean = cleanSettings(env, stored);
+  const live = hasKeys && stored.live_confirmed_trade_only === true && !!stored.live_enabled_at && clean.mode === 'live';
   return {
     user_id: String(row.user_id),
     name: String(row.name),
-    // A member desk is always paper. The owner's Kraken keys are never reachable from it.
-    settings: { ...cleanSettings(env, stored), mode: 'paper', custom_rules: '', channels: {}, live_confirmed_trade_only: false, live_enabled_at: null },
+    settings: {
+      ...clean,
+      mode: live ? 'live' : 'paper',
+      custom_rules: '',
+      channels: {},
+      live_confirmed_trade_only: live,
+      live_confirmed_at: live ? clean.live_confirmed_at : null,
+      live_enabled_at: live ? clean.live_enabled_at : null,
+    },
     joined_at: String(row.joined_at),
+    hasKeys,
   };
 }
 
@@ -131,8 +148,11 @@ export async function countMemberAction(env: Env, member: Member): Promise<void>
 
 /** Remove a member's account and everything stored about them. */
 export async function leaveDesk(env: Env, member: Member): Promise<void> {
+  if (member.settings.mode === 'live') throw new ActionError('Switch your desk back to paper before you delete your account.');
+  const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM member_positions WHERE user_id = ? AND mode = 'live' AND status IN ('open', 'pending')`).bind(member.user_id).first<{ n: number }>();
+  if (Number(open?.n ?? 0) > 0) throw new ActionError('You still have live positions or live limit orders open. Close or cancel them before you delete your account.');
   await env.DB.batch(
-    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'agent_automations', 'agent_runs', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
+    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'agent_automations', 'agent_runs', 'user_ai', 'user_exchange', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
   );
 }
 

@@ -11,6 +11,9 @@ const IDEAS = ['How is my account doing?', 'Review my open trades', 'Why was the
 const CHANGE_TOOLS = new Set([
   'close_trade',
   'move_stop',
+  'open_trade',
+  'place_limit_order',
+  'cancel_order',
   'follow_signal',
   'ignore_signal',
   'update_settings',
@@ -56,9 +59,14 @@ function StepList({ steps }: { steps: AgentStep[] }) {
   );
 }
 
-export function AgentView({ state, busy, onAct, refresh }: { state: AppState; busy: boolean; onAct: Act; refresh: () => Promise<void> }) {
+export function AgentView({ state, busy, onAct, refresh, go }: { state: AppState; busy: boolean; onAct: Act; refresh: () => Promise<void>; go?: (to: string) => void }) {
   const live = state.settings.mode === 'live';
   const me = state.viewer;
+  const member = me.role === 'member';
+  const openKeys = () => {
+    if (go) go('settings/keys');
+    else window.location.hash = '#/settings/keys';
+  };
   const [messages, setMessages] = useState<AgentMessage[] | null>(null);
   const [left, setLeft] = useState<number | null>(null);
   const [text, setText] = useState('');
@@ -209,8 +217,8 @@ export function AgentView({ state, busy, onAct, refresh }: { state: AppState; bu
           <h1>Agent</h1>
           <p className="lede">
             {live
-              ? 'It reads your desk, checks trades and reports back. Real money is on, so it only reads.'
-              : 'It works on your desk with real tools: it reads your trades, signals, alerts and automations, and can change them for you, step by step.'}
+              ? `It works on your desk with real tools. Real money is on: any trade, limit order or change it makes is a real Kraken order on ${member ? 'your own account' : 'your Kraken account'}.`
+              : 'It works on your desk with real tools: it reads your trades, signals, alerts and automations, and can open trades, place limit orders, move stops and change settings for you, step by step.'}
           </p>
         </div>
         <dl className="agent-id" aria-label="Who this agent is and who it works for">
@@ -224,10 +232,22 @@ export function AgentView({ state, busy, onAct, refresh }: { state: AppState; bu
           </div>
           <div>
             <dt>Desk</dt>
-            <dd>{live ? 'Real money · read only' : 'Practice money · can make changes'}</dd>
+            <dd>{live ? 'Real money · can make changes' : 'Practice money · can make changes'}</dd>
           </div>
         </dl>
       </header>
+
+      {!state.ai.ready && (
+        <div className="notice warn" role="status">
+          <p>
+            <b>{member ? 'Add your own AI key first.' : 'No AI model is answering.'}</b>{' '}
+            {member ? 'Your agent and automations use your own AI key. It is stored encrypted and never shown again.' : 'Check the models and key secrets in Settings → AI models.'}
+          </p>
+          <button className="btn" type="button" onClick={() => (member ? openKeys() : go?.('settings/ai'))}>
+            {member ? 'Open My keys' : 'Open AI models'}
+          </button>
+        </div>
+      )}
 
       <Section
         title="Automations"
@@ -268,7 +288,7 @@ export function AgentView({ state, busy, onAct, refresh }: { state: AppState; bu
                     <p className="auto-when">
                       <span>{scheduleText(a)}</span>
                       {a.allow_changes ? (
-                        <span className={`badge ${live ? 'quiet' : 'warn'}`}>{live ? 'read only: real money' : 'can make changes'}</span>
+                        <span className="badge warn">{live ? 'can make changes · real money' : 'can make changes'}</span>
                       ) : (
                         <span className="badge quiet">read only</span>
                       )}

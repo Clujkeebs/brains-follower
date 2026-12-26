@@ -4,7 +4,8 @@
 //  - Every tool is scoped to one desk: the owner (OWNER_ID) or one member. Nothing else is reachable.
 //  - Read tools use the same rows the dashboard shows for that desk. Change tools call the same
 //    functions the buttons call, so every limit and check of the normal routes still applies.
-//  - Change tools run only for practice money. With real money on (live mode) the agent is read-only.
+//  - Change tools run when the run allows changes (agent chat, or an automation with
+//    allow_changes). In live mode they send real orders on the desk's own Kraken account.
 //  - A failed tool returns { ok: false, detail } with a plain message; the agent loop passes it back
 //    to the AI so it can adjust or tell the person what went wrong.
 
@@ -20,7 +21,8 @@ import { createAutomation, deleteAutomation, getAutomation, listAutomations, sch
 import { approveSignal, closePositionManual, editPositionManual, ignoreSignal } from './positions';
 import { setPaperBalance, updateSettings } from './state';
 import { agentOn, loadMember, type Member } from './people';
-import { memberClose, memberEdit, memberFollow, memberIgnore, setMemberBalance, updateMemberSettings } from './members';
+import { memberCancelOrder, memberClose, memberEdit, memberFollow, memberIgnore, setMemberBalance, updateMemberSettings } from './members';
+import { cancelPendingManual, openManualTrade } from './trade';
 
 export interface AgentScope {
   userId: string;
@@ -46,19 +48,32 @@ export const AGENT_TOOL_SPECS: AgentToolSpec[] = [
   { name: 'list_alerts', kind: 'read', args: '{}', help: 'Price alerts on this desk.' },
   { name: 'list_automations', kind: 'read', args: '{}', help: 'Automations on this desk with schedule, on/off state and last result.' },
   { name: 'close_trade', kind: 'change', args: '{"trade_id":<id from list_trades>,"percent":100}', help: 'Close an open trade fully (percent 100) or partly (1 to 99).' },
-  { name: 'move_stop', kind: 'change', args: '{"trade_id":<id from list_trades>,"price":95.5}', help: 'Move the stop loss of an open trade. It must stay below the current price and below the targets.' },
-  { name: 'follow_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Open a trade from a buy signal, with the desk settings and limits.' },
+  { name: 'move_stop', kind: 'change', args: '{"trade_id":<id from list_trades>,"price":95.5}', help: 'Move the stop loss of an open trade. For a long it stays at or below the entry; for a short at or above the entry.' },
+  {
+    name: 'open_trade',
+    kind: 'change',
+    args: '{"coin":"BTC","side":"buy|sell","order_type":"market|limit","limit_price":60000,"stop_loss":58000,"take_profits":[65000],"amount":100,"percent":100,"leverage":10}',
+    help: 'Open a trade by hand at market (or as a limit order). side buy = long, sell = short (short needs spot margin). The stop loss is required. Leverage defaults to the most Kraken allows for the coin and the stop, up to the desk max; give a lower whole number to override. amount is the USD margin to use (else percent of free cash, else all free cash). No take_profits = one target at 2x risk. In live mode this is a real order on Kraken.',
+  },
+  {
+    name: 'place_limit_order',
+    kind: 'change',
+    args: '{"coin":"BTC","side":"buy|sell","limit_price":60000,"stop_loss":58000,"take_profits":[65000],"amount":100,"leverage":10}',
+    help: 'Place a limit order that waits for the price (buy limit fills at or below the limit, sell limit at or above). It is cancelled after 24 hours. Same fields as open_trade. In live mode the order rests on Kraken.',
+  },
+  { name: 'cancel_order', kind: 'change', args: '{"trade_id":<id from list_trades with status pending>}', help: 'Cancel a pending limit order (on Kraken too when live).' },
+  { name: 'follow_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Open a trade from a signal, long or short, with the desk settings, the maximum leverage and the desk limits. A live desk sends the order to its own Kraken account.' },
   { name: 'ignore_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Mark a signal as ignored (no trade).' },
   {
     name: 'update_settings',
     kind: 'change',
-    args: '{"preset":"Careful|Balanced|All in"} or {"follow_new":true,"position_size_pct":35,"risk_cap_pct":2.5,"max_open_positions":3,"max_trades_per_day":5,"min_ai_confidence_pct":60,"min_reward_risk":1}',
-    help: 'Change trading settings. Include only what should change. "Safer" or "more careful" means the Careful preset. max_open_positions and max_trades_per_day of 0 mean no limit.',
+    args: '{"preset":"Careful|Balanced|All in"} or {"follow_new":true,"position_size_pct":35,"risk_cap_pct":2.5,"max_leverage":20,"max_open_positions":3,"max_trades_per_day":5,"min_ai_confidence_pct":60,"min_reward_risk":1}',
+    help: 'Change trading settings. Include only what should change. "Safer" or "more careful" means the Careful preset. max_leverage is a whole number 1 to 20 (upper limit; trades use the most Kraken allows up to it). max_open_positions and max_trades_per_day of 0 mean no limit.',
   },
   { name: 'set_practice_balance', kind: 'change', args: '{"amount":2500}', help: 'Set the practice balance again ($10 to $100,000,000). This clears all practice trades first, so use it only when asked to start over.' },
   { name: 'add_price_alert', kind: 'change', args: '{"coin":"BTC","price":70000}', help: 'Add a price alert. Up to 10 alerts on a desk.' },
   { name: 'remove_price_alert', kind: 'change', args: '{"alert_id":<id from list_alerts>}', help: 'Remove a price alert.' },
-  { name: 'create_automation', kind: 'change', args: '{"name":"Morning briefing","instruction":"What to do each run","every_minutes":60,"allow_changes":false}', help: 'Create an automation. Use every_minutes (15 to 10080) or daily_at "HH:MM" in UTC with optional weekdays_only. allow_changes lets it trade or change things (practice money only).' },
+  { name: 'create_automation', kind: 'change', args: '{"name":"Morning briefing","instruction":"What to do each run","every_minutes":60,"allow_changes":false}', help: 'Create an automation. Use every_minutes (15 to 10080) or daily_at "HH:MM" in UTC with optional weekdays_only. allow_changes lets it trade or change things (real orders too when live mode is on).' },
   { name: 'update_automation', kind: 'change', args: '{"id":<id from list_automations>,"enabled":false}', help: 'Change an automation: enabled (on/off), name, instruction, schedule, or allow_changes. Include only what should change.' },
   { name: 'delete_automation', kind: 'change', args: '{"id":<id from list_automations>}', help: 'Delete an automation.' },
 ];
@@ -121,6 +136,12 @@ function tradeView(p: PositionRow) {
     trade_id: p.id,
     coin: p.pair,
     status: p.status,
+    direction: p.direction,
+    mode: p.mode,
+    entry_type: p.entry_type,
+    leverage: p.leverage_used ?? p.leverage,
+    margin_usd: p.margin !== null ? round(p.margin, 2) : undefined,
+    planned_entry: p.planned_entry ?? undefined,
     opened: p.filled_at ?? p.created_at,
     closed: p.closed_at,
     entry_price: p.entry_price,
@@ -231,7 +252,7 @@ function listSignals(state: AppState, args: Record<string, unknown>) {
       what_happened: s.follow_status,
       why: (s.follow_note ?? '').slice(0, 160) || undefined,
       ai_reason: aiReason(s) || undefined,
-      can_manage: s.direction === 'long' && s.stop_loss !== null && s.take_profits.length > 0,
+      can_manage: s.stop_loss !== null && s.take_profits.length > 0,
     })),
   };
 }
@@ -282,6 +303,11 @@ function toolLabel(name: string, args: Record<string, unknown>): string {
       return `Close trade #${Number(args.trade_id) || '?'}`;
     case 'move_stop':
       return `Move stop on trade #${Number(args.trade_id) || '?'}`;
+    case 'open_trade':
+    case 'place_limit_order':
+      return `${name === 'place_limit_order' ? 'Place limit order' : 'Open trade'} on ${coinOf(args.coin || args.pair) || 'coin'}`;
+    case 'cancel_order':
+      return `Cancel order #${Number(args.trade_id ?? args.id) || '?'}`;
     case 'follow_signal':
       return `Follow signal #${Number(args.signal_id) || '?'}`;
     case 'ignore_signal':
@@ -326,6 +352,7 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
           trades_automatically: s.follow_new,
           percent_of_cash_per_trade: s.position_size_pct,
           max_loss_percent_per_trade: s.risk_cap_pct,
+          max_leverage: s.max_leverage,
           ai_must_be_percent_sure: s.min_ai_confidence_pct ?? 0,
           min_reward_to_risk: s.min_reward_risk ?? 0,
           max_open_trades: s.max_open_positions || 'no limit',
@@ -412,6 +439,38 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
       const stop = after?.stop_loss ?? price;
       return { ok: true, label, detail: `Stop for ${before.pair} trade #${id} is now ${stop}.`, data: after ? tradeView(after) : undefined, changed: true };
     }
+    case 'open_trade':
+    case 'place_limit_order': {
+      const isLimit = name === 'place_limit_order' || String(a.order_type ?? '').toLowerCase() === 'limit';
+      const coin = coinOf(a.coin ?? a.pair);
+      if (!coin) throw new ActionError('Name a coin, for example BTC');
+      const side = String(a.side ?? a.direction ?? 'buy').toLowerCase();
+      const label = `${isLimit ? 'Place limit order' : 'Open trade'}: ${side === 'sell' || side === 'short' ? 'short' : 'long'} ${coin}`;
+      const res = await openManualTrade(env, scope.userId, {
+        coin,
+        side,
+        order_type: isLimit ? 'limit' : 'market',
+        limit_price: a.limit_price ?? a.price ?? a.entry,
+        stop_loss: a.stop_loss ?? a.stop,
+        take_profits: a.take_profits ?? a.targets,
+        amount: a.amount,
+        percent: a.percent,
+        leverage: a.leverage,
+      });
+      const after = await oneTrade(env, scope, res.id);
+      return { ok: true, label, detail: `${res.message} Trade #${res.id}.`, data: after ? tradeView(after) : { trade_id: res.id, message: res.message }, changed: true };
+    }
+    case 'cancel_order': {
+      const id = Math.trunc(num(a.trade_id ?? a.id) ?? 0);
+      const before = await oneTrade(env, scope, id);
+      if (!before) throw new ActionError('Order not found on this desk', 404);
+      if (before.status !== 'pending') throw new ActionError('Only pending limit orders can be cancelled');
+      const label = `Cancel ${before.pair} limit order #${id}`;
+      if (scope.role === 'owner') await cancelPendingManual(env, before, scope.userId);
+      else await memberCancelOrder(env, scope.member as Member, id);
+      const after = await oneTrade(env, scope, id);
+      return { ok: true, label, detail: `${before.pair} order #${id} cancelled.`, data: after ? tradeView(after) : undefined, changed: true };
+    }
     case 'follow_signal': {
       const id = Math.trunc(num(a.signal_id ?? a.id) ?? 0);
       if (id <= 0) throw new ActionError('Give a signal_id from list_signals');
@@ -426,7 +485,10 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
       }
       if (!row) return { ok: true, label, detail: `Signal #${id} was followed.`, changed: true };
       const pos = mapPosition(row);
-      const detail = pos.status === 'pending' ? `Order placed for ${pos.pair} (trade #${pos.id}); it fills when price reaches ${pos.planned_entry}.` : `${pos.pair} trade #${pos.id} opened at ${pos.entry_price}.`;
+      const detail =
+        pos.status === 'pending'
+          ? `Order placed for ${pos.pair} (trade #${pos.id}); it fills when price reaches ${pos.planned_entry}.`
+          : `${pos.pair} trade #${pos.id} (${pos.direction}${pos.mode === 'live' ? ', live on Kraken' : ''}) opened at ${pos.entry_price}${(pos.leverage_used ?? pos.leverage) > 1 ? ` at ${pos.leverage_used ?? pos.leverage}x` : ''}.`;
       return { ok: true, label, detail, data: tradeView(pos), changed: true };
     }
     case 'ignore_signal': {
@@ -446,7 +508,7 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
         for (const [k, v] of Object.entries(preset.values)) patch[k] = Number(v);
         changed.push(`risk preset ${preset.name}`);
       }
-      for (const key of ['follow_new', 'position_size_pct', 'risk_cap_pct', 'max_open_positions', 'max_trades_per_day', 'min_ai_confidence_pct', 'min_reward_risk']) {
+      for (const key of ['follow_new', 'position_size_pct', 'risk_cap_pct', 'max_leverage', 'max_open_positions', 'max_trades_per_day', 'min_ai_confidence_pct', 'min_reward_risk']) {
         if (a[key] !== undefined) {
           patch[key] = a[key];
           changed.push(key);

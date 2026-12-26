@@ -249,7 +249,7 @@ export default function App() {
         {live && (
           <div className="notice live" role="status">
             <p>
-              <b>Real money is on.</b> New signals that the AI approves buy on Kraken by themselves.
+              <b>Real money is on.</b> New signals that the AI approves open on Kraken by themselves, long or short, at the most leverage Kraken allows up to your cap. Higher leverage raises risk.
             </p>
             <button className="btn danger" disabled={isBusy} onClick={() => act('disableLive', '/api/live/disable', {}, 'Back on paper. No new real orders.')}>
               Switch to paper
@@ -266,7 +266,7 @@ export default function App() {
             </button>
           </div>
         )}
-        {view === 'desk' && <DeskView {...common} />}
+        {view === 'desk' && <DeskView {...common} refresh={refresh} />}
         {view === 'agent' && <AgentView {...common} refresh={refresh} />}
         {view === 'signals' && <SignalsView {...common} />}
         {view === 'trades' && <TradesView {...common} />}

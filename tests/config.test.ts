@@ -110,13 +110,14 @@ describe('Telegram channel list (src/config/channels.ts)', () => {
 });
 
 describe('Bot settings defaults and validation', () => {
-  it('uses sensible cash-account defaults', () => {
+  it('uses sensible max-leverage defaults', () => {
     expect(DEFAULT_BOT_SETTINGS.mode).toBe('paper');
     expect(DEFAULT_BOT_SETTINGS.poll_interval_sec).toBe(120);
     expect(DEFAULT_BOT_SETTINGS.position_size_pct).toBe(100);
     expect(DEFAULT_BOT_SETTINGS.risk_cap_pct).toBe(100);
-    expect(DEFAULT_BOT_SETTINGS.max_leverage).toBe(SETTING_LIMITS.max_leverage);
-    expect(SETTING_LIMITS.max_leverage).toBe(1);
+    expect(DEFAULT_BOT_SETTINGS.max_leverage).toBe(20);
+    expect(SETTING_LIMITS.max_leverage).toEqual({ min: 1, max: 20 });
+    expect(DEFAULT_BOT_SETTINGS.max_leverage).toBe(SETTING_LIMITS.max_leverage.max);
     expect(DEFAULT_BOT_SETTINGS.starting_equity).toBe(50);
     expect(DEFAULT_BOT_SETTINGS.fee_pct).toBe(0.26);
     // Desk rules are off by default.
@@ -134,7 +135,7 @@ describe('Bot settings defaults and validation', () => {
     expect(s.poll_interval_sec).toBe(120);
     expect(s.position_size_pct).toBe(100);
     expect(s.risk_cap_pct).toBe(100);
-    expect(s.max_leverage).toBe(1);
+    expect(s.max_leverage).toBe(20);
     expect(s.channels).toEqual({});
 
     const legacy = makeMetaEnv({
@@ -142,7 +143,10 @@ describe('Bot settings defaults and validation', () => {
     });
     const s2 = await loadSettings(legacy.env);
     expect(s2.starting_equity).toBe(75);
-    expect(s2.max_leverage).toBe(1);
+    // A stored cap inside 1..20 is kept; values outside are clamped.
+    expect(s2.max_leverage).toBe(20);
+    expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: 99 }) }).env)).max_leverage).toBe(20);
+    expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: 0 }) }).env)).max_leverage).toBe(1);
     expect('risk_pct' in s2).toBe(false);
     expect('ai_gate' in s2).toBe(false);
   });
@@ -190,13 +194,17 @@ describe('Bot settings defaults and validation', () => {
     expect(JSON.parse(meta.settings).mode).toBe('paper');
   });
 
-  it('rejects out-of-range values, leverage above 1x and unknown channels', async () => {
+  it('rejects out-of-range values, leverage outside 1x..20x and unknown channels', async () => {
     const { env } = makeMetaEnv();
     await expect(updateSettings(env, { poll_interval_sec: 5 })).rejects.toThrow(/Poll interval/);
     await expect(updateSettings(env, { poll_interval_sec: 99999 })).rejects.toThrow(/Poll interval/);
     await expect(updateSettings(env, { position_size_pct: 0 })).rejects.toThrow(/Position size/);
     await expect(updateSettings(env, { risk_cap_pct: 101 })).rejects.toThrow(/Risk cap/);
-    await expect(updateSettings(env, { max_leverage: 2 })).rejects.toThrow(/1x/);
+    await expect(updateSettings(env, { max_leverage: 21 })).rejects.toThrow(/between 1x and 20x/);
+    await expect(updateSettings(env, { max_leverage: 0 })).rejects.toThrow(/between 1x and 20x/);
+    await expect(updateSettings(env, { max_leverage: 2.5 })).rejects.toThrow(/whole number/);
+    expect((await updateSettings(env, { max_leverage: 12 })).max_leverage).toBe(12);
+    expect((await updateSettings(env, { max_leverage: 1 })).max_leverage).toBe(1);
     await expect(updateSettings(env, { channels: { unknown_channel: true } })).rejects.toThrow(/Unknown channel/);
     await expect(updateSettings(env, { channels: 'all' })).rejects.toThrow(/channels/);
     await expect(updateSettings(env, { min_ai_confidence_pct: 101 })).rejects.toThrow(/confidence/);

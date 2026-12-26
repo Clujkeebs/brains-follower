@@ -10,9 +10,10 @@
 // The AI works in two passes like the entry trade call: pass 1 locks an action, pass 2 re-checks
 // it with the same facts. The final action is applied. If no model answers either pass, the
 // caller's safe fallback is used (live: cancel; pending: wait when allowed, else cancel).
-// The AI only picks the action. This module applies it and keeps every cash-account rule:
-// buys only, long only, max 1x, no borrowing, no invented prices, and the stop loss and take
-// profits from the signal (only targets already at or below the market price are dropped).
+// The AI only picks the action. This module applies it and keeps every desk rule: the signal's
+// direction (long or short), the maximum Kraken leverage for the pair (same as the position was
+// sized with), no invented prices, and the stop loss and take profits from the signal (only
+// targets already on the wrong side of the market price are dropped).
 
 import { allocateTakeProfits, round, sizePosition } from '../../lib/engine';
 import type { AiProvider, PositionRow, Settings, TakeProfit } from '../../lib/types';
@@ -96,9 +97,9 @@ async function setSignalNote(env: Env, signalId: number | null, note: string): P
   await env.DB.prepare(`UPDATE signals SET follow_note = ? WHERE id = ?`).bind(note.slice(0, 300), signalId).run();
 }
 
-/** Long-only check shared by both rescue paths: targets left above the market price. */
-function marketTargets(tps: TakeProfit[], price: number): TakeProfit[] {
-  return tps.filter((tp) => tp.price > price);
+/** Targets still on the profit side of the market price (above for a long, below for a short). */
+function marketTargets(tps: TakeProfit[], price: number, direction: PositionRow['direction']): TakeProfit[] {
+  return tps.filter((tp) => (direction === 'short' ? tp.price < price : tp.price > price));
 }
 
 /**
@@ -118,10 +119,12 @@ export async function rescueLiveBuyFailure(
   rejected: boolean,
 ): Promise<void> {
   const now = Date.parse(nowIso);
+  const verb = pos.direction === 'long' ? 'buy' : 'short sell';
+  const lev = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
   if (!rejected) {
-    // Timeout, network error or a bad HTTP reply: Kraken may have accepted the first buy.
-    // Never send a second market buy in that case; reject and tell the owner to check Kraken.
-    const why = `Kraken buy failed: ${errorMsg}. Kraken did not clearly reject the order (network or HTTP error), so the order state is unknown and no second buy was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
+    // Timeout, network error or a bad HTTP reply: Kraken may have accepted the first order.
+    // Never send a second market order in that case; reject and tell the owner to check Kraken.
+    const why = `Kraken ${verb} failed: ${errorMsg}. Kraken did not clearly reject the order (network or HTTP error), so the order state is unknown and no second order was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
     await addEvent(env, pos.id, 'ai_fill_rescue', {
       ts: nowIso,
       message: `AI fill rescue skipped: the Kraken API answer was unclear (${errorMsg.slice(0, 160)}). No retry was sent because the first order may exist.`,
@@ -132,8 +135,9 @@ export async function rescueLiveBuyFailure(
   const price = await ctx.price(ref);
   const fresh = await loadKrakenCash(env, 0);
   const freeCash = fresh.ok ? Number(fresh.cash[ref.quote] ?? 0) : 0;
-  const validTps = price !== null ? marketTargets(pos.take_profits, price).length : 0;
-  const canMarket = price !== null && price > pos.stop_loss && validTps > 0;
+  const validTps = price !== null ? marketTargets(pos.take_profits, price, pos.direction).length : 0;
+  const stopOk = price !== null && (pos.direction === 'short' ? price < pos.stop_loss : price > pos.stop_loss);
+  const canMarket = price !== null && stopOk && validTps > 0;
   const decision = await askFillAi(
     env,
     {
@@ -148,7 +152,9 @@ export async function rescueLiveBuyFailure(
       takeProfits: pos.take_profits.map((t) => t.price),
       marketPrice: price,
       freeCash: fresh.ok ? freeCash : 0,
-      problem: `Kraken rejected the market buy: ${errorMsg}`,
+      problem: `Kraken rejected the market ${verb}: ${errorMsg}`,
+      direction: pos.direction,
+      leverage: lev,
       ageMinutes: ageMinutesOf(pos, now),
       waits: 0,
       canMarket,
@@ -159,8 +165,8 @@ export async function rescueLiveBuyFailure(
   const label = decisionLabel(decision);
 
   if (decision.action !== 'retry') {
-    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${label}. Kraken buy failed: ${errorMsg}` });
-    await rejectLivePosition(env, pos, `Kraken buy failed: ${errorMsg}. AI fill rescue: ${label}`);
+    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${label}. Kraken ${verb} failed: ${errorMsg}` });
+    await rejectLivePosition(env, pos, `Kraken ${verb} failed: ${errorMsg}. AI fill rescue: ${label}`);
     return;
   }
 
@@ -168,7 +174,7 @@ export async function rescueLiveBuyFailure(
   const retryAt = new Date().toISOString();
   const failRetry = async (why: string): Promise<void> => {
     await addEvent(env, pos.id, 'ai_fill_rescue', { ts: retryAt, message: `AI fill rescue: ${label}. Retry was not sent: ${why}` });
-    await rejectLivePosition(env, pos, `Kraken buy failed: ${errorMsg}. AI fill rescue: ${label}. Retry was not sent: ${why}`);
+    await rejectLivePosition(env, pos, `Kraken ${verb} failed: ${errorMsg}. AI fill rescue: ${label}. Retry was not sent: ${why}`);
   };
   // Read a current price after the AI call, not the cached price from before it.
   const retryPrice = await makePriceContext(env).price(ref);
@@ -184,12 +190,13 @@ export async function rescueLiveBuyFailure(
     feePct: settings.fee_pct,
     positionSizePct: settings.position_size_pct,
     riskCapPct: settings.risk_cap_pct,
+    leverage: lev,
   });
   if (!size.ok) return failRetry(size.reason || 'sizing failed');
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) {
     return failRetry(`order ${round(size.notional, 2)} ${ref.quote} is below the Kraken minimum`);
   }
-  const keepTps = marketTargets(pos.take_profits, retryPrice);
+  const keepTps = marketTargets(pos.take_profits, retryPrice, pos.direction);
   if (keepTps.length === 0) return failRetry('all take profits are at or below the market price');
   const alloc = allocateTakeProfits(keepTps.length, settings.tp_weights);
   const tps: TakeProfit[] = keepTps.map((tp, i) => ({ price: tp.price, allocation: alloc[i], hitAt: null, hitPrice: null }));
@@ -217,7 +224,7 @@ export async function rescueLiveBuyFailure(
   const retried = await executeLiveEntry(env, updated, ref);
   if (retried.ok) {
     // The first "opened" event was written before the buy; show the retry price and size on it.
-    const openedMsg = `Entered long ${pos.pair} at market ${retryPrice} with ${round(size.notional, 2)} ${ref.quote} on the AI fill rescue retry (max leverage 1x, no borrowing).`;
+    const openedMsg = `Entered ${pos.direction} ${pos.pair} at market ${retryPrice} with ${round(size.notional, 2)} ${ref.quote} notional on the AI fill rescue retry (${lev > 1 ? `${lev}x max leverage` : 'max leverage 1x, cash only'}).`;
     await env.DB.prepare(`UPDATE events SET message = ?, price = ?, qty = ?, pnl = ? WHERE position_id = ? AND type = 'opened'`)
       .bind(openedMsg, retryPrice, size.qty, round(-entryFee, 8), pos.id)
       .run();
@@ -225,21 +232,21 @@ export async function rescueLiveBuyFailure(
       ts: retryAt,
       price: retryPrice,
       qty: size.qty,
-      message: `AI fill rescue: ${label}. Kraken market buy went through at ${retryPrice} on the retry (order ${retried.orderId || '(no id)'}).`,
+      message: `AI fill rescue: ${label}. Kraken market ${verb} went through at ${retryPrice} on the retry (order ${retried.orderId || '(no id)'}).`,
     });
     await env.DB.prepare(`UPDATE positions SET note = COALESCE(note, '') || ?, updated_at = ? WHERE id = ?`)
       .bind(` AI fill rescue: retried the market buy after: ${errorMsg.slice(0, 160)}.`, new Date().toISOString(), pos.id)
       .run();
-    await setSignalNote(env, pos.signal_id, `Live position #${pos.id}. Kraken buy failed once (${errorMsg.slice(0, 140)}); AI chose retry and the market buy went through.`);
-    await addLiveLog(env, `rescue ${pos.pair}`, true, `AI fill rescue: ${label}. Retry buy filled at ${retryPrice}.`);
+    await setSignalNote(env, pos.signal_id, `Live position #${pos.id}. Kraken ${verb} failed once (${errorMsg.slice(0, 140)}); AI chose retry and the market ${verb} went through.`);
+    await addLiveLog(env, `rescue ${pos.pair}`, true, `AI fill rescue: ${label}. Retry ${verb} filled at ${retryPrice}.`);
     return;
   }
-  const unknown = retried.rejected ? '' : ' Kraken did not clearly reject this buy either, so check Kraken open orders and trades before trading again.';
+  const unknown = retried.rejected ? '' : ' Kraken did not clearly reject this order either, so check Kraken open orders and trades before trading again.';
   await addEvent(env, pos.id, 'ai_fill_rescue', {
     ts: retryAt,
-    message: `AI fill rescue: ${label}. The retry market buy failed again: ${retried.error}`,
+    message: `AI fill rescue: ${label}. The retry market ${verb} failed again: ${retried.error}`,
   });
-  await rejectLivePosition(env, pos, `Kraken buy failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}.${unknown}`);
+  await rejectLivePosition(env, pos, `Kraken ${verb} failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}.${unknown}`);
   await addLiveLog(env, `rescue ${pos.pair}`, false, `AI fill rescue: ${label}. Retry failed: ${retried.error}`);
 }
 
@@ -274,8 +281,9 @@ export async function rescuePendingEntry(
   }
   const waits = state?.waits ?? 0;
   const plan = pos.planned_entry;
+  const lev = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
   // The cash this order reserved is free again if the order is cancelled, so add it back to the free cash.
-  const cash = round((await paperCash(env, settings)) + (plan ?? 0) * pos.qty, 8);
+  const cash = round((await paperCash(env, settings)) + (pos.margin ?? (plan ?? 0) * pos.qty), 8);
   const size = sizePosition({
     cash,
     entryPrice: price,
@@ -284,9 +292,10 @@ export async function rescuePendingEntry(
     feePct: settings.fee_pct,
     positionSizePct: settings.position_size_pct,
     riskCapPct: settings.risk_cap_pct,
+    leverage: lev,
   });
   const minOk = !((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin));
-  const keepTps = marketTargets(pos.take_profits, price);
+  const keepTps = marketTargets(pos.take_profits, price, pos.direction);
   const canMarket = size.ok && minOk && keepTps.length > 0;
 
   const allowed: FillAction[] = [];
@@ -354,9 +363,10 @@ export async function rescuePendingEntry(
       feePct: settings.fee_pct,
       positionSizePct: settings.position_size_pct,
       riskCapPct: settings.risk_cap_pct,
+      leverage: lev,
     });
     const fillMinOk = !((ref.costmin > 0 && fillSize.notional < ref.costmin) || (ref.ordermin > 0 && fillSize.qty < ref.ordermin));
-    const fillTps = marketTargets(pos.take_profits, fillPrice);
+    const fillTps = marketTargets(pos.take_profits, fillPrice, pos.direction);
     if (!fillSize.ok || !fillMinOk || fillTps.length === 0) {
       const why = !fillSize.ok ? fillSize.reason || 'sizing failed' : !fillMinOk ? 'order below the Kraken minimum' : 'stop or targets no longer valid at the market price';
       await addEvent(env, pos.id, 'ai_fill_rescue', {

@@ -99,9 +99,7 @@ export function AutomationDialog({
       every_minutes: every,
       daily_at: isDaily ? time : '',
       weekdays_only: when === 'weekdays',
-      // In live mode the box is locked. Editing another field must keep the stored choice, which
-      // starts working again as soon as the desk is back on practice money.
-      allow_changes: live ? initial?.allow_changes === true : allowChanges,
+      allow_changes: allowChanges,
     });
     setWorking(false);
     if (ok) onClose();
@@ -171,13 +169,13 @@ export function AutomationDialog({
         </div>
 
         <label className="check big">
-          <input type="checkbox" checked={allowChanges && !live} disabled={live} onChange={(e) => setAllowChanges(e.target.checked)} />
+          <input type="checkbox" checked={allowChanges} onChange={(e) => setAllowChanges(e.target.checked)} />
           <span>
             <b>Let this automation make changes</b>
             <small>
               {live
-                ? 'Real money is on, so automations only read your desk. Switch to practice mode to let one trade or change settings.'
-                : 'It can open or close trades, change settings, alerts and automations on its own, using practice money only. Keep it off for reports and checks.'}
+                ? 'Real money is on: it can open or close trades, place limit orders and change settings, alerts and automations on its own. Those trades are real orders on your Kraken account. Leave it off for reports and checks.'
+                : 'It can open or close trades, place limit orders, change settings, alerts and automations on its own, using practice money only. Keep it off for reports and checks.'}
             </small>
           </span>
         </label>
