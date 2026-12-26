@@ -89,6 +89,61 @@ export interface FundingPayment {
   time: number;
 }
 
+/** One fill (execution) the venue reports for an order. */
+export interface OrderFill {
+  execId: string;
+  orderId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  price: number;
+  qty: number;
+  /** Fee as a cost in the quote currency: positive = paid, negative = rebate. */
+  fee: number;
+  feeCurrency: string;
+  execTime: number;
+  isMaker: boolean;
+}
+
+/** Live position snapshot on a perpetual venue. */
+export interface VenuePosition {
+  symbol: string;
+  /** Absolute size in base units. 0 = no open position. */
+  size: number;
+  /** Position side (BUY = long, SELL = short), null when flat. */
+  side: 'BUY' | 'SELL' | null;
+  avgPrice: number | null;
+  leverage: number | null;
+}
+
+/** One closed-PnL record: the venue's net result for a position it closed. */
+export interface ClosedPnlRecord {
+  orderId: string;
+  symbol: string;
+  /** Side of the closing order: SELL for a closed long, BUY for a closed short. */
+  side: 'BUY' | 'SELL' | null;
+  qty: number;
+  /** Net result in the quote currency, fees included, as the venue reports it. */
+  closedPnl: number;
+  avgEntryPrice: number | null;
+  avgExitPrice: number | null;
+  openFee: number | null;
+  closeFee: number | null;
+  createdTime: number | null;
+  updatedTime: number | null;
+}
+
+/** Protective conditional stop order (reduce-only stop-market). */
+export interface StopOrderRequest {
+  symbol: string;
+  /** Side that closes the position: SELL closes a long, BUY closes a short. */
+  side: 'BUY' | 'SELL';
+  qty: number;
+  triggerPrice: number;
+  qtyStep?: number;
+  priceTick?: number;
+  clientOrderId?: string;
+}
+
 export interface ClosePositionRequest {
   symbol: string;
   base: string;
@@ -126,4 +181,12 @@ export interface ExchangeAdapter {
   cancelOrder?(orderId: string, symbol?: string): Promise<ExchangeResult<{ count?: number }>>;
   /** Perpetual funding settlements between two times (ms). Optional: spot venues have none. */
   getFundingPayments?(startMs: number, endMs: number): Promise<ExchangeResult<FundingPayment[]>>;
+  /** Protective stop order: a reduce-only stop-market order that closes the position at the trigger. */
+  placeStopOrder?(req: StopOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>>;
+  /** Current position on one symbol. Optional: perpetual venues only. */
+  getPosition?(symbol: string): Promise<ExchangeResult<VenuePosition>>;
+  /** Fills of one order, for reconciling the real fill price and fee. Optional. */
+  getOrderFills?(orderId: string, symbol?: string): Promise<ExchangeResult<OrderFill[]>>;
+  /** Closed-PnL records for one symbol between two times (ms). Optional. */
+  getClosedPnl?(symbol: string, startMs: number, endMs: number): Promise<ExchangeResult<ClosedPnlRecord[]>>;
 }

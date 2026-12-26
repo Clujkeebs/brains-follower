@@ -57,7 +57,10 @@ let bybitTickers: Record<string, { last?: string; mark?: string }>;
 let bybitKlines1m: Record<string, Array<[number, string, string, string, string]>>;
 let bybitHourly: Record<string, Array<[number, string, string, string, string]>>;
 let bybitFunding: Record<string, Array<{ id?: string; symbol?: string; funding?: string; transactionTime?: number | string; currency?: string }>>;
+let bybitExecutions: Record<string, Array<Record<string, any>>>;
+let bybitClosedPnl: Record<string, Array<Record<string, any>>>;
 let createReply: null | { retCode: number; retMsg: string } | 'http' = null;
+let stopFailOnce = false;
 let leverageReply: { retCode: number; retMsg: string } | null = null;
 let nextOrderNo = 1;
 let bybitCalls: Array<{ path: string; method: string; key: string; params: Record<string, any>; sigOk: boolean }> = [];
@@ -155,7 +158,10 @@ beforeEach(async () => {
   bybitKlines1m = {};
   bybitHourly = {};
   bybitFunding = {};
+  bybitExecutions = {};
+  bybitClosedPnl = {};
   createReply = null;
+  stopFailOnce = false;
   leverageReply = null;
   nextOrderNo = 1;
   bybitCalls = [];
@@ -255,9 +261,25 @@ beforeEach(async () => {
       if (url.pathname === '/v5/order/create') {
         if (createReply === 'http') return new Response('bad gateway', { status: 502 });
         if (createReply) return json({ retCode: createReply.retCode, retMsg: createReply.retMsg, result: {} });
+        if (stopFailOnce && params.triggerPrice) {
+          stopFailOnce = false;
+          return json({ retCode: 10001, retMsg: 'conditional order refused', result: {} });
+        }
         const id = `BY-${nextOrderNo++}`;
-        bybitOrders[id] = { orderId: id, symbol: String(params.symbol), orderStatus: 'New', avgPrice: '', price: String(params.price ?? ''), cumExecQty: '0' };
+        bybitOrders[id] = { orderId: id, symbol: String(params.symbol), orderStatus: params.triggerPrice ? 'Untriggered' : 'New', avgPrice: '', price: String(params.price ?? ''), cumExecQty: '0' };
         return json({ retCode: 0, retMsg: 'OK', result: { orderId: id, orderLinkId: '' } });
+      }
+      if (url.pathname === '/v5/execution/list') {
+        const oid = String(params.orderId ?? '');
+        const list = (bybitExecutions[oid] ?? []).filter((x) => !params.symbol || x.symbol === params.symbol);
+        return json({ retCode: 0, retMsg: 'OK', result: { category: 'linear', list, nextPageCursor: '' } });
+      }
+      if (url.pathname === '/v5/position/closed-pnl') {
+        const sym = String(params.symbol ?? '');
+        const start = Number(params.startTime ?? 0);
+        const end = Number(params.endTime ?? Number.MAX_SAFE_INTEGER);
+        const list = (bybitClosedPnl[key] ?? []).filter((r) => r.symbol === sym && Number(r.updatedTime ?? 0) >= start && Number(r.updatedTime ?? 0) <= end);
+        return json({ retCode: 0, retMsg: 'OK', result: { category: 'linear', list, nextPageCursor: '' } });
       }
       if (url.pathname === '/v5/order/realtime') {
         const oid = String(params.orderId ?? '');
@@ -507,6 +529,57 @@ describe('Bybit v5 adapter', () => {
     expect(same).toMatchObject({ ok: false, rejected: true });
     expect(String(same.error)).toContain('same side');
     expect(callsTo('/v5/order/create')).toHaveLength(1);
+  });
+
+  it('places a reduce-only conditional stop, reads fills as a fee cost and reads closed PnL', async () => {
+    const a = adapter();
+    const stop = await a.placeStopOrder!({ symbol: 'BTCUSDT', side: 'SELL', qty: 0.1239, qtyStep: 0.001, triggerPrice: 95.19, priceTick: 0.1, clientOrderId: 'sd-sl-owner-1' });
+    expect(stop).toMatchObject({ ok: true });
+    expect(callsTo('/v5/order/create')[0].params).toMatchObject({
+      category: 'linear',
+      positionIdx: 0,
+      symbol: 'BTCUSDT',
+      side: 'Sell',
+      orderType: 'Market',
+      qty: '0.123',
+      triggerPrice: '95.1',
+      triggerDirection: 2,
+      triggerBy: 'LastPrice',
+      reduceOnly: true,
+      closeOnTrigger: true,
+      orderLinkId: 'sd-sl-owner-1',
+    });
+    // A short stop is a Buy stop above the market, rounded UP to the tick.
+    const buyStop = await a.placeStopOrder!({ symbol: 'BTCUSDT', side: 'BUY', qty: 0.5, qtyStep: 0.001, triggerPrice: 105.11, priceTick: 0.1 });
+    expect(buyStop.ok).toBe(true);
+    expect(callsTo('/v5/order/create').at(-1)!.params).toMatchObject({ side: 'Buy', triggerPrice: '105.2', triggerDirection: 1, reduceOnly: true, closeOnTrigger: true });
+
+    // Fills: two executions, taker fees reported negative by this account, returned as a cost.
+    bybitExecutions.STOP1 = [
+      { execId: 'X1', orderId: 'STOP1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100', execQty: '0.1', execFee: '-0.0055', feeCurrency: 'USDT', execTime: 1, isMaker: false, execType: 'Trade' },
+      { execId: 'X2', orderId: 'STOP1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '102', execQty: '0.2', execFee: '-0.011', feeCurrency: 'USDT', execTime: 2, isMaker: false, execType: 'Trade' },
+    ];
+    const fills = await a.getOrderFills!('STOP1', 'BTCUSDT');
+    expect(fills.ok).toBe(true);
+    expect(fills.data!.map((f) => f.fee)).toEqual([0.0055, 0.011]);
+    expect(fills.data![0]).toMatchObject({ execId: 'X1', side: 'BUY', price: 100, qty: 0.1, feeCurrency: 'USDT', isMaker: false });
+
+    // Positive fees stay positive; funding rows are not fills.
+    bybitExecutions.STOP2 = [
+      { execId: 'X3', orderId: 'STOP2', symbol: 'BTCUSDT', side: 'Sell', execPrice: '99', execQty: '0.05', execFee: '0.0027', feeCurrency: '', execTime: 3, isMaker: false, execType: 'Trade' },
+      { execId: 'X4', orderId: 'STOP2', symbol: 'BTCUSDT', side: 'Buy', execPrice: '0', execQty: '0', execFee: '0', execTime: 4, isMaker: false, execType: 'Funding' },
+    ];
+    const fills2 = await a.getOrderFills!('STOP2');
+    expect(fills2.data).toEqual([{ execId: 'X3', orderId: 'STOP2', symbol: 'BTCUSDT', side: 'SELL', price: 99, qty: 0.05, fee: 0.0027, feeCurrency: 'USDT', execTime: 3, isMaker: false }]);
+
+    // Closed PnL records for a symbol.
+    bybitClosedPnl[OWNER_KEY] = [
+      { symbol: 'BTCUSDT', orderId: 'CL-9', side: 'Sell', qty: '0.5', closedPnl: '-2.25', avgEntryPrice: '100', avgExitPrice: '95.5', openFee: '0.03', closeFee: '0.03', createdTime: 10, updatedTime: Date.now() },
+    ];
+    const cp = await a.getClosedPnl!('BTCUSDT', Date.now() - 3_600_000, Date.now());
+    expect(cp.ok).toBe(true);
+    expect(cp.data).toEqual([{ orderId: 'CL-9', symbol: 'BTCUSDT', side: 'SELL', qty: 0.5, closedPnl: -2.25, avgEntryPrice: 100, avgExitPrice: 95.5, openFee: 0.03, closeFee: 0.03, createdTime: 10, updatedTime: expect.any(Number) }]);
+    expect(callsTo('/v5/position/closed-pnl')[0].params).toMatchObject({ category: 'linear', symbol: 'BTCUSDT' });
   });
 
   it('reads funding settlements from the transaction log', async () => {
@@ -860,6 +933,208 @@ describe('Bybit live trading (owner)', () => {
     expect(allSigOk()).toBe(true);
   });
 
+  it('places an exchange-side protective stop on Bybit, moves it with the stop and cancels it on close', async () => {
+    await enableLive();
+    const res = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [120], amount: 100 });
+    expect(res.status, res.text).toBe(200);
+    const pos = ownerPos();
+    const creates = callsTo('/v5/order/create');
+    expect(creates).toHaveLength(2); // entry, then the exchange-side protective stop
+    expect(creates[1]).toMatchObject({
+      key: OWNER_KEY,
+      sigOk: true,
+      method: 'POST',
+      params: { category: 'linear', positionIdx: 0, symbol: 'BTCUSDT', side: 'Sell', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerBy: 'LastPrice', triggerDirection: 2, triggerPrice: '95' },
+    });
+    expect(Number(creates[1].params.qty)).toBeCloseTo(pos.qty, 8);
+    const stopMeta = () => {
+      const row = raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`) as { value: string } | undefined;
+      return row ? (JSON.parse(row.value) as { orderId: string; symbol: string; trigger: number; qty: number }) : null;
+    };
+    const first = stopMeta();
+    expect(first).toMatchObject({ orderId: 'BY-2', symbol: 'BTCUSDT', trigger: 95 });
+    expect(Number(first!.qty)).toBeCloseTo(pos.qty, 8);
+    expect(String((raw.prepare(`SELECT message FROM events WHERE position_id = ? AND type = 'live_stop'`).get(pos.id) as { message: string }).message)).toContain('Bybit exchange-side stop set at 95');
+    expect(bybitOrders['BY-2'].orderStatus).toBe('Untriggered');
+
+    // Move the stop: the old exchange stop is cancelled and a new one is placed at the new level.
+    bybitCalls = [];
+    const edit = await call('owner', `/api/positions/${pos.id}/edit`, { stopLoss: 96 });
+    expect(edit.status, edit.text).toBe(200);
+    expect(callsTo('/v5/order/cancel')).toHaveLength(1);
+    expect(callsTo('/v5/order/cancel')[0].params).toEqual({ category: 'linear', symbol: 'BTCUSDT', orderId: 'BY-2' });
+    const moved = callsTo('/v5/order/create');
+    expect(moved).toHaveLength(1);
+    expect(moved[0].params).toMatchObject({ side: 'Sell', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerDirection: 2, triggerPrice: '96' });
+    const second = stopMeta();
+    expect(second).toMatchObject({ symbol: 'BTCUSDT', trigger: 96 });
+    expect(second!.orderId).not.toBe('BY-2');
+
+    // Close by hand: the desk sends the reduce-only close and cancels the exchange stop.
+    bybitPositions[OWNER_KEY] = { BTCUSDT: { size: pos.qty, side: 'Buy' } };
+    bybitCalls = [];
+    const closed = await call('owner', `/api/positions/${pos.id}/close`, { percent: 100 });
+    expect(closed.status, closed.text).toBe(200);
+    expect(callsTo('/v5/order/cancel').at(-1)!.params).toEqual({ category: 'linear', symbol: 'BTCUSDT', orderId: second!.orderId });
+    expect(stopMeta()).toBeNull();
+    expect(callsTo('/v5/order/create').at(-1)!.params).toMatchObject({ side: 'Sell', orderType: 'Market', reduceOnly: true });
+
+    // A 1x short gets a Buy stop above the market (triggerDirection 1).
+    bybitPositions[OWNER_KEY] = {};
+    const short = await call('owner', '/api/trade', { coin: 'ETH', side: 'sell', stop_loss: 190, take_profits: [50], amount: 50 });
+    expect(short.status, short.text).toBe(200);
+    const shortStop = callsTo('/v5/order/create').at(-1)!;
+    expect(shortStop.params).toMatchObject({ symbol: 'ETHUSDT', side: 'Buy', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerDirection: 1, triggerPrice: '190' });
+    expect(allSigOk()).toBe(true);
+  });
+
+  it('heals the exchange-side stop on the next check when it failed or disappeared on Bybit', async () => {
+    await enableLive();
+    stopFailOnce = true;
+    const res = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [120], amount: 100 });
+    expect(res.status, res.text).toBe(200); // the entry stands even when the stop order failed
+    const pos = ownerPos();
+    expect(pos).toMatchObject({ mode: 'live', status: 'open', exchange_order_id: 'BY-1' });
+    // No exchange stop was stored after the failed call; the failure is on the position.
+    expect(raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`)).toBeUndefined();
+    const failed = raw.prepare(`SELECT message FROM events WHERE position_id = ? AND type = 'live_error' AND message LIKE '%exchange-side stop was NOT set%'`).get(pos.id) as { message: string };
+    expect(String(failed.message)).toContain('exchange-side stop was NOT set at 95');
+
+    // The next position check sees a live position with no stored stop and places it.
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    const stopCreate = callsTo('/v5/order/create').find((c) => c.params.triggerPrice === '95');
+    expect(stopCreate).toBeTruthy();
+    expect(stopCreate!.params).toMatchObject({ symbol: 'BTCUSDT', side: 'Sell', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerDirection: 2 });
+    const meta = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`) as { value: string }).value) as { trigger: number; orderId: string };
+    expect(meta).toMatchObject({ trigger: 95, orderId: 'BY-2' });
+    expect(String((raw.prepare(`SELECT message FROM events WHERE position_id = ? AND type = 'live_stop'`).get(pos.id) as { message: string }).message)).toContain('Bybit exchange-side stop set at 95');
+
+    // If the stop order disappears on Bybit while the position is still open, it is placed again.
+    Object.assign(bybitOrders[meta.orderId], { orderStatus: 'Cancelled' });
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    const healed = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`) as { value: string }).value) as { trigger: number; orderId: string };
+    expect(healed.trigger).toBe(95);
+    expect(healed.orderId).not.toBe(meta.orderId);
+    expect(callsTo('/v5/order/realtime').some((c) => c.params.orderId === meta.orderId)).toBe(true);
+    expect(callsTo('/v5/order/create').some((c) => c.params.triggerPrice === '95' && c.params.reduceOnly === true)).toBe(true);
+    expect(String((raw.prepare(`SELECT message FROM events WHERE position_id = ? AND type = 'live_error' AND message LIKE '%no longer active%'`).get(pos.id) as { message: string }).message)).toContain('Placing it again at 95');
+    expect(allSigOk()).toBe(true);
+  });
+
+  it('resizes the Bybit exchange-side stop to the remaining size after a partial target', async () => {
+    await enableLive();
+    const res = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [110, 120], amount: 100 });
+    expect(res.status, res.text).toBe(200);
+    const pos = ownerPos();
+    bybitPositions[OWNER_KEY] = { BTCUSDT: { size: pos.qty, side: 'Buy' } };
+    raw.prepare(`UPDATE positions SET filled_at = ?, last_checked_at = ? WHERE id = ?`).run(iso(-3), iso(-2), pos.id);
+    bybitKlines1m.BTCUSDT = [[Date.now() - 60_000, '99', '111', '99', '109']]; // high 111 hits TP1 at 110, not TP2 at 120
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    const after = ownerPos(pos.id);
+    expect(after.status).toBe('open');
+    expect(Number(after.qty)).toBeLessThan(pos.qty);
+    expect(Number(after.qty)).toBeGreaterThan(0);
+    // The old full-size stop is cancelled and a new stop is placed for the remaining size at the same stop.
+    expect(callsTo('/v5/order/cancel').some((c) => c.params.orderId === 'BY-2' && c.params.symbol === 'BTCUSDT')).toBe(true);
+    const stopCreate = callsTo('/v5/order/create').at(-1)!;
+    expect(stopCreate.params).toMatchObject({ symbol: 'BTCUSDT', side: 'Sell', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerDirection: 2, triggerPrice: '95' });
+    // The stop quantity is rounded down to the Bybit lot step (0.001), never above the position.
+    const stopQty = Number(stopCreate.params.qty);
+    expect(stopQty).toBeLessThanOrEqual(Number(after.qty) + 1e-9);
+    expect(Number(after.qty) - stopQty).toBeLessThan(0.001);
+    expect(Number(after.qty) - stopQty).toBeGreaterThan(0);
+    const meta = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`) as { value: string }).value) as { trigger: number; qty: number };
+    expect(Number(meta.qty)).toBeCloseTo(Number(after.qty), 6);
+    expect(meta.trigger).toBe(95);
+    expect(allSigOk()).toBe(true);
+  });
+
+  it('reconciles the real Bybit fill price and fee of an entry once', async () => {
+    await enableLive();
+    await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [120], amount: 100 });
+    const pos = ownerPos();
+    const qty = Number(pos.qty);
+    const q1 = Math.round((qty / 2) * 1000) / 1000;
+    const q2 = qty - q1;
+    bybitExecutions['BY-1'] = [
+      { execId: 'E1', orderId: 'BY-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100.4', execQty: String(q1), execFee: '0.03', feeCurrency: 'USDT', execTime: Date.now(), isMaker: false, execType: 'Trade' },
+      { execId: 'E2', orderId: 'BY-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100.6', execQty: String(q2), execFee: '0.02', feeCurrency: 'USDT', execTime: Date.now(), isMaker: false, execType: 'Trade' },
+    ];
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    const wantAvg = (q1 * 100.4 + q2 * 100.6) / qty;
+    const filled = ownerPos(pos.id);
+    expect(filled.status).toBe('open');
+    expect(Number(filled.entry_price)).toBeCloseTo(wantAvg, 6);
+    expect(Number(filled.qty)).toBeCloseTo(qty, 8);
+    expect(Number(filled.notional)).toBeCloseTo(qty * wantAvg, 4);
+    expect(Number(filled.fees)).toBeCloseTo(0.05, 8);
+    expect(Number(filled.realized_pnl)).toBeCloseTo(-0.05, 8);
+    const ev = raw.prepare(`SELECT * FROM events WHERE position_id = ? AND type = 'fill_reconciled'`).get(pos.id) as Record<string, any>;
+    expect(String(ev.message)).toContain('Bybit fill reconciled');
+    expect(String(ev.message)).toContain('fee 0.05 USDT');
+    expect(Number(ev.pnl)).toBeCloseTo(Number(pos.fees) - 0.05, 6);
+    expect(callsTo('/v5/execution/list')[0].params).toMatchObject({ category: 'linear', orderId: 'BY-1', symbol: 'BTCUSDT' });
+
+    // One reconciliation per position: the next check does not read the fills again.
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    expect(callsTo('/v5/execution/list')).toHaveLength(0);
+    expect(Number(ownerPos(pos.id).entry_price)).toBeCloseTo(wantAvg, 6);
+    expect(allSigOk()).toBe(true);
+  });
+
+  it('closes a desk position that Bybit closed on the exchange, from Bybit closed PnL, for the owner and a member', async () => {
+    await enableLive();
+    await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [120], amount: 100 });
+    const pos = ownerPos();
+    const nowMs = Date.now();
+    bybitClosedPnl[OWNER_KEY] = [
+      { symbol: 'BTCUSDT', orderId: 'CL-1', side: 'Sell', qty: String(pos.qty), closedPnl: '-12.5', avgEntryPrice: '100', avgExitPrice: '87.4', openFee: '0.14', closeFee: '0.12', createdTime: nowMs, updatedTime: nowMs },
+    ];
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    const closed = ownerPos(pos.id);
+    expect(closed).toMatchObject({ status: 'closed', qty: 0, close_reason: 'closed_on_exchange' });
+    expect(Number(closed.realized_pnl)).toBeCloseTo(-12.5, 8);
+    expect(Number(closed.current_price)).toBeCloseTo(87.4, 6);
+    expect(closed.closed_at).toBeTruthy();
+    const ev = raw.prepare(`SELECT * FROM events WHERE position_id = ? AND type = 'venue_closed'`).get(pos.id) as Record<string, any>;
+    expect(String(ev.message)).toContain('Bybit closed this position on the exchange');
+    expect(String(ev.message)).toContain('Bybit closed PnL -12.5 USDT');
+    // The exchange-side stop is cancelled after the position is closed on the venue.
+    expect(callsTo('/v5/order/cancel').some((c) => c.params.orderId === 'BY-2' && c.params.symbol === 'BTCUSDT')).toBe(true);
+    expect(raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(`live_stop:@owner:${pos.id}`)).toBeUndefined();
+    // Not booked twice: the closed PnL record is marked as used and the position is no longer open.
+    bybitCalls = [];
+    await checkPositions(env, await loadSettings(env));
+    expect(Number(ownerPos(pos.id).realized_pnl)).toBeCloseTo(-12.5, 8);
+    expect(callsTo('/v5/position/closed-pnl')).toHaveLength(0);
+
+    // A member's own live position, closed on Bybit: reconciled with the member's key.
+    await join('ann');
+    const give = await call('ann', '/api/keys', { action: 'exchange_save', apiKey: ANN_KEY, apiSecret: ANN_SECRET });
+    expect(give.status, give.text).toBe(200);
+    expect((await call('ann', '/api/live/enable', { confirmTradeOnly: true })).status).toBe(200);
+    const res = await call('ann', '/api/trade', { coin: 'ETH', side: 'buy', stop_loss: 90, take_profits: [120], amount: 100, leverage: 5 });
+    expect(res.status, res.text).toBe(200);
+    const ann = memberPos('ann');
+    bybitClosedPnl[ANN_KEY] = [
+      { symbol: 'ETHUSDT', orderId: 'CL-2', side: 'Sell', qty: String(ann.qty), closedPnl: '7.75', avgEntryPrice: '100', avgExitPrice: '102', updatedTime: Date.now() },
+    ];
+    await checkMemberPositions(env);
+    const annClosed = memberPos('ann');
+    expect(annClosed).toMatchObject({ status: 'closed', qty: 0, close_reason: 'closed_on_exchange' });
+    expect(Number(annClosed.realized_pnl)).toBeCloseTo(7.75, 8);
+    const annLog = JSON.parse(annClosed.log) as Array<Record<string, any>>;
+    expect(annLog.some((e) => e.type === 'venue_closed' && String(e.message).includes('Bybit closed PnL 7.75 USDT'))).toBe(true);
+    expect(bybitCalls.some((c) => c.key === OWNER_KEY && c.path === '/v5/position/closed-pnl')).toBe(false);
+    expect(allSigOk()).toBe(true);
+  });
+
   it('books Bybit funding to the live position once, paid or received, and ignores other symbols', async () => {
     await enableLive();
     await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', stop_loss: 95, take_profits: [120], amount: 100 });
@@ -1030,7 +1305,15 @@ describe('Bybit live trading (members, own keys)', () => {
     const bobSig = raw.prepare(`SELECT status FROM member_signals WHERE user_id = 'bob' AND signal_id = 1`).get() as { status: string };
     expect(bobSig.status).toBe('skipped_spot_short');
     expect(raw.prepare(`SELECT COUNT(*) AS n FROM member_positions WHERE user_id = 'bob'`).get()).toMatchObject({ n: 0 });
-    expect(callsTo('/v5/order/create')).toHaveLength(1);
+    // Two orders on Ann's key: the entry, then the exchange-side protective stop (Buy stop above the market).
+    expect(callsTo('/v5/order/create')).toHaveLength(2);
+    const annStop = callsTo('/v5/order/create')[1];
+    expect(annStop).toMatchObject({
+      key: ANN_KEY,
+      sigOk: true,
+      params: { symbol: 'SOLUSDT', side: 'Buy', orderType: 'Market', reduceOnly: true, closeOnTrigger: true, triggerBy: 'LastPrice', triggerDirection: 1, triggerPrice: '10.5' },
+    });
+    expect(Number(annStop.params.qty)).toBeCloseTo(25, 8);
 
     // Stop hit: the desk queues a mirrored exit; Bybit shows a smaller live size, so the reduce-only
     // Buy is capped at the live position size (20) with Ann's own key.

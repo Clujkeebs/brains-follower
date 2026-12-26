@@ -35,6 +35,8 @@ import { executeLiveEntry, loadMemberLiveCash, memberExchange, memberOpenLive, p
 import { syncMemberFunding } from './funding';
 import { agentOn, mapMember, type Member } from './people';
 import { evaluatePosition, planClose, planEdit, type LogEntry } from './positions';
+import { cancelLiveStop, syncLiveStop } from './protect';
+import { reconcileMemberLive } from './reconcile';
 import { buildLedger, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
 import { pollIntervalMs } from './sync';
 import { cancelPendingManual, checkManualPending } from './trade';
@@ -400,6 +402,13 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
   } catch {
     /* funding sync is best effort and must never break the position check */
   }
+  // Live Bybit: reconcile real entry fills and positions that Bybit closed itself, with each
+  // member's own keys. Best effort.
+  try {
+    await reconcileMemberLive(env);
+  } catch {
+    /* reconciliation is best effort and must never break the position check */
+  }
   const rows = (
     await env.DB.prepare(`SELECT p.*, m.settings AS member_settings FROM member_positions p JOIN members m ON m.user_id = p.user_id WHERE p.status IN ('open', 'pending') AND m.status = 'active'`).all<Record<string, unknown>>()
   ).results;
@@ -616,7 +625,9 @@ export async function memberClose(env: Env, member: Member, id: number, percent:
   if (marketPrice === null) throw new ActionError(`${liveName} did not send a price. Try again in a moment.`, 503);
   // Paper manual closes fill a little worse than the shown price when slippage is set.
   const price = pos.mode === 'live' ? marketPrice : worseFill(marketPrice, pos.direction, member.settings.slippage_bps, 'exit');
-  const livePrefix = pos.mode === 'live' ? `${label} order sent. ` : '';
+  // True when the exchange clearly has no position on this market (closed or liquidated on the
+  // venue): the desk then closes its own trade at the market price instead of failing.
+  let exchangeGone = false;
   if (pos.mode === 'live') {
     const ex = await memberExchange(env, member.user_id);
     if (!ex) throw new ActionError(`Add your own ${label} API key and secret in Settings → My keys first.`);
@@ -635,16 +646,28 @@ export async function memberClose(env: Env, member: Member, id: number, percent:
       qtyStep: ref.qtyStep,
       priceTick: ref.priceTick,
     });
-    if (!r.ok) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    exchangeGone = !r.ok && perpVenue && r.rejected === true && /no open .* position/i.test(String(r.error));
+    if (!r.ok && !exchangeGone) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    // Keep the exchange-side stop in step: cancel it on a full close, resize it on a partial one.
+    if (perpVenue) {
+      try {
+        if (pct >= 100 || exchangeGone) await cancelLiveStop(env, member.user_id, pos.id);
+        else await syncLiveStop(env, member.user_id, { ...pos, qty: Math.max(0, round(pos.qty - closeQty, 12)) });
+      } catch {
+        /* best effort: the desk still tracks the exit */
+      }
+    }
   }
+  const livePrefix = pos.mode === 'live' ? (exchangeGone ? `${label} shows no open position; desk trade closed. ` : `${label} order sent. `) : '';
   const { closeQty, pnl, fee, remaining, fully } = planClose(pos, pct, price, member.settings.fee_pct);
   const now = new Date().toISOString();
+  const closeReason = exchangeGone ? 'closed_on_exchange' : reason;
   const entry: LogEntry = { ts: now, type: fully ? 'manual_close' : 'partial_close', price, qty: closeQty, pnl, message: `${livePrefix}You closed ${fully ? 'the trade' : `${pct}%`} at ${price}. Result ${round(pnl, 4)}.` };
   mustChange(
     await env.DB.prepare(
       `UPDATE member_positions SET qty = ?, realized_pnl = ?, fees = ?, current_price = ?, status = ?, closed_at = ?, close_reason = ?, log = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'open' AND updated_at = ?`,
     )
-      .bind(fully ? 0 : remaining, round(pos.realized_pnl + pnl, 8), round(pos.fees + fee, 8), price, fully ? 'closed' : 'open', fully ? now : null, fully ? reason : null, addLog(log, [entry]), now, id, member.user_id, pos.updated_at)
+      .bind(fully ? 0 : remaining, round(pos.realized_pnl + pnl, 8), round(pos.fees + fee, 8), price, fully ? 'closed' : 'open', fully ? now : null, fully ? closeReason : null, addLog(log, [entry]), now, id, member.user_id, pos.updated_at)
       .run(),
   );
 }
@@ -668,6 +691,14 @@ export async function memberEdit(env: Env, member: Member, id: number, patch: { 
       .bind(stopLoss, JSON.stringify(takeProfits), now, addLog(log, [entry]), now, id, member.user_id, pos.updated_at)
       .run(),
   );
+  // A live Bybit position moves its exchange-side protective stop to the new stop loss.
+  if (pos.mode === 'live' && pos.price_source === 'bybit') {
+    try {
+      await syncLiveStop(env, member.user_id, { ...pos, stop_loss: stopLoss, take_profits: takeProfits });
+    } catch {
+      /* best effort: the desk still tracks the new stop itself */
+    }
+  }
 }
 
 /** Use a channel's follow-up post ("close 50%") on the member's own trade. */

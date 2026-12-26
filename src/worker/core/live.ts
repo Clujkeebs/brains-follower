@@ -26,6 +26,7 @@ import { ActionError } from './common';
 import { getUserExchangeCreds } from './keys';
 import { OWNER_ID } from './alerts';
 import type { Member } from './people';
+import { flushLiveStopCleanups, refreshLiveStopForPosition, syncLiveStop } from './protect';
 import type { MarketRef } from '../prices';
 
 /** Log one live step: the owner's live_log table, or the member's own position log. */
@@ -130,7 +131,10 @@ export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRe
   const now = new Date().toISOString();
   const orderId = order.data?.orderId || null;
   const levText = leverage > 1 ? `${leverage}x leverage` : perp ? '1x leverage' : 'cash, 1x';
-  const note = `LIVE ${venueName} market ${side} ${pos.pair} (${isLong ? 'long' : 'short'}) with ${round(spend, 2)} ${ref.quote} notional, ${levText}. Order ${orderId || '(no id)'}. The desk sends the opposite order when a stop or target is hit.`;
+  const exitNote = perp
+    ? ` A reduce-only stop order rests on ${venueName} at the stop loss; the desk also sends the opposite order when a stop or target is hit.`
+    : ' The desk sends the opposite order when a stop or target is hit.';
+  const note = `LIVE ${venueName} market ${side} ${pos.pair} (${isLong ? 'long' : 'short'}) with ${round(spend, 2)} ${ref.quote} notional, ${levText}. Order ${orderId || '(no id)'}.${exitNote}`;
   if (userId === OWNER_ID) {
     await env.DB.prepare(`UPDATE positions SET exchange_order_id = ?, note = ?, updated_at = ? WHERE id = ?`).bind(orderId, note, now, pos.id).run();
     await addEvent(env, pos.id, 'live_order', { ts: now, qty: pos.qty, message: note });
@@ -139,6 +143,16 @@ export async function executeLiveEntry(env: Env, pos: PositionRow, ref: MarketRe
     await appendMemberLog(env, userId, pos.id, 'live_order', note, { qty: pos.qty });
   }
   await logLive(env, userId, `${isLong ? 'buy' : 'short'} ${pos.pair}`, true, note);
+  // Perpetual venue: place the exchange-side protective stop at the position's stop loss. It
+  // protects the position even when the desk is offline. Best effort: a failure is logged on the
+  // position and never fails the entry.
+  if (perp) {
+    try {
+      await syncLiveStop(env, userId, { ...pos, mode: 'live', status: 'open', symbol: ref.symbol, price_source: ref.source, exchange_order_id: orderId });
+    } catch {
+      /* the exchange-side stop is best effort; the desk still tracks the stop itself */
+    }
+  }
   return { ok: true, orderId };
 }
 
@@ -206,6 +220,13 @@ export async function processLiveExitQueue(env: Env, exOverride?: ExchangeAdapte
       await logLive(env, userId, `${side === 'SELL' ? 'sell' : 'buy'} ${item.pair}`, true, note);
       if (userId === OWNER_ID) await addEvent(env, item.posId, 'live_exit', { message: note });
       else await appendMemberLog(env, userId, item.posId, 'live_exit', note, { qty: item.qty });
+      // Keep the exchange-side stop in step: cancel it on a full close, resize it after a partial
+      // exit (a target that closed only part of the position).
+      try {
+        await refreshLiveStopForPosition(env, userId, item.posId);
+      } catch {
+        /* best effort: a failed cancel goes on the cleanup list */
+      }
     } else if (perpVenue && r.rejected === true && /no open .* position/i.test(String(r.error))) {
       // The venue already has no position on this symbol (liquidated, or closed by hand on the
       // venue). Retrying the close can never succeed, so report it once and drop it from the queue.
@@ -213,6 +234,12 @@ export async function processLiveExitQueue(env: Env, exOverride?: ExchangeAdapte
       await logLive(env, userId, `${side === 'SELL' ? 'sell' : 'buy'} ${item.pair}`, false, note);
       if (userId === OWNER_ID) await addEvent(env, item.posId, 'live_error', { message: note });
       else await appendMemberLog(env, userId, item.posId, 'live_error', note);
+      // No position left on the venue: remove any exchange-side stop that is still resting.
+      try {
+        await refreshLiveStopForPosition(env, userId, item.posId);
+      } catch {
+        /* best effort */
+      }
     } else {
       remaining.push(item);
       if (!item.logged) {
@@ -225,6 +252,12 @@ export async function processLiveExitQueue(env: Env, exOverride?: ExchangeAdapte
     }
   }
   await setMeta(env, key, JSON.stringify(remaining));
+  // Retry exchange-side stop cancels that failed earlier.
+  try {
+    await flushLiveStopCleanups(env, userId, ex);
+  } catch {
+    /* best effort */
+  }
   return done;
 }
 

@@ -32,6 +32,7 @@ import { hasUserExchange } from './keys';
 import { executeLiveEntry, loadMemberLiveCash, memberExchange, rejectLivePosition } from './live';
 import { mapMember } from './people';
 import type { LogEntry } from './positions';
+import { syncLiveStop } from './protect';
 import { notifyTools } from './tools';
 
 /** Live limit orders are polled at most this often between checks; a fill is noticed on the next check. */
@@ -403,6 +404,14 @@ async function fillPending(env: Env, pos: PositionRow, fillPrice: number, nowIso
       .bind(fillPrice, qty, qty, notional, margin, risk, realized, fee, fillPrice, nowIso, nowIso, note, nowIso, pos.id, userId)
       .run();
     await appendLog(env, userId, pos.id, { ts: nowIso, type: 'filled', price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${levText}.${partialText}` });
+  }
+  if (perpFill) {
+    // A filled live limit order now holds a real Bybit position: place the exchange-side stop.
+    try {
+      await syncLiveStop(env, userId, { ...pos, mode: 'live', status: 'open', entry_price: fillPrice, qty });
+    } catch {
+      /* best effort: the desk still tracks the stop itself */
+    }
   }
   if (owner) {
     await notifyTools(

@@ -7,10 +7,13 @@ import type { Env } from '../env';
 import { addEvent, addLiveLog, ensureSchema, getJsonMeta, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
 import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
+import { OWNER_ID } from './alerts';
 import { ActionError, PENDING_TTL_MS } from './common';
 import { followSignal } from './follow';
 import { syncOwnerFunding } from './funding';
 import { processLiveExitQueue, queueLiveExit } from './live';
+import { cancelLiveStop, syncLiveStop } from './protect';
+import { reconcileOwnerLive } from './reconcile';
 import { rescuePendingEntry } from './rescue';
 import { notifyTools } from './tools';
 import { cancelPendingManual, checkManualPending } from './trade';
@@ -31,6 +34,14 @@ export async function checkPositions(env: Env, settings: Settings, opts: { backg
     await syncOwnerFunding(env);
   } catch {
     /* funding sync is best effort */
+  }
+  // Live Bybit: reconcile real entry fills and positions that Bybit closed itself (a close on
+  // the venue or a liquidation) before the candle check, so the desk works from what the
+  // exchange really did. Best effort.
+  try {
+    await reconcileOwnerLive(env);
+  } catch {
+    /* reconciliation is best effort */
   }
   const ctx = makePriceContext(env);
   const rows = (await env.DB.prepare(`SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id`).all<Record<string, unknown>>()).results.map(mapPosition);
@@ -263,6 +274,9 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
   const now = new Date().toISOString();
   const ctx = makePriceContext(env);
   const settings = await loadSettings(env);
+  // True when the exchange clearly has no position on this market (closed or liquidated on the
+  // venue): the desk then closes its own trade at the market price instead of failing.
+  let exchangeGone = false;
   if (pos.mode === 'live') {
     const label = venueLabel(env);
     const perp = isPerpVenue(env);
@@ -284,15 +298,27 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
       qtyStep: liveRef.qtyStep,
       priceTick: liveRef.priceTick,
     });
+    exchangeGone = !r.ok && perp && r.rejected === true && /no open .* position/i.test(String(r.error));
     await addLiveLog(
       env,
       `manual close ${pos.pair}`,
-      r.ok,
+      r.ok || exchangeGone,
       r.ok
         ? `${label} market ${side} sent for ${pct}% of position #${pos.id}${leverage > 1 ? ` at ${leverage}x` : perp ? ' at 1x' : ''}. Order ${r.data?.orderId || '(no id)'}`
-        : r.error || 'failed',
+        : exchangeGone
+          ? `${label} shows no open ${liveRef.symbol} position; the desk closes position #${pos.id} at the market price to match.`
+          : r.error || 'failed',
     );
-    if (!r.ok) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    if (!r.ok && !exchangeGone) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    // Keep the exchange-side stop in step: cancel it on a full close, resize it on a partial one.
+    if (perp) {
+      try {
+        if (pct >= 100 || exchangeGone) await cancelLiveStop(env, OWNER_ID, pos.id);
+        else await syncLiveStop(env, OWNER_ID, { ...pos, qty: Math.max(0, round(pos.qty - closeQty, 12)) });
+      } catch {
+        /* best effort: the desk still tracks the exit */
+      }
+    }
   }
   const ref = await refForPosition(env, pos, ctx);
   const marketPrice = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
@@ -309,23 +335,24 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
       price,
       fully ? 'closed' : 'open',
       fully ? now : null,
-      fully ? reason : null,
+      fully ? (exchangeGone ? 'closed_on_exchange' : reason) : null,
       now,
       pos.id,
     )
     .run();
+  const closeReason = exchangeGone ? 'closed_on_exchange' : reason;
   await addEvent(env, pos.id, fully ? 'manual_close' : 'partial_close', {
     ts: now,
     price,
     qty: closeQty,
     pnl,
-    message: `${fully ? 'Closed' : `Closed ${pct}%`} at ${price} (${reason.replace(/_/g, ' ')}). PnL ${round(pnl, 4)}.`,
+    message: `${fully ? 'Closed' : `Closed ${pct}%`} at ${price} (${closeReason.replace(/_/g, ' ')}). PnL ${round(pnl, 4)}.`,
   });
   await notifyTools(
     env,
     'trade_closed',
-    { position_id: pos.id, pair: pos.pair, direction: pos.direction, price, pnl: round(pnl, 4), reason, partial: !fully, percent: pct, mode: pos.mode },
-    `${fully ? 'Closed' : `Closed ${pct}% of`} ${pos.pair} ${pos.direction} at ${price} (${reason.replace(/_/g, ' ')}, ${pos.mode}). PnL ${round(pnl, 4)} USD.`,
+    { position_id: pos.id, pair: pos.pair, direction: pos.direction, price, pnl: round(pnl, 4), reason: closeReason, partial: !fully, percent: pct, mode: pos.mode },
+    `${fully ? 'Closed' : `Closed ${pct}% of`} ${pos.pair} ${pos.direction} at ${price} (${closeReason.replace(/_/g, ' ')}, ${pos.mode}). PnL ${round(pnl, 4)} USD.`,
   );
   return getPosition(env, id);
 }
@@ -380,7 +407,16 @@ export async function editPositionManual(env: Env, id: number, patch: { stopLoss
     ts: now,
     message: `Manual edit. SL ${pos.stop_loss} -> ${newSl}. Targets: ${tps.map((t) => `${t.price} (${t.allocation}%${t.hitAt ? ', hit' : ''})`).join(', ')}.`,
   });
-  return getPosition(env, id);
+  const updated = await getPosition(env, id);
+  // A live Bybit position moves its exchange-side protective stop to the new stop loss.
+  if (updated.mode === 'live' && updated.status === 'open') {
+    try {
+      await syncLiveStop(env, OWNER_ID, updated);
+    } catch {
+      /* best effort: the desk still tracks the new stop itself */
+    }
+  }
+  return updated;
 }
 
 export async function cancelPositionManual(env: Env, id: number): Promise<PositionRow> {

@@ -2,7 +2,8 @@
 // Docs: https://bybit-exchange.github.io/docs/v5/intro
 // Public data (prices, instruments, candles) lives in src/worker/prices.ts.
 // Private calls used here: wallet-balance, position/list, position/set-leverage, order/create,
-// order/realtime, order/cancel and account/transaction-log (funding settlements).
+// order/realtime, order/cancel, account/transaction-log (funding settlements), execution/list
+// (real fill price and fee) and position/closed-pnl (positions Bybit closed itself).
 //
 // Signing (v5): hex HMAC-SHA256(secret, timestamp + apiKey + recvWindow + payload)
 //   GET  payload = the exact query string (e.g. "category=linear&symbol=BTCUSDT")
@@ -19,6 +20,9 @@
 //   - Exits are reduce-only market orders on the opposite side, capped at the live position size
 //     so the desk never flips or over-closes.
 //   - Limit orders rest as GTC with reduceOnly off.
+//   - Protective stop: a conditional reduce-only stop-market order (triggerPrice + triggerBy
+//     LastPrice + closeOnTrigger) at the position's stop loss. It closes the position even when
+//     the desk is offline.
 // NOTE: Written from the public Bybit v5 docs. Live orders were NOT placed with real money in this
 // build. Bybit blocks some regions (for example the US) with HTTP 403. Use BYBIT_DEMO=1 for the
 // demo host https://api-demo.bybit.com and test with a small amount first.
@@ -27,12 +31,16 @@ import type { Env } from '../env';
 import { floorTo, fmtDecimal } from './kraken';
 import type {
   CashBalances,
+  ClosedPnlRecord,
   ExchangeAdapter,
   ExchangeResult,
   FundingPayment,
   LimitOrderRequest,
   MarketOrderRequest,
+  OrderFill,
   OrderStatus,
+  StopOrderRequest,
+  VenuePosition,
 } from './types';
 
 export interface BybitCreds {
@@ -74,6 +82,16 @@ export function floorToStep(n: number, step?: number, maxDp = 8): number {
   if (!(step && step > 0 && Number.isFinite(step))) return floorTo(n, maxDp);
   const dp = decimalsFromStep(step);
   const units = Math.floor(Number((n / step).toPrecision(12)));
+  if (!(units > 0)) return 0;
+  return Number((units * step).toFixed(dp));
+}
+
+/** Round a price UP to a multiple of step (for buy stops above the market). */
+export function ceilToStep(n: number, step?: number, maxDp = 8): number {
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (!(step && step > 0 && Number.isFinite(step))) return Number(n.toFixed(Math.max(0, Math.min(12, maxDp))));
+  const dp = decimalsFromStep(step);
+  const units = Math.ceil(Number((n / step).toPrecision(12)));
   if (!(units > 0)) return 0;
   return Number((units * step).toFixed(dp));
 }
@@ -133,6 +151,41 @@ interface RawOrder {
   avgPrice?: string | number;
   price?: string | number;
   cumExecQty?: string | number;
+}
+
+interface RawExecution {
+  execId?: string;
+  orderId?: string;
+  symbol?: string;
+  side?: string;
+  execPrice?: string | number;
+  execQty?: string | number;
+  execFee?: string | number;
+  feeCurrency?: string;
+  execTime?: string | number;
+  isMaker?: boolean;
+  execType?: string;
+}
+
+interface RawClosedPnl {
+  orderId?: string;
+  symbol?: string;
+  side?: string;
+  qty?: string | number;
+  closedPnl?: string | number;
+  avgEntryPrice?: string | number;
+  avgExitPrice?: string | number;
+  openFee?: string | number;
+  closeFee?: string | number;
+  createdTime?: string | number;
+  updatedTime?: string | number;
+}
+
+/** Optional number: empty strings and missing values become null. */
+function optNum(v: unknown): number | null {
+  if (v === undefined || v === null || String(v).trim() === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
 const isPositionIdxMismatch = (error: string | undefined): boolean => !!error && /\(code 10001\)/.test(error) && /position idx/i.test(error);
@@ -403,6 +456,135 @@ export class BybitAdapter implements ExchangeAdapter {
     const r = await this.request<{ orderId?: string }>('POST', '/v5/order/cancel', { category: 'linear', symbol: sym, orderId });
     if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
     return { ok: true, data: { count: 1 } };
+  }
+
+  /**
+   * Protective stop order: a conditional reduce-only stop-market order. A long position gets a
+   * Sell stop below the market (triggerDirection 2 = price falls to the trigger), a short
+   * position a Buy stop above it (triggerDirection 1 = price rises to the trigger). The trigger
+   * is rounded away from the market (down for a sell stop, up for a buy stop). closeOnTrigger
+   * lets the stop close the position even when free margin is low; it never opens a position.
+   */
+  async placeStopOrder(req: StopOrderRequest): Promise<ExchangeResult<{ orderId: string; description?: string }>> {
+    if (!this.configured()) return { ok: false, error: 'Bybit API keys are not set', rejected: true };
+    const step = req.qtyStep && req.qtyStep > 0 ? req.qtyStep : undefined;
+    const qty = floorToStep(req.qty, step);
+    if (!(qty > 0)) return { ok: false, error: 'Stop quantity is zero', rejected: true };
+    const tick = req.priceTick && req.priceTick > 0 ? req.priceTick : undefined;
+    const trigger = req.side === 'SELL' ? floorToStep(req.triggerPrice, tick) : ceilToStep(req.triggerPrice, tick);
+    if (!(trigger > 0)) return { ok: false, error: 'Stop trigger price is zero', rejected: true };
+    const params: Record<string, string | number | boolean> = {
+      symbol: req.symbol,
+      side: req.side === 'BUY' ? 'Buy' : 'Sell',
+      orderType: 'Market',
+      qty: formatStep(qty, step),
+      triggerPrice: formatStep(trigger, tick),
+      triggerDirection: req.side === 'SELL' ? 2 : 1,
+      triggerBy: 'LastPrice',
+      reduceOnly: true,
+      closeOnTrigger: true,
+    };
+    if (req.clientOrderId) params.orderLinkId = req.clientOrderId.slice(0, 36);
+    return this.createOrder(params);
+  }
+
+  /** Position snapshot for one symbol (one-way mode). Size 0 means no open position. */
+  async getPosition(symbol: string): Promise<ExchangeResult<VenuePosition>> {
+    const r = await this.request<{ list?: RawPosition[] }>('GET', '/v5/position/list', { category: 'linear', symbol });
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+    const row = (Array.isArray(r.data?.list) ? r.data?.list : []).find((p) => !p.symbol || String(p.symbol).toUpperCase() === symbol.toUpperCase());
+    const size = Math.abs(Number(row?.size ?? 0));
+    const rawSide = row?.side === 'Buy' ? 'BUY' : row?.side === 'Sell' ? 'SELL' : null;
+    const avg = Number(row?.avgPrice);
+    const lev = Number(row?.leverage);
+    return {
+      ok: true,
+      data: {
+        symbol: String(row?.symbol ?? symbol).toUpperCase(),
+        size: Number.isFinite(size) ? size : 0,
+        side: size > 0 ? rawSide : null,
+        avgPrice: Number.isFinite(avg) && avg > 0 ? avg : null,
+        leverage: Number.isFinite(lev) && lev > 0 ? lev : null,
+      },
+    };
+  }
+
+  /**
+   * Fills of one order (execution list). Fee is returned as a cost in the quote currency:
+   * positive = paid, negative = rebate. Bybit's docs show execFee positive for a charged taker
+   * fee; if an account returns taker fees negative, the convention is read from the taker fills
+   * (a taker fill always pays a fee) and every fee is flipped, so callers always get a cost.
+   */
+  async getOrderFills(orderId: string, symbol?: string): Promise<ExchangeResult<OrderFill[]>> {
+    const params: Record<string, string | number> = { category: 'linear', orderId, limit: 100 };
+    if (symbol) params.symbol = symbol;
+    const r = await this.request<{ list?: RawExecution[] }>('GET', '/v5/execution/list', params);
+    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+    const fills = (Array.isArray(r.data?.list) ? r.data?.list ?? [] : [])
+      .filter((x) => !x.execType || x.execType !== 'Funding')
+      .map((x) => ({
+        execId: String(x.execId ?? ''),
+        orderId: String(x.orderId ?? orderId),
+        symbol: String(x.symbol ?? symbol ?? '').toUpperCase(),
+        side: x.side === 'Sell' ? ('SELL' as const) : ('BUY' as const),
+        price: Number(x.execPrice),
+        qty: Number(x.execQty),
+        fee: Number(x.execFee ?? 0) || 0,
+        feeCurrency: String(x.feeCurrency || 'USDT').toUpperCase(),
+        execTime: Number(x.execTime) || 0,
+        isMaker: x.isMaker === true,
+      }))
+      .filter((f) => f.qty > 0 && Number.isFinite(f.price) && f.price > 0);
+    const nonZero = fills.filter((f) => f.fee !== 0);
+    const taker = nonZero.filter((f) => !f.isMaker);
+    // Bybit's docs show execFee positive for a charged fee. A maker fill can be a negative
+    // rebate under that convention, so the sign is read from taker fills when there are any;
+    // for a maker-only order, every negative fee means the account reports fees negative.
+    const negative = taker.length > 0 ? taker.every((f) => f.fee < 0) : nonZero.length > 0 && nonZero.every((f) => f.fee < 0);
+    return { ok: true, data: negative ? fills.map((f) => ({ ...f, fee: -f.fee })) : fills };
+  }
+
+  /** Closed-PnL records for one symbol (up to 7 days per query). */
+  async getClosedPnl(symbol: string, startMs: number, endMs: number): Promise<ExchangeResult<ClosedPnlRecord[]>> {
+    const now = Date.now();
+    const end = Math.min(Number.isFinite(endMs) ? endMs : now, now + 5_000);
+    const start = Math.max(Number.isFinite(startMs) ? startMs : end - 7 * 24 * 60 * 60 * 1000, end - 7 * 24 * 60 * 60 * 1000);
+    const out: ClosedPnlRecord[] = [];
+    const seen = new Set<string>();
+    let cursor = '';
+    // Follow nextPageCursor (up to 5 pages = 500 records) so a busy symbol is not cut off.
+    for (let page = 0; page < 5; page++) {
+      const r = await this.request<{ list?: RawClosedPnl[]; nextPageCursor?: string }>('GET', '/v5/position/closed-pnl', {
+        category: 'linear',
+        symbol,
+        startTime: Math.floor(start),
+        endTime: Math.floor(end),
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+      for (const x of Array.isArray(r.data?.list) ? r.data?.list ?? [] : []) {
+        const rec: ClosedPnlRecord = {
+          orderId: String(x.orderId ?? ''),
+          symbol: String(x.symbol ?? symbol).toUpperCase(),
+          side: x.side === 'Sell' ? 'SELL' : x.side === 'Buy' ? 'BUY' : null,
+          qty: Number(x.qty) || 0,
+          closedPnl: Number(x.closedPnl),
+          avgEntryPrice: optNum(x.avgEntryPrice),
+          avgExitPrice: optNum(x.avgExitPrice),
+          openFee: optNum(x.openFee),
+          closeFee: optNum(x.closeFee),
+          createdTime: optNum(x.createdTime),
+          updatedTime: optNum(x.updatedTime),
+        };
+        if (rec.qty > 0 && Number.isFinite(rec.closedPnl)) out.push(rec);
+      }
+      const next = String(r.data?.nextPageCursor ?? '');
+      if (!next || next === cursor || seen.has(next)) break;
+      seen.add(next);
+      cursor = next;
+    }
+    return { ok: true, data: out };
   }
 
   /**

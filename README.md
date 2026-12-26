@@ -158,7 +158,8 @@ slippage value before you save. It never trades and nothing in it is saved.
 Paper trading uses two of these inputs: a resting paper limit order fills at its limit with the
 **maker fee**, and paper market entries (trade ticket, bots, automatic follows and member copies)
 plus manual closes fill worse by **paper slippage** bps. Stops and targets fill at their level.
-Live fills use the live venue's own fee and real fill price.
+Live Bybit entries are reconciled to the real fill price and fee from Bybit's execution list;
+live exits and Kraken fills book the configured taker fee as an estimate.
 
 ## Custom bots
 
@@ -379,9 +380,12 @@ Live trading follows the exchange set by `EXCHANGE`:
 - `EXCHANGE=bybit`: **Bybit v5 USDT linear perpetuals** (`category=linear`, one-way position
   mode). Every signal, copied trade, bot and manual trade resolves to a `<COIN>USDT` perpetual
   (also `1000<COIN>USDT` for coins like PEPE), sets the leverage on Bybit before the order,
-  and sends the order in base units rounded down to the symbol's quantity step. Long and short
-  are allowed from 1x to 20x, capped by **max leverage** and the stop loss. Bybit funding
-  settlements (paid or received) are booked to the matching live position's realized PnL.
+  sends the order in base units rounded down to the symbol's quantity step, and places a
+  reduce-only protective stop order on Bybit at the stop loss. Long and short are allowed from
+  1x to 20x, capped by **max leverage** and the stop loss. Bybit funding settlements (paid or
+  received) are booked to the matching live position's realized PnL. Entry fills are reconciled
+  to Bybit's real fill price and fee, and a position that Bybit closes itself is closed on the
+  desk from Bybit's closed PnL.
 
 Live mode is OFF by default. It needs:
 
@@ -413,9 +417,21 @@ Bybit minimums and coins without a USDT perpetual are skipped. Live limit orders
 with Bybit order status and cancelled when 24 hours pass. Funding: the funding sync reads the
 UNIFIED transaction log (settlements) and adds each funding fee to the realized PnL of the
 matching live position (open, or closed in the last 7 days). Funding records are read page by
-page from the Bybit transaction log, matched by record id and booked once. Paper limit fills
-use the maker fee; live fills and exits book the configured taker fee (`fee_pct`) as an estimate
-until the real venue fee is reconciled.
+page from the Bybit transaction log, matched by record id and booked once. **Exchange-side stop**:
+when a live Bybit position opens, the desk places a conditional reduce-only stop-market order on
+Bybit at the stop loss. It is moved when you edit the stop, resized after a partial close and
+cancelled when the position closes. If the stop order was refused, or it disappears on Bybit
+while the position is still open, the next position check places it again. It closes the
+position even when the worker or scheduler is offline; the desk still sends its own reduce-only
+market order when its stop or target is hit.
+**Reconciliation**: the desk reads the real entry fill price, quantity and fee from Bybit's
+execution list once per position and corrects the configured `fee_pct` estimate. Exits sent by
+the desk still book `fee_pct` as a fee estimate. If Bybit closes a position itself (a manual
+close in the Bybit app, a liquidation or ADL), the desk sees no position on Bybit and closes
+its own position with the matching Bybit closed-PnL record (fees and funding included). After a
+partial desk exit, Bybit's record for the remaining size is added to what the desk already
+booked. If Bybit's record is for a different size than the desk trade, the trade is flagged for
+a manual check instead of booking a guessed result. Paper limit fills use the maker fee.
 
 If the worker or sync is down, exits and funding are delayed — keep the scheduler running.
 
@@ -428,8 +444,9 @@ also trade by hand or let their agent trade on their own key.
 Live mode sends **real orders with real money**. Margin trading with leverage can lose more
 than a cash trade: a stop can slip, a position can be liquidated, and no strategy guarantees
 profit. Use a small balance first. The Bybit adapter was written from the public Bybit v5 docs;
-real Bybit orders were not placed with real money in this build. Test with a small balance or
-the Bybit demo first.
+real Bybit orders, the exchange-side stop, fill reconciliation and closed-PnL reconciliation
+were not tested with real money in this build. Test with a small balance or the Bybit demo
+first.
 
 ## Environment variables
 
