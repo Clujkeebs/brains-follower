@@ -646,6 +646,8 @@ describe('Bybit v5 adapter', () => {
     expect(parseBybitInstrument('BTCUSDT', reply({ status: 'Settled' }))).toBeNull();
     expect(parseBybitInstrument('BTCUSDT', reply({ contractType: 'LinearFutures' }))).toBeNull();
     expect(parseBybitInstrument('BTCUSDT', reply({ quoteCoin: 'USDC' }))).toBeNull();
+    // A missing venue leverage cap falls back to the desk maximum, never to a silent 1x.
+    expect(parseBybitInstrument('BTCUSDT', reply({ leverageFilter: {} }))).toMatchObject({ maxLeverageLong: 20, maxLeverageShort: 20 });
     expect(parseBybitInstrument('BTCUSDT', { retCode: 10001, retMsg: 'symbol invalid', result: {} })).toBeNull();
     // Missing baseCoin falls back to the symbol without USDT.
     const noBase = parseBybitInstrument('1000PEPEUSDT', reply({ symbol: '1000PEPEUSDT', baseCoin: undefined, priceFilter: { tickSize: '0.000001' }, lotSizeFilter: { minOrderQty: '1', qtyStep: '1', minNotionalValue: '5' }, leverageFilter: { maxLeverage: '20' } }));
@@ -702,6 +704,48 @@ describe('Bybit public market data', () => {
     expect(await ctx2.resolvePerp('NOPE')).toBeNull();
     const instrumentsUrls = vi.mocked(fetch).mock.calls.map((c) => String(c[0])).filter((u) => u.includes('/v5/market/instruments-info'));
     expect(instrumentsUrls.filter((u) => u.includes('symbol=NOPEUSDT'))).toHaveLength(1);
+  });
+
+  it('refetches a cached Bybit pair that holds no real leverage cap', async () => {
+    // Older builds cached the pair with the 1x placeholder and kept it for a day.
+    const stale = {
+      at: Date.now(),
+      ref: {
+        source: 'bybit',
+        symbol: 'BTCUSDT',
+        base: 'BTC',
+        baseAsset: 'BTC',
+        quote: 'USDT',
+        ordermin: 0.001,
+        costmin: 5,
+        lotDecimals: 3,
+        pairDecimals: 1,
+        maxLeverageLong: 1,
+        maxLeverageShort: 1,
+        qtyStep: 0.001,
+        priceTick: 0.1,
+      },
+    };
+    await setMeta(env, 'bpair:BTCUSDT', JSON.stringify(stale));
+    bybitTickers.BTCUSDT = { last: '101.5' };
+    const btc = await makePriceContext(env).resolvePerp('BTC');
+    expect(btc).toMatchObject({ source: 'bybit', symbol: 'BTCUSDT', maxLeverageLong: 20, maxLeverageShort: 20 });
+    const urls = vi.mocked(fetch).mock.calls.map((c) => String(c[0])).filter((u) => u.includes('/v5/market/instruments-info') && u.includes('symbol=BTCUSDT'));
+    expect(urls.length).toBeGreaterThan(0);
+    const saved = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = 'bpair:BTCUSDT'`).get() as { value: string }).value) as { ref: { maxLeverageLong: number } };
+    expect(saved.ref.maxLeverageLong).toBe(20);
+
+    // If the fresh lookup fails, the old 1x entry is not used: no market instead of a silent 1x trade.
+    await setMeta(env, 'bpair:BTCUSDT', JSON.stringify(stale));
+    const mockFetch = vi.mocked(fetch);
+    const impl = mockFetch.getMockImplementation()!;
+    const loose = mockFetch as unknown as { mockImplementation: (fn: (input: unknown, init?: unknown) => Promise<Response>) => void };
+    loose.mockImplementation(async (input: unknown, init?: unknown) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/v5/market/instruments-info') throw new Error('network down');
+      return impl(input as never, init as never);
+    });
+    expect(await makePriceContext(env).resolvePerp('BTC')).toBeNull();
   });
 
   it('reads Bybit 1-minute and 1-hour candles oldest first and drops broken rows', async () => {

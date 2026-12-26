@@ -147,6 +147,9 @@ describe('Bot settings defaults and validation', () => {
     expect(s2.max_leverage).toBe(20);
     expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: 99 }) }).env)).max_leverage).toBe(20);
     expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: 0 }) }).env)).max_leverage).toBe(1);
+    // A missing, null or blank cap falls back to the default, not to 1x.
+    expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: null }) }).env)).max_leverage).toBe(20);
+    expect((await loadSettings(makeMetaEnv({ settings: JSON.stringify({ max_leverage: '' }) }).env)).max_leverage).toBe(20);
     expect('risk_pct' in s2).toBe(false);
     expect('ai_gate' in s2).toBe(false);
   });

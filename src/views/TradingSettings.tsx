@@ -4,6 +4,7 @@ import type { Act } from '../lib/api';
 import { BalanceDialog } from '../components/BalanceDialog';
 import { FeeSimulator } from '../components/FeeSimulator';
 import { PRESETS, type RiskPreset } from '../config/presets';
+import { normalizeMaxLeverage } from '../config/settings';
 import { allocateTakeProfits } from '../lib/engine';
 import { fmtUsd } from '../lib/format';
 
@@ -105,8 +106,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
   const spend = free === null ? null : (free * Math.min(100, Math.max(0, Number(d.position_size_pct) || 0))) / 100;
   const cap = Number(d.risk_cap_pct) || 0;
-  const levRaw = Math.floor(Number(d.max_leverage));
-  const lev = Number.isFinite(levRaw) ? Math.max(1, Math.min(20, levRaw)) : 1;
+  const lev = normalizeMaxLeverage(d.max_leverage);
   const weights = parseWeights(d.tp_weights).filter((x) => Number.isFinite(x) && x > 0);
 
   return (

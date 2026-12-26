@@ -62,3 +62,15 @@ export const SETTING_LIMITS = {
   max_trades_per_day: { min: 0, max: 100 },
   custom_rules: { maxLen: 1000 },
 } as const;
+
+/**
+ * Whole-number leverage cap between 1x and 20x.
+ * A missing, null, blank or non-numeric value uses the default cap (20x).
+ * 0 or a negative number clamps to 1x; anything above 20 clamps to 20x.
+ */
+export function normalizeMaxLeverage(value: unknown): number {
+  if (value === null || value === undefined || value === '') return DEFAULT_BOT_SETTINGS.max_leverage;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_BOT_SETTINGS.max_leverage;
+  return Math.min(SETTING_LIMITS.max_leverage.max, Math.max(SETTING_LIMITS.max_leverage.min, Math.round(n)));
+}

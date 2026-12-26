@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database, D1Result } from '../src/worker/env';
 import type { Env } from '../src/worker/env';
-import { ensureSchema, loadSettings, mapPosition, mapSignal } from '../src/worker/db';
+import { ensureSchema, LEVERAGE_MIGRATION_KEY, loadSettings, mapPosition, mapSignal, migrateLegacyLeverage } from '../src/worker/db';
 
 /** Minimal D1-compatible wrapper around Node's built-in SQLite, for schema tests only. */
 class SqliteStmt {
@@ -235,5 +235,38 @@ describe('single-channel database migration (ensureSchema)', () => {
 
     // A second ensureSchema call is a cheap no-op.
     await expect(ensureSchema(db)).resolves.toBeUndefined();
+  });
+});
+
+describe('legacy max leverage default migration', () => {
+  it('raises an old stored 1x default once, for the owner and members, and keeps a later 1x choice', async () => {
+    const raw = new DatabaseSync(':memory:');
+    raw.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE members (user_id TEXT PRIMARY KEY, settings TEXT NOT NULL);
+    `);
+    raw.prepare(`INSERT INTO meta (key, value) VALUES ('settings', ?)`).run(JSON.stringify({ mode: 'paper', max_leverage: 1, fee_pct: 0.26 }));
+    raw.prepare(`INSERT INTO members (user_id, settings) VALUES ('m1', ?)`).run(JSON.stringify({ max_leverage: 1 }));
+    raw.prepare(`INSERT INTO members (user_id, settings) VALUES ('m2', ?)`).run(JSON.stringify({ max_leverage: 5 }));
+    raw.prepare(`INSERT INTO members (user_id, settings) VALUES ('m3', ?)`).run(JSON.stringify({ follow_new: true }));
+    const db = new SqliteD1(raw) as unknown as D1Database;
+    const env = { DB: db } as unknown as Env;
+    const settingsOf = (userId: string) =>
+      JSON.parse((raw.prepare(`SELECT settings FROM members WHERE user_id = ?`).get(userId) as { settings: string }).settings) as { max_leverage?: number };
+
+    await migrateLegacyLeverage(db);
+    // The old 1x default (and a missing cap) becomes the current default of 20x.
+    expect(JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = 'settings'`).get() as { value: string }).value)).toMatchObject({ max_leverage: 20, fee_pct: 0.26 });
+    expect(settingsOf('m1').max_leverage).toBe(20);
+    expect(settingsOf('m3').max_leverage).toBe(20);
+    // A real choice (5x here) is kept.
+    expect(settingsOf('m2').max_leverage).toBe(5);
+    expect((await loadSettings(env)).max_leverage).toBe(20);
+    expect((raw.prepare(`SELECT value FROM meta WHERE key = ?`).get(LEVERAGE_MIGRATION_KEY) as { value: string }).value).toBe('1');
+
+    // A 1x cap saved after the migration is the owner's choice: the migration does not run again.
+    raw.prepare(`UPDATE meta SET value = ? WHERE key = 'settings'`).run(JSON.stringify({ mode: 'paper', max_leverage: 1 }));
+    await migrateLegacyLeverage(db);
+    expect((await loadSettings(env)).max_leverage).toBe(1);
   });
 });

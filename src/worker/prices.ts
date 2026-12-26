@@ -9,7 +9,7 @@
 //   GET /v5/market/tickers?category=linear&symbol=BTCUSDT          -> lastPrice / markPrice
 //   GET /v5/market/kline?category=linear&symbol=BTCUSDT&interval=1|60&limit=... -> candles, newest first
 
-import { round, type Candle } from '../lib/engine';
+import { MAX_LEVERAGE, round, type Candle } from '../lib/engine';
 import type { Env } from './env';
 import { getJsonMeta, setMeta } from './db';
 import { bybitBaseUrls, decimalsFromStep } from './exchange/bybit';
@@ -82,6 +82,16 @@ interface PairCache {
   ref: PairInfo | null;
 }
 
+/** True when a cached pair holds leverage fields (entries cached before leverage was read do not). */
+function cacheHasLeverage(ref: PairInfo | null | undefined): ref is PairInfo {
+  return !!ref && typeof ref.maxLeverageLong === 'number' && typeof ref.maxLeverageShort === 'number';
+}
+
+/** Bybit pairs allow more than 1x: a cache entry with no cap or the old 1x placeholder is stale. */
+function usableBybitCache(ref: PairInfo | null | undefined): ref is PairInfo {
+  return cacheHasLeverage(ref) && ref.maxLeverageLong > 1 && ref.maxLeverageShort > 1;
+}
+
 interface RawPair {
   altname?: string;
   wsname?: string;
@@ -142,7 +152,7 @@ export async function krakenPair(env: Env, candidate: string): Promise<PairInfo 
   const cached = await getJsonMeta<PairCache>(env, key);
   if (cached) {
     // Entries saved before leverage was read have no maxLeverage fields: refetch them once.
-    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS && typeof cached.ref.maxLeverageLong === 'number') return cached.ref;
+    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS && cacheHasLeverage(cached.ref)) return cached.ref;
     if (!cached.ref && cached.at && Date.now() - cached.at < TTL_MISS_MS) return null;
   }
   try {
@@ -162,7 +172,9 @@ export async function krakenPair(env: Env, candidate: string): Promise<PairInfo 
   } catch {
     // Network error: fall through to the last cached value when there is one.
   }
-  return cached?.ref ?? null;
+  // Never return an old cache entry with no leverage data: it would cap every trade at 1x.
+  const fallback = cached?.ref ?? null;
+  return cacheHasLeverage(fallback) ? fallback : null;
 }
 
 /** Kraken OHLC candles for one pair and interval (1 or 60 minutes), oldest first. Returns [] on any error. */
@@ -222,7 +234,8 @@ export function parseBybitInstrument(candidate: string, json: unknown): PairInfo
   const maxLevRaw = Number(row.leverageFilter?.maxLeverage);
   const qtyStep = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : undefined;
   const priceTick = Number.isFinite(tickRaw) && tickRaw > 0 ? tickRaw : undefined;
-  const maxLev = Number.isFinite(maxLevRaw) && maxLevRaw >= 1 ? Math.min(20, Math.max(1, Math.floor(maxLevRaw))) : 1;
+  // A missing or invalid venue cap uses the desk maximum, never a silent 1x.
+  const maxLev = Number.isFinite(maxLevRaw) && maxLevRaw >= 1 ? Math.min(20, Math.max(1, Math.floor(maxLevRaw))) : MAX_LEVERAGE;
   return {
     source: 'bybit',
     symbol,
@@ -246,7 +259,16 @@ export async function bybitInstrument(env: Env, candidate: string): Promise<Pair
   const key = `bpair:${sym}`;
   const cached = await getJsonMeta<PairCache>(env, key);
   if (cached) {
-    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS && cached.ref.source === 'bybit') return cached.ref;
+    // Refetch old cache entries that hold no real leverage cap (none, or the old 1x placeholder).
+    if (
+      cached.ref &&
+      cached.at &&
+      Date.now() - cached.at < TTL_PAIR_MS &&
+      cached.ref.source === 'bybit' &&
+      usableBybitCache(cached.ref)
+    ) {
+      return cached.ref;
+    }
     if (!cached.ref && cached.at && Date.now() - cached.at < TTL_MISS_MS) return null;
   }
   try {
@@ -267,7 +289,9 @@ export async function bybitInstrument(env: Env, candidate: string): Promise<Pair
   } catch {
     // Network error: fall through to the last cached value when there is one.
   }
-  return cached?.ref ?? null;
+  // Never return an old cache entry with no real leverage cap: it would open trades at 1x.
+  const fallback = cached?.ref ?? null;
+  return usableBybitCache(fallback) ? fallback : null;
 }
 
 /** Per-run market context: shares pair lookups, prices and candles between positions in one sync. */

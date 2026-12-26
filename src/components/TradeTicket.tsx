@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { normalizeMaxLeverage } from '../config/settings';
 import type { AppState } from '../lib/types';
 import { api, type ApiError } from '../lib/api';
 import { fmtUsd } from '../lib/format';
@@ -30,7 +31,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
-  const cap = Math.max(1, Math.min(20, Math.floor(Number(state.settings.max_leverage) || 1)));
+  const cap = normalizeMaxLeverage(state.settings.max_leverage);
   const long = side === 'buy';
 
   const submit = async (e: FormEvent) => {

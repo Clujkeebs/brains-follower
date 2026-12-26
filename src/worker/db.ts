@@ -22,7 +22,7 @@
 
 import type { D1Database, Env } from './env';
 import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
-import { DEFAULT_BOT_SETTINGS } from '../config/settings';
+import { DEFAULT_BOT_SETTINGS, normalizeMaxLeverage } from '../config/settings';
 
 export const DEFAULT_SETTINGS: Settings = {
   mode: DEFAULT_BOT_SETTINGS.mode,
@@ -412,6 +412,35 @@ async function migrate(db: D1Database): Promise<void> {
     .run();
 }
 
+/** One-time settings migration marker. After it is set, a saved 1x cap stays 1x on purpose. */
+export const LEVERAGE_MIGRATION_KEY = 'migration:max_leverage_default_20';
+
+/**
+ * Old builds saved max_leverage = 1 before margin and perpetual leverage existed, so those
+ * desks stayed at 1x after the default changed to 20x. Raise that old value to the current
+ * default once, for the owner and for every member, then mark the database. A 1x cap saved
+ * later is the user's own choice and is kept.
+ */
+export async function migrateLegacyLeverage(db: D1Database): Promise<void> {
+  const done = await db.prepare(`SELECT value FROM meta WHERE key = ?`).bind(LEVERAGE_MIGRATION_KEY).first();
+  if (done) return;
+  const isOldDefault = (value: unknown): boolean => value === undefined || value === null || value === '' || normalizeMaxLeverage(value) <= 1;
+  const fixedJson = (raw: unknown): string | null => {
+    const stored = safeJson<Record<string, unknown> | null>(typeof raw === 'string' ? raw : null, null);
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored) || !isOldDefault(stored.max_leverage)) return null;
+    return JSON.stringify({ ...stored, max_leverage: DEFAULT_SETTINGS.max_leverage });
+  };
+  const owner = await db.prepare(`SELECT value FROM meta WHERE key = 'settings'`).first<{ value: string }>();
+  const fixedOwner = fixedJson(owner?.value);
+  if (fixedOwner) await db.prepare(`UPDATE meta SET value = ? WHERE key = 'settings'`).bind(fixedOwner).run();
+  const members = await db.prepare(`SELECT user_id, settings FROM members`).all<{ user_id: string; settings: string }>();
+  for (const m of members.results ?? []) {
+    const fixed = fixedJson(m.settings);
+    if (fixed) await db.prepare(`UPDATE members SET settings = ? WHERE user_id = ?`).bind(fixed, m.user_id).run();
+  }
+  await db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')`).bind(LEVERAGE_MIGRATION_KEY).run();
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
@@ -421,6 +450,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_changes_uid ON post_changes(uid)`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_post_changes_channel ON post_changes(channel, id)`).run();
   await db.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('settings', ?)`).bind(JSON.stringify(DEFAULT_SETTINGS)).run();
+  // A fresh database already holds the current default, so this only raises an old stored 1x cap.
+  await migrateLegacyLeverage(db);
   schemaReady = true;
 }
 
@@ -481,8 +512,8 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
     poll_interval_sec: Math.round(clampNumber(num(stored.poll_interval_sec, pollDefault), 30, 3600)),
     position_size_pct: clampNumber(num(stored.position_size_pct, DEFAULT_SETTINGS.position_size_pct), 1, 100),
     risk_cap_pct: clampNumber(num(stored.risk_cap_pct, DEFAULT_SETTINGS.risk_cap_pct), 0.1, 100),
-    // Every trade uses the most leverage Kraken allows for the coin, up to this limit.
-    max_leverage: Math.round(clampNumber(num(stored.max_leverage, DEFAULT_SETTINGS.max_leverage), 1, 20)),
+    // Every trade uses the most leverage the venue allows for the coin, up to this limit.
+    max_leverage: normalizeMaxLeverage(stored.max_leverage),
     // Desk rules (optional; 0 or empty = off).
     min_ai_confidence_pct: clampNumber(num(stored.min_ai_confidence_pct, DEFAULT_SETTINGS.min_ai_confidence_pct ?? 0), 0, 100),
     min_reward_risk: clampNumber(num(stored.min_reward_risk, DEFAULT_SETTINGS.min_reward_risk ?? 0), 0, 100),
@@ -498,7 +529,7 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
 }
 
 export async function saveSettings(env: Env, settings: Settings): Promise<Settings> {
-  const next = { ...settings, max_leverage: Math.round(clampNumber(Number(settings.max_leverage) || DEFAULT_SETTINGS.max_leverage, 1, 20)), updated_at: new Date().toISOString() };
+  const next = { ...settings, max_leverage: normalizeMaxLeverage(settings.max_leverage), updated_at: new Date().toISOString() };
   await setMeta(env, 'settings', JSON.stringify(next));
   return next;
 }
