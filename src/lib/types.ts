@@ -307,6 +307,12 @@ export interface ExchangeCash {
 
 export interface ExchangeInfo {
   name: string;
+  /** 'perp' = linear perpetuals (Bybit); 'spot-margin' = Kraken spot / spot margin. */
+  kind: 'perp' | 'spot-margin' | 'unknown';
+  /** Registry venue id: 'kraken', 'bybit', or the raw unimplemented name. */
+  venue: string;
+  /** Site secret names for the owner's keys, e.g. ['BYBIT_API_KEY', 'BYBIT_API_SECRET']. */
+  ownerKeyEnv: string[];
   configured: boolean;
   apiKeyHint: string | null;
   missing: string[];

@@ -61,6 +61,7 @@ function StepList({ steps }: { steps: AgentStep[] }) {
 
 export function AgentView({ state, busy, onAct, refresh, go }: { state: AppState; busy: boolean; onAct: Act; refresh: () => Promise<void>; go?: (to: string) => void }) {
   const live = state.settings.mode === 'live';
+  const venue = state.exchange.name;
   const me = state.viewer;
   const member = me.role === 'member';
   const openKeys = () => {
@@ -217,7 +218,7 @@ export function AgentView({ state, busy, onAct, refresh, go }: { state: AppState
           <h1>Agent</h1>
           <p className="lede">
             {live
-              ? `It works on your desk with real tools. Real money is on: any trade, limit order or change it makes is a real Kraken order on ${member ? 'your own account' : 'your Kraken account'}.`
+              ? `It works on your desk with real tools. Real money is on: any trade, limit order or change it makes is a real ${venue} order on ${member ? 'your own account' : `your ${venue} account`}.`
               : 'It works on your desk with real tools: it reads your trades, signals, alerts and automations, and can open trades, place limit orders, move stops and change settings for you, step by step.'}
           </p>
         </div>
@@ -428,7 +429,7 @@ export function AgentView({ state, busy, onAct, refresh, go }: { state: AppState
         </div>
       </Section>
 
-      {dialog && <AutomationDialog initial={dialog.initial} presetKey={dialog.presetKey} live={live} busy={busy} onSave={saveAutomation} onClose={() => setDialog(null)} />}
+      {dialog && <AutomationDialog initial={dialog.initial} presetKey={dialog.presetKey} live={live} exchangeName={venue} busy={busy} onSave={saveAutomation} onClose={() => setDialog(null)} />}
     </div>
   );
 }

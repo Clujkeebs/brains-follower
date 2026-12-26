@@ -274,6 +274,7 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS user_exchange (
     user_id TEXT PRIMARY KEY,
+    venue TEXT NOT NULL DEFAULT 'kraken',
     api_key_enc TEXT NOT NULL,
     api_secret_enc TEXT NOT NULL,
     key_hint TEXT NOT NULL DEFAULT '',
@@ -399,6 +400,9 @@ async function migrate(db: D1Database): Promise<void> {
   await addColumnIfMissing(db, 'positions', 'channel', 'channel TEXT', posCols);
   await addColumnIfMissing(db, 'positions', 'ai_provider', 'ai_provider TEXT', posCols);
   await addColumnIfMissing(db, 'positions', 'ai_model', 'ai_model TEXT', posCols);
+  // Member exchange keys are tied to the venue that tested them (old rows are Kraken keys).
+  const uxCols = await columnNames(db, 'user_exchange');
+  await addColumnIfMissing(db, 'user_exchange', 'venue', "venue TEXT NOT NULL DEFAULT 'kraken'", uxCols);
   await db
     .prepare(
       `UPDATE positions

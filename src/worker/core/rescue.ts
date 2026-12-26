@@ -15,7 +15,7 @@
 // sized with), no invented prices, and the stop loss and take profits from the signal (only
 // targets already on the wrong side of the market price are dropped).
 
-import { allocateTakeProfits, round, sizePosition } from '../../lib/engine';
+import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import type { AiProvider, PositionRow, Settings, TakeProfit } from '../../lib/types';
 import {
   LIVE_FILL_ACTIONS,
@@ -28,9 +28,10 @@ import {
 } from '../ai';
 import type { Env } from '../env';
 import { addEvent, addLiveLog, getJsonMeta, mapPosition, setMeta } from '../db';
-import { loadKrakenCash, paperCash } from './cash';
+import { loadLiveCash, paperCash } from './cash';
 import { executeLiveEntry, rejectLivePosition } from './live';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
+import { floorToStep } from '../exchange/bybit';
 
 /** Wait before the next AI fill-rescue check of a pending order the AI kept waiting. */
 export const FILL_RESCUE_RETRY_MS = 15 * 60 * 1000;
@@ -121,19 +122,21 @@ export async function rescueLiveBuyFailure(
   const now = Date.parse(nowIso);
   const verb = pos.direction === 'long' ? 'buy' : 'short sell';
   const lev = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
+  // The venue that holds this position: Bybit for live perpetuals, Kraken for spot margin.
+  const venue = pos.price_source === 'bybit' ? 'Bybit' : 'Kraken';
   if (!rejected) {
-    // Timeout, network error or a bad HTTP reply: Kraken may have accepted the first order.
-    // Never send a second market order in that case; reject and tell the owner to check Kraken.
-    const why = `Kraken ${verb} failed: ${errorMsg}. Kraken did not clearly reject the order (network or HTTP error), so the order state is unknown and no second order was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
+    // Timeout, network error or a bad HTTP reply: the exchange may have accepted the first order.
+    // Never send a second market order in that case; reject and tell the owner to check the venue.
+    const why = `${venue} ${verb} failed: ${errorMsg}. ${venue} did not clearly reject the order (network or HTTP error), so the order state is unknown and no second order was sent. Check ${venue} open orders and trades before trading ${pos.pair} again.`;
     await addEvent(env, pos.id, 'ai_fill_rescue', {
       ts: nowIso,
-      message: `AI fill rescue skipped: the Kraken API answer was unclear (${errorMsg.slice(0, 160)}). No retry was sent because the first order may exist.`,
+      message: `AI fill rescue skipped: the ${venue} API answer was unclear (${errorMsg.slice(0, 160)}). No retry was sent because the first order may exist.`,
     });
     await rejectLivePosition(env, pos, why);
     return;
   }
   const price = await ctx.price(ref);
-  const fresh = await loadKrakenCash(env, 0);
+  const fresh = await loadLiveCash(env, 0);
   const freeCash = fresh.ok ? Number(fresh.cash[ref.quote] ?? 0) : 0;
   const validTps = price !== null ? marketTargets(pos.take_profits, price, pos.direction).length : 0;
   const stopOk = price !== null && (pos.direction === 'short' ? price < pos.stop_loss : price > pos.stop_loss);
@@ -143,6 +146,7 @@ export async function rescueLiveBuyFailure(
     {
       trigger: 'live_buy_failed',
       mode: 'live',
+      venue: pos.price_source === 'bybit' ? 'bybit' : 'kraken',
       pair: pos.pair,
       symbol: ref.symbol,
       postText: await postTextFor(env, pos),
@@ -152,7 +156,7 @@ export async function rescueLiveBuyFailure(
       takeProfits: pos.take_profits.map((t) => t.price),
       marketPrice: price,
       freeCash: fresh.ok ? freeCash : 0,
-      problem: `Kraken rejected the market ${verb}: ${errorMsg}`,
+      problem: `${venue} rejected the market ${verb}: ${errorMsg}`,
       direction: pos.direction,
       leverage: lev,
       ageMinutes: ageMinutesOf(pos, now),
@@ -165,8 +169,8 @@ export async function rescueLiveBuyFailure(
   const label = decisionLabel(decision);
 
   if (decision.action !== 'retry') {
-    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${label}. Kraken ${verb} failed: ${errorMsg}` });
-    await rejectLivePosition(env, pos, `Kraken ${verb} failed: ${errorMsg}. AI fill rescue: ${label}`);
+    await addEvent(env, pos.id, 'ai_fill_rescue', { ts: nowIso, message: `AI fill rescue: ${label}. ${venue} ${verb} failed: ${errorMsg}` });
+    await rejectLivePosition(env, pos, `${venue} ${verb} failed: ${errorMsg}. AI fill rescue: ${label}`);
     return;
   }
 
@@ -174,15 +178,21 @@ export async function rescueLiveBuyFailure(
   const retryAt = new Date().toISOString();
   const failRetry = async (why: string): Promise<void> => {
     await addEvent(env, pos.id, 'ai_fill_rescue', { ts: retryAt, message: `AI fill rescue: ${label}. Retry was not sent: ${why}` });
-    await rejectLivePosition(env, pos, `Kraken ${verb} failed: ${errorMsg}. AI fill rescue: ${label}. Retry was not sent: ${why}`);
+    await rejectLivePosition(env, pos, `${venue} ${verb} failed: ${errorMsg}. AI fill rescue: ${label}. Retry was not sent: ${why}`);
   };
   // Read a current price after the AI call, not the cached price from before it.
   const retryPrice = await makePriceContext(env).price(ref);
-  if (retryPrice === null || !(retryPrice > 0)) return failRetry('no Kraken price');
-  const retryCash = await loadKrakenCash(env, 0);
-  if (!retryCash.ok) return failRetry(`Kraken balance could not be read: ${retryCash.error}`);
+  if (retryPrice === null || !(retryPrice > 0)) return failRetry(`no ${venue} price`);
+  const retryCash = await loadLiveCash(env, 0);
+  if (!retryCash.ok) return failRetry(`${venue} balance could not be read: ${retryCash.error}`);
   const cash = Number(retryCash.cash[ref.quote] ?? 0);
-  const size = sizePosition({
+  // Live perpetuals keep the perp rules on a retry too: the leverage is capped again by the
+  // stop distance at the new price (so liquidation stays beyond the stop), and the quantity is
+  // rounded down to the venue lot step before it is saved and sent.
+  const perpRetry = pos.price_source === 'bybit';
+  const retryPairMax = Math.max(1, Math.floor(Number((pos.direction === 'long' ? ref.maxLeverageLong : ref.maxLeverageShort) ?? 1) || 1));
+  const retryLev = perpRetry ? maxLeverageForStop(retryPairMax, settings.max_leverage, retryPrice, pos.stop_loss) : lev;
+  let size = sizePosition({
     cash,
     entryPrice: retryPrice,
     stopLoss: pos.stop_loss,
@@ -190,11 +200,24 @@ export async function rescueLiveBuyFailure(
     feePct: settings.fee_pct,
     positionSizePct: settings.position_size_pct,
     riskCapPct: settings.risk_cap_pct,
-    leverage: lev,
+    leverage: retryLev,
   });
   if (!size.ok) return failRetry(size.reason || 'sizing failed');
+  if (perpRetry && ref.qtyStep) {
+    const stepQty = floorToStep(size.qty, ref.qtyStep);
+    if (!(stepQty > 0)) return failRetry(`order is below the ${venue} minimum`);
+    const stepNotional = round(stepQty * retryPrice, 8);
+    size = {
+      ...size,
+      qty: stepQty,
+      notional: stepNotional,
+      margin: round(stepNotional / retryLev, 8),
+      riskAmount: round(stepQty * Math.abs(retryPrice - pos.stop_loss), 8),
+      entryFee: feeFor(stepNotional, settings.fee_pct),
+    };
+  }
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) {
-    return failRetry(`order ${round(size.notional, 2)} ${ref.quote} is below the Kraken minimum`);
+    return failRetry(`order ${round(size.notional, 2)} ${ref.quote} is below the ${venue} minimum`);
   }
   const keepTps = marketTargets(pos.take_profits, retryPrice, pos.direction);
   if (keepTps.length === 0) return failRetry('all take profits are at or below the market price');
@@ -202,10 +225,12 @@ export async function rescueLiveBuyFailure(
   const tps: TakeProfit[] = keepTps.map((tp, i) => ({ price: tp.price, allocation: alloc[i], hitAt: null, hitPrice: null }));
   const entryFee = size.entryFee;
   await env.DB.prepare(
-    `UPDATE positions SET entry_price = ?, qty = ?, initial_qty = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, take_profits = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE positions SET entry_price = ?, leverage = ?, leverage_used = ?, qty = ?, initial_qty = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, take_profits = ?, updated_at = ? WHERE id = ?`,
   )
     .bind(
       retryPrice,
+      retryLev,
+      retryLev,
       size.qty,
       size.qty,
       size.notional,
@@ -220,11 +245,11 @@ export async function rescueLiveBuyFailure(
     )
     .run();
   const raw = await env.DB.prepare(`SELECT * FROM positions WHERE id = ?`).bind(pos.id).first<Record<string, unknown>>();
-  const updated = raw ? mapPosition(raw) : { ...pos, entry_price: retryPrice, qty: size.qty, notional: size.notional };
+  const updated = raw ? mapPosition(raw) : { ...pos, entry_price: retryPrice, qty: size.qty, notional: size.notional, leverage_used: retryLev };
   const retried = await executeLiveEntry(env, updated, ref);
   if (retried.ok) {
     // The first "opened" event was written before the buy; show the retry price and size on it.
-    const openedMsg = `Entered ${pos.direction} ${pos.pair} at market ${retryPrice} with ${round(size.notional, 2)} ${ref.quote} notional on the AI fill rescue retry (${lev > 1 ? `${lev}x max leverage` : 'max leverage 1x, cash only'}).`;
+    const openedMsg = `Entered ${pos.direction} ${pos.pair} at market ${retryPrice} with ${round(size.notional, 2)} ${ref.quote} notional on the AI fill rescue retry (${retryLev > 1 ? `${retryLev}x max leverage` : perpRetry ? 'max leverage 1x' : 'max leverage 1x, cash only'}).`;
     await env.DB.prepare(`UPDATE events SET message = ?, price = ?, qty = ?, pnl = ? WHERE position_id = ? AND type = 'opened'`)
       .bind(openedMsg, retryPrice, size.qty, round(-entryFee, 8), pos.id)
       .run();
@@ -232,21 +257,21 @@ export async function rescueLiveBuyFailure(
       ts: retryAt,
       price: retryPrice,
       qty: size.qty,
-      message: `AI fill rescue: ${label}. Kraken market ${verb} went through at ${retryPrice} on the retry (order ${retried.orderId || '(no id)'}).`,
+      message: `AI fill rescue: ${label}. ${venue} market ${verb} went through at ${retryPrice} on the retry (order ${retried.orderId || '(no id)'}).`,
     });
     await env.DB.prepare(`UPDATE positions SET note = COALESCE(note, '') || ?, updated_at = ? WHERE id = ?`)
       .bind(` AI fill rescue: retried the market buy after: ${errorMsg.slice(0, 160)}.`, new Date().toISOString(), pos.id)
       .run();
-    await setSignalNote(env, pos.signal_id, `Live position #${pos.id}. Kraken ${verb} failed once (${errorMsg.slice(0, 140)}); AI chose retry and the market ${verb} went through.`);
+    await setSignalNote(env, pos.signal_id, `Live position #${pos.id}. ${venue} ${verb} failed once (${errorMsg.slice(0, 140)}); AI chose retry and the market ${verb} went through.`);
     await addLiveLog(env, `rescue ${pos.pair}`, true, `AI fill rescue: ${label}. Retry ${verb} filled at ${retryPrice}.`);
     return;
   }
-  const unknown = retried.rejected ? '' : ' Kraken did not clearly reject this order either, so check Kraken open orders and trades before trading again.';
+  const unknown = retried.rejected ? '' : ` ${venue} did not clearly reject this order either, so check ${venue} open orders and trades before trading again.`;
   await addEvent(env, pos.id, 'ai_fill_rescue', {
     ts: retryAt,
     message: `AI fill rescue: ${label}. The retry market ${verb} failed again: ${retried.error}`,
   });
-  await rejectLivePosition(env, pos, `Kraken ${verb} failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}.${unknown}`);
+  await rejectLivePosition(env, pos, `${venue} ${verb} failed again after the AI retry: ${retried.error}. AI fill rescue: ${label}.${unknown}`);
   await addLiveLog(env, `rescue ${pos.pair}`, false, `AI fill rescue: ${label}. Retry failed: ${retried.error}`);
 }
 

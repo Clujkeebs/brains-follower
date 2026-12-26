@@ -100,6 +100,8 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
   const preset = matchPreset(d);
   const member = state.viewer.role === 'member';
   const live = state.settings.mode === 'live';
+  const venue = state.exchange.name;
+  const perp = state.exchange.kind === 'perp';
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
   const spend = free === null ? null : (free * Math.min(100, Math.max(0, Number(d.position_size_pct) || 0))) / 100;
   const cap = Number(d.risk_cap_pct) || 0;
@@ -157,14 +159,14 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
         <div className="grid">
           <NumField label="Size of each trade" unit="% of free cash" min={1} max={100} value={d.position_size_pct} onChange={(v) => set({ position_size_pct: v })} help="100% puts everything in one trade." />
           <NumField label="Most to lose at the stop" unit="% of free cash" min={0.1} max={100} step={0.1} value={d.risk_cap_pct} onChange={(v) => set({ risk_cap_pct: v })} help="Shrinks the trade to stay under this. 100% means no limit." />
-          <NumField label="Most leverage per trade" unit="× max" min={1} max={20} value={d.max_leverage} onChange={(v) => set({ max_leverage: v })} help="Every trade uses the most leverage Kraken allows for the coin, up to this cap. Higher leverage raises risk and can lose the margin quickly. 1 = cash only, no shorts." />
+          <NumField label="Most leverage per trade" unit="× max" min={1} max={20} value={d.max_leverage} onChange={(v) => set({ max_leverage: v })} help={`Every trade uses the most leverage ${venue} allows for the coin, up to this cap. Higher leverage raises risk and can lose the margin quickly.${perp ? ' 1 = no leverage (shorts still allowed).' : ' 1 = cash only, no shorts.'}`} />
           <NumField label="AI must be at least" unit="% sure" min={0} max={100} value={d.min_ai_confidence_pct} onChange={(v) => set({ min_ai_confidence_pct: v })} help="0 accepts any AI yes." />
           <NumField label="Smallest reward for the risk" unit="× the risk" min={0} max={100} step={0.1} value={d.min_reward_risk} onChange={(v) => set({ min_reward_risk: v })} help="Distance to the first target, compared with the stop. 0 is off." />
           <NumField label="Most trades open at once" min={0} max={50} value={d.max_open_positions} onChange={(v) => set({ max_open_positions: v })} help="0 means no limit." />
           <NumField label="Most new trades a day" min={0} max={100} value={d.max_trades_per_day} onChange={(v) => set({ max_trades_per_day: v })} help="Counted by UTC day. 0 means no limit." />
         </div>
         <p className="meta">
-          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper mode is perp style: leverage and shorts work on every paper coin. Live shorts need Kraken spot margin. The stop must sit before the approximate liquidation price.
+          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper mode is perp style: leverage and shorts work on every paper coin. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
         </p>
       </fieldset>
 
@@ -186,8 +188,8 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
             <small>With 3 targets: {allocateTakeProfits(3, weights).join('%, ')}%. The last target sells the rest.</small>
           </label>
           {!member && <NumField label="Read channels every" unit="seconds" min={30} max={3600} value={d.poll_interval_sec} onChange={(v) => set({ poll_interval_sec: v })} help="120 stays inside the free database limit." />}
-          <NumField label="Taker fee (market orders and exits)" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account. Charged on the leveraged notional per side.' : 'Taken from paper results and live fee estimates. Charged on the leveraged notional per side. Check your own Kraken fee level.'} />
-          <NumField label="Maker fee (limit orders)" unit="%" min={0} max={1} step={0.01} value={d.maker_fee_pct} onChange={(v) => set({ maker_fee_pct: v })} help="A resting paper limit order fills as a maker and pays this fee on the notional. Live fills use Kraken's own fee." />
+          <NumField label="Taker fee (market orders and exits)" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account. Charged on the leveraged notional per side.' : `Taken from paper results and live fee estimates. Charged on the leveraged notional per side. Check your own ${venue} fee level.`} />
+          <NumField label="Maker fee (limit orders)" unit="%" min={0} max={1} step={0.01} value={d.maker_fee_pct} onChange={(v) => set({ maker_fee_pct: v })} help="A resting paper limit order fills as a maker and pays this fee on the notional. Live fills use the taker fee above (check your own exchange fee level)." />
           <NumField label="Paper slippage" unit="bps" min={0} max={100} step={1} value={d.slippage_bps} onChange={(v) => set({ slippage_bps: v })} help="Each paper market entry and manual close is this much worse than the shown price (100 bps = 1%). 0 = off. Applies to the trade ticket, bots, automatic follows and member copies." />
           <div className="field balance-field">
             <span>Practice balance</span>
@@ -198,7 +200,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
               </button>
             </div>
             <small id="practice-balance-help">
-              {live ? 'Live trading uses your Kraken balance. Switch to paper mode to change this.' : 'Choose any amount. It starts your practice account again with that balance, so open and finished trades are cleared.'}
+              {live ? `Live trading uses your ${venue} balance. Switch to paper mode to change this.` : 'Choose any amount. It starts your practice account again with that balance, so open and finished trades are cleared.'}
             </small>
           </div>
         </div>

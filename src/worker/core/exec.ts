@@ -13,6 +13,7 @@ import { buildExecPrompt, buildRecheckPrompt, completeJsonWithAi, parseTradeCall
 import type { Env } from '../env';
 import { makePriceContext, summarizeMarket, type MarketRef } from '../prices';
 
+
 export interface EntryCallInput {
   sig: SignalRow;
   postText: string;
@@ -29,7 +30,7 @@ export interface EntryCallInput {
   qty: number;
   /** Signal direction; defaults to the signal's own direction. */
   direction?: Direction;
-  /** Leverage the desk will use for this trade (Kraken max for the pair, capped by Settings). */
+  /** Leverage the desk will use for this trade (venue max for the pair, capped by Settings). */
   leverage?: number;
   openPositions: Array<{ pair: string; pnlPct: number | null }>;
   /** Free-text owner rules (Settings → Desk rules), sent to the AI in both prompts. */
@@ -46,6 +47,8 @@ function briefBase(input: EntryCallInput, price: number, takeProfits: number[], 
     postText: input.postText,
     pair: input.sig.pair ?? input.ref.pair,
     symbol: input.ref.symbol,
+    // Perp market facts (Bybit) on a live Bybit entry; Kraken data on paper and Kraken live.
+    venue: input.ref.source === 'bybit' ? 'bybit' : 'kraken',
     mode: input.mode,
     direction: input.direction ?? input.sig.direction ?? 'long',
     leverage: input.leverage ?? 1,
@@ -101,7 +104,7 @@ export async function runEntryCall(env: Env, input: EntryCallInput): Promise<AiC
   const reCtx = makePriceContext(env);
   const freshPrice = await reCtx.price(input.ref);
   if (freshPrice === null || !(freshPrice > 0)) {
-    return { ...base, lock, error: 'AI re-check unavailable: fresh Kraken price unavailable' };
+    return { ...base, lock, error: `AI re-check unavailable: fresh ${input.ref.source === 'bybit' ? 'Bybit' : 'Kraken'} price unavailable` };
   }
   const freshHourly = await reCtx.hourly(input.ref, 30);
   // Every fact in the re-check brief is recomputed at the fresh price, which becomes the entry price.

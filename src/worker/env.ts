@@ -56,13 +56,22 @@ export interface Env {
   CHANNEL?: string;
   /** Default seconds between Telegram polls when no value is saved in the dashboard. Default: 120. */
   POLL_INTERVAL_SEC?: string;
-  /** Exchange name for live mode. Default: kraken. */
+  /** Exchange for live mode: kraken (spot/spot margin, default) or bybit (USDT linear perpetuals). */
   EXCHANGE?: string;
   /** Kraken API key for the owner desk (permissions: Query Funds, Query Orders, Create/Cancel orders; never withdrawals). */
   KRAKEN_API_KEY?: string;
   KRAKEN_API_SECRET?: string;
   /** Override for the Kraken API host. Default: https://api.kraken.com. */
   KRAKEN_BASE_URL?: string;
+  /** Bybit API key for the owner desk (EXCHANGE=bybit; permissions: Contract orders/positions and Account read; never withdrawals). */
+  BYBIT_API_KEY?: string;
+  BYBIT_API_SECRET?: string;
+  /** Override for the Bybit private API host. Default: https://api.bybit.com. */
+  BYBIT_BASE_URL?: string;
+  /** Override for the Bybit public market data host. Default: BYBIT_BASE_URL, else https://api.bybit.com. */
+  BYBIT_PUBLIC_URL?: string;
+  /** Set to 1 to send Bybit live orders and balance reads to the demo host https://api-demo.bybit.com. */
+  BYBIT_DEMO?: string;
   /** Optional free Google AI Studio key. Enables Gemini reviews with image reading. */
   GEMINI_API_KEY?: string;
   /** Gemini model id. Default: gemini-3.5-flash-lite. */

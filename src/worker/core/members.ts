@@ -4,19 +4,23 @@
 // per signal and one copy-trading strategy: when the shared call says execute, every member desk
 // with automatic trading on opens the same trade in its own mode, with its own limits.
 //   - Paper (default): simulated with the member's practice money.
-//   - Live (copy trading, opt-in): the member brings their own Kraken API key (Settings → My keys).
-//     The same trade is sent to THAT member's Kraken account only, with that member's own free
-//     cash, the maximum leverage Kraken allows for the pair (up to their setting) and their own
-//     stop and targets. Exits are mirrored with the member's own keys. The owner's keys and the
-//     owner's orders are never reachable from member code.
+//   - Live (copy trading, opt-in): the member brings their own exchange API key for the site's
+//     venue (Kraken on a Kraken site, Bybit on a Bybit site) in Settings → My keys. The same
+//     trade is sent to THAT member's account only, with that member's own free cash, the
+//     leverage rules of the venue (Kraken spot margin, or Bybit perpetuals 1-20x long and short),
+//     and their own stop and targets. Exits are mirrored with the member's own keys. On Bybit,
+//     funding is booked to the member's live positions from their own transaction log. The
+//     owner's keys and the owner's orders are never reachable from member code.
 // Every query is scoped by user_id, which comes from the verified sign-in and never from the request.
 
-import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import { worseFill } from '../../lib/fees';
 import type { AppState, Direction, PositionRow, Settings, SignalRow, TakeProfit, TradeEvent } from '../../lib/types';
 import type { D1PreparedStatement, Env } from '../env';
 import { cronKeyConfigured } from '../auth';
 import { cleanSettings, getJsonMeta, getMeta, loadSettings, mapPosition, mapPostChange, mapSignal, safeJson } from '../db';
+import { getExchangeInfo, isPerpVenue, venueLabel } from '../exchange/registry';
+import { floorToStep } from '../exchange/bybit';
 import type { ExchangeAdapter } from '../exchange/types';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { loadAlerts } from './alerts';
@@ -27,7 +31,8 @@ import { pickCash } from './cash';
 import { ActionError } from './common';
 import { aiCallShort, aiCallSummary, runEntryCall } from './exec';
 import { hasUserExchange, userKeysStatus } from './keys';
-import { executeLiveEntry, loadMemberKrakenCash, memberExchange, memberOpenLive, processMemberLiveExits, queueLiveExit, rejectLivePosition } from './live';
+import { executeLiveEntry, loadMemberLiveCash, memberExchange, memberOpenLive, processMemberLiveExits, queueLiveExit, rejectLivePosition } from './live';
+import { syncMemberFunding } from './funding';
 import { agentOn, mapMember, type Member } from './people';
 import { evaluatePosition, planClose, planEdit, type LogEntry } from './positions';
 import { buildLedger, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
@@ -98,8 +103,11 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
   const stopLoss = sig.stop_loss as number;
   const { direction, leverage } = how;
   const live = !!how.liveEx;
+  const perp = isPerpVenue(env);
+  const label = venueLabel(env);
+  const venueName = live ? label : 'Kraken';
   const mode = live ? 'live' : 'paper';
-  if (!(cash > 0)) return no('skipped_no_cash', live ? 'No free cash in your Kraken account. Close a trade or add cash first.' : 'No free practice cash. Close a trade first.');
+  if (!(cash > 0)) return no('skipped_no_cash', live ? `No free cash in your ${venueName} account. Close a trade or add cash first.` : 'No free practice cash. Close a trade first.');
   // Paper market entries fill a little worse than the shown price when slippage is set. Keep the
   // shown price if the stop or every target would end up on the wrong side of the fill.
   const slipBps = live ? 0 : Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0));
@@ -110,7 +118,7 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
     const tpOk = sig.take_profits.some((tp) => (direction === 'long' ? tp > slipped : tp < slipped));
     if (stopOk && tpOk) entry = slipped;
   }
-  const size = sizePosition({
+  let size = sizePosition({
     cash,
     entryPrice: entry,
     stopLoss,
@@ -121,7 +129,22 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
     leverage,
   });
   if (!size.ok) return no('skipped_invalid', size.reason || 'The trade size could not be worked out');
-  if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) return no('skipped_invalid', `The trade would be smaller than Kraken allows for ${sig.pair}.`);
+  // Live perpetuals trade in whole lot steps: round the quantity down to the venue step and
+  // recompute notional, margin and fee from the quantity that will really be sent.
+  if (live && perp && ref.qtyStep) {
+    const stepQty = floorToStep(size.qty, ref.qtyStep);
+    if (!(stepQty > 0)) return no('skipped_invalid', `The trade would be smaller than ${venueName} allows for ${sig.pair}.`);
+    const notional = round(stepQty * entry, 8);
+    size = {
+      ...size,
+      qty: stepQty,
+      notional,
+      margin: round(notional / leverage, 8),
+      riskAmount: round(stepQty * Math.abs(entry - stopLoss), 8),
+      entryFee: feeFor(notional, settings.fee_pct),
+    };
+  }
+  if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) return no('skipped_invalid', `The trade would be smaller than ${venueName} allows for ${sig.pair}.`);
   const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > entry : tp < entry));
   if (targets.length === 0) return no('skipped_invalid', 'The price is already past every target.');
   if (how.ai && (settings.min_reward_risk ?? 0) > 0 && rrFor(direction, entry, stopLoss, targets[0]) < (settings.min_reward_risk ?? 0))
@@ -131,11 +154,16 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
   const allocations = allocateTakeProfits(targets.length, settings.tp_weights);
   const tps = targets.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));
   const fee = round(-size.entryFee, 8);
-  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? ' (spot margin)' : ''}` : 'cash, 1x';
+  const levText =
+    leverage > 1
+      ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? (perp ? ` (${label} perpetual)` : ' (spot margin)') : ''}`
+      : live && perp
+        ? `1x ${direction === 'short' ? 'short' : 'long'} (${label} perpetual)`
+        : 'cash, 1x';
   const slipNote = entry !== price ? ` Entry fill includes ${slipBps} bps slippage.` : '';
   const message = how.ai
-    ? `Copied signal: ${direction === 'long' ? 'bought' : 'shorted'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).${slipNote}`
-    : `${live ? 'You sent a live order:' : 'You approved this trade.'} ${direction === 'long' ? 'Long' : 'Short'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).${slipNote}`;
+    ? `Copied signal: ${direction === 'long' ? 'bought' : 'shorted'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? `on your ${venueName} account` : 'of practice money'} (${levText}).${slipNote}`
+    : `${live ? 'You sent a live order:' : 'You approved this trade.'} ${direction === 'long' ? 'Long' : 'Short'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? `on your ${venueName} account` : 'of practice money'} (${levText}).${slipNote}`;
   const log: LogEntry[] = [{ ts: now, type: 'opened', price: entry, qty: size.qty, pnl: fee, message }];
   // The NOT EXISTS part stops a double click from opening the same trade twice.
   const statement = env.DB.prepare(
@@ -152,22 +180,23 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
   return { ok: true, statement, direction, leverage, live };
 }
 
-/** Send the Kraken order for a member's own live copy trade, right after its row was saved. */
+/** Send the exchange order for a member's own live copy trade, right after its row was saved. */
 async function sendMemberLiveEntry(env: Env, userId: string, sigId: number, posId: number, ref: MarketRef, ex: ExchangeAdapter): Promise<{ ok: true; posId: number } | { ok: false; error: string }> {
   const raw = await env.DB.prepare(`SELECT * FROM member_positions WHERE id = ? AND user_id = ?`).bind(posId, userId).first<Record<string, unknown>>();
   if (!raw) return { ok: false, error: 'The trade row was not saved' };
   const pos = mapPosition(raw);
+  const label = venueLabel(env);
   const sent = await executeLiveEntry(env, pos, ref, ex, userId);
   if (sent.ok) return { ok: true, posId };
   if (sent.rejected) {
-    await rejectLivePosition(env, pos, `Kraken rejected the order: ${sent.error}`, userId);
-    await outcomeStatement(env, userId, sigId, 'live_failed', `Kraken rejected your order: ${sent.error}`.slice(0, 280)).run();
+    await rejectLivePosition(env, pos, `${label} rejected the order: ${sent.error}`, userId);
+    await outcomeStatement(env, userId, sigId, 'live_failed', `${label} rejected your order: ${sent.error}`.slice(0, 280)).run();
     return { ok: false, error: sent.error };
   }
-  // Network error, timeout or a bad HTTP answer: Kraken may have accepted the order. Never send a second one.
-  const unknown = `Kraken order failed: ${sent.error}. Kraken did not clearly reject it (network or HTTP error), so the order state is unknown and no second order was sent. Check Kraken open orders and trades before trading ${pos.pair} again.`;
+  // Network error, timeout or a bad HTTP answer: the exchange may have accepted the order. Never send a second one.
+  const unknown = `${label} order failed: ${sent.error}. ${label} did not clearly reject it (network or HTTP error), so the order state is unknown and no second order was sent. Check ${label} open orders and trades before trading ${pos.pair} again.`;
   await rejectLivePosition(env, pos, unknown, userId);
-  await outcomeStatement(env, userId, sigId, 'live_failed', 'Kraken did not confirm your order: the order state is unknown. Check Kraken open orders and trades.').run();
+  await outcomeStatement(env, userId, sigId, 'live_failed', `${label} did not confirm your order: the order state is unknown. Check ${label} open orders and trades.`).run();
   return { ok: false, error: unknown };
 }
 
@@ -202,7 +231,7 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
       .bind(dayStart, sig.pair, sig.stop_loss, post.postedAt, sig.id)
       .all<Record<string, unknown>>()
   ).results;
-  // Live copy trading needs the member's own saved Kraken keys; mapMember keeps everyone else on paper.
+  // Live copy trading needs the member's own saved keys for the site's venue; mapMember keeps everyone else on paper.
   const members = (
     await Promise.all(rows.map(async (row) => ({ row, ...mapMember(env, row, await hasUserExchange(env, String(row.user_id))) })))
   ).filter((m) => m.settings.follow_new && m.settings.mode === 'live' ? m.hasKeys === true : m.settings.follow_new);
@@ -212,12 +241,23 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
     env.DB.prepare(`INSERT OR REPLACE INTO shared_calls (signal_id, status, note, ai_call) VALUES (?, ?, ?, ?)`).bind(sig.id, status, note, call ? JSON.stringify(call) : null);
 
   const direction = sig.direction as Direction;
-  const ref = await ctx.resolve(sig.pair as string);
+  const perpVenue = isPerpVenue(env);
+  const liveName = venueLabel(env);
+  // A Bybit site with live members may copy a market that Kraken does not list: the shared call
+  // then uses Bybit market data. Paper members always trade on Kraken data.
+  const hasLivePerp = perpVenue && members.some((m) => m.settings.mode === 'live');
+  let ref = await ctx.resolve(sig.pair as string);
+  if (!ref && hasLivePerp) ref = await ctx.resolvePerp(sig.pair as string);
   const first = ref ? await ctx.price(ref) : null;
-  if (!ref || first === null) return void (await share('skipped_no_price', `No Kraken price for ${sig.pair}. No trade was opened.`).run());
+  if (!ref || first === null) {
+    const feedName = ref?.source === 'bybit' || (!ref && hasLivePerp) ? liveName : 'Kraken';
+    return void (await share('skipped_no_price', `No ${feedName} price for ${sig.pair}. No trade was opened.`).run());
+  }
   const stopLoss = sig.stop_loss as number;
   const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
-  if (direction === 'short' && pairMax < 2) return void (await share('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.').run());
+  if (direction === 'short' && pairMax < 2 && !hasLivePerp) {
+    return void (await share('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.').run());
+  }
   const stopSide = (price: number) => (direction === 'long' ? stopLoss < price : stopLoss > price);
   const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > first : tp < first));
   if (!stopSide(first) || targets.length === 0) return void (await share('skipped_invalid', 'The price is already past the stop or every target.').run());
@@ -271,46 +311,60 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
     }
     const ai = { provider: pass?.provider ?? 'kilo', model: pass?.model ?? null, note: aiCallShort(call) };
     if (s.mode === 'live') {
-      // Copy trading into the member's own Kraken account, with the member's own keys and cash.
+      // Copy trading into the member's own live account, with the member's own keys and cash.
       if (liveJobs.length >= MAX_LIVE_COPIES_PER_SIGNAL) {
         skip('not_followed', 'Too many live copies on this signal in one pass. It will be tried again on the next check.');
         continue;
       }
       const ex = await memberExchange(env, m.user_id);
       if (!ex) {
-        skip('skipped_no_cash', 'Add your own Kraken API key in Settings → My keys to copy live.');
+        skip('skipped_no_cash', `Add your own ${liveName} API key in Settings → My keys to copy live.`);
         continue;
       }
-      const read = await loadMemberKrakenCash(env, m.user_id, 0);
+      const read = await loadMemberLiveCash(env, m.user_id, 0);
       if (!read.ok) {
-        skip('needs_review', `Your Kraken cash could not be read: ${read.error}. No trade was taken.`);
+        skip('needs_review', `Your ${liveName} cash could not be read: ${read.error}. No trade was taken.`);
         continue;
       }
       const picked = pickCash(read.cash);
       if (!picked) {
-        skip('skipped_no_cash', 'No USD, USDT or USDC cash in your Kraken account. No trade was taken.');
+        skip('skipped_no_cash', `No USD, USDT or USDC cash in your ${liveName} account. No trade was taken.`);
         continue;
       }
-      const mref = picked.quote === ref.quote ? ref : await ctx.resolve(sig.pair as string, picked.quote);
-      const mprice = mref ? (picked.quote === ref.quote ? price : await ctx.price(mref)) : null;
+      // Live perpetuals (Bybit) use the venue's own market and price; Kraken live uses the Kraken pair.
+      const mref = perpVenue
+        ? await ctx.resolvePerp(sig.pair as string)
+        : picked.quote === ref.quote && ref.source === 'kraken'
+          ? ref
+          : await ctx.resolve(sig.pair as string, picked.quote);
+      const mprice = mref ? (mref.source === ref.source && mref.symbol === ref.symbol ? price : await ctx.price(mref)) : null;
       if (!mref || mprice === null || !stopSide(mprice)) {
-        skip('skipped_no_price', `No Kraken ${picked.quote} market for ${sig.pair} right now. No trade was taken.`);
+        skip('skipped_no_price', `No ${liveName} ${perpVenue ? 'USDT' : picked.quote} market for ${sig.pair} right now. No trade was taken.`);
         continue;
       }
       // The member's own pair may differ (USDT cash on a USD-quote signal): use that pair's margin limits.
       const mPairMax = Math.max(1, Math.floor(Number(direction === 'long' ? mref.maxLeverageLong ?? 1 : mref.maxLeverageShort ?? 1) || 1));
-      if (direction === 'short' && mPairMax < 2) {
+      if (direction === 'short' && mPairMax < 2 && !perpVenue) {
         skip('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.');
         continue;
       }
       const mLev = maxLeverageForStop(mPairMax, s.max_leverage, mprice, stopLoss);
-      if (direction === 'short' && mLev < 2) {
+      if (direction === 'short' && mLev < 2 && !perpVenue) {
         skip('skipped_invalid', 'Stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
         continue;
       }
       const plan = planEntry(env, m.user_id, s, sig, mref, mprice, picked.amount, { direction, leverage: mLev, liveEx: ex, ai });
       if (plan.ok) liveJobs.push({ userId: m.user_id, statement: plan.statement, ref: mref, ex });
       else skip(plan.status, plan.note);
+      continue;
+    }
+    // Paper members always trade on Kraken public prices with the paper perp-style engine.
+    if (ref.source === 'bybit') {
+      skip('skipped_no_price', `No Kraken market found for ${sig.pair}. No trade was taken.`);
+      continue;
+    }
+    if (direction === 'short' && pairMax < 2) {
+      skip('skipped_spot_short', 'Kraken spot margin is not available for this pair on the short side. Short signals need a margin-enabled pair.');
       continue;
     }
     const lev = maxLeverageForStop(pairMax, s.max_leverage, price, stopLoss);
@@ -340,6 +394,12 @@ const UPDATE_AFTER_CHECK = `UPDATE member_positions SET take_profits = ?, qty = 
  * candles once and saves only hits and an hourly mark. Live exits go to each member's own queue.
  */
 export async function checkMemberPositions(env: Env): Promise<{ checked: number; error: string }> {
+  // Funding runs first, so it also covers recently closed live Bybit positions when no trade is open.
+  try {
+    await syncMemberFunding(env);
+  } catch {
+    /* funding sync is best effort and must never break the position check */
+  }
   const rows = (
     await env.DB.prepare(`SELECT p.*, m.settings AS member_settings FROM member_positions p JOIN members m ON m.user_id = p.user_id WHERE p.status IN ('open', 'pending') AND m.status = 'active'`).all<Record<string, unknown>>()
   ).results;
@@ -352,14 +412,19 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
   const ctx = makePriceContext(env);
   const failed: string[] = [];
   let checked = 0;
+  const perpVenue = isPerpVenue(env);
 
-  // Limit orders placed by hand: price cross (paper) or Kraken order poll (live), 24h TTL.
+  // Limit orders placed by hand: price cross (paper) or venue order poll (live), 24h TTL.
   const pending = rows.map((row) => ({ row, pos: mapPosition(row) })).filter((x) => x.pos.status === 'pending');
   const open = rows.map((row) => ({ row, pos: mapPosition(row) })).filter((x) => x.pos.status === 'open');
   for (const { row, pos } of pending) {
     try {
       const settings = cleanSettings(env, safeJson<Partial<Settings>>(row.member_settings as string, {}));
-      const ref = pos.symbol ? await ctx.bySymbol(pos.symbol) : await ctx.resolve(pos.pair);
+      const ref = pos.symbol
+        ? await ctx.bySymbol(pos.symbol, pos.price_source === 'bybit' ? 'bybit' : 'kraken')
+        : pos.mode === 'live' && perpVenue
+          ? await ctx.resolvePerp(pos.pair)
+          : await ctx.resolve(pos.pair);
       if (!ref) throw new Error('price feed not found');
       await checkManualPending(env, pos, { ...ref, pair: pos.pair }, ctx, now, settings, String(row.user_id));
       checked++;
@@ -379,15 +444,18 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
   };
   const bySymbol = new Map<string, Array<{ row: Record<string, unknown>; pos: PositionRow }>>();
   for (const item of open) {
-    const key = item.pos.symbol ?? '';
+    // Group by price feed and symbol: the same symbol can exist on Kraken (paper) and Bybit (live).
+    const key = `${item.pos.price_source === 'bybit' ? 'bybit' : 'kraken'}:${item.pos.symbol ?? ''}`;
     bySymbol.set(key, [...(bySymbol.get(key) ?? []), item]);
   }
   const statements: D1PreparedStatement[] = [];
   const exitJobs: Array<{ userId: string; pos: PositionRow; ref: MarketRef; qty: number; reason: string }> = [];
   await Promise.all(
-    [...bySymbol].map(async ([symbol, list]) => {
+    [...bySymbol].map(async ([groupKey, list]) => {
       const oldest = Math.min(...list.map((x) => since(x.pos)));
-      const ref = await ctx.bySymbol(symbol);
+      const source: 'kraken' | 'bybit' = groupKey.startsWith('bybit:') ? 'bybit' : 'kraken';
+      const symbol = groupKey.slice(source.length + 1);
+      const ref = symbol ? await ctx.bySymbol(symbol, source) : null;
       const candles = ref ? await ctx.klines({ ...ref, pair: list[0].pos.pair }, Math.max(5, Math.ceil((now - oldest) / 60_000) + 5)) : [];
       if (candles.length === 0) return void failed.push(list[0].pos.pair);
       for (const { row, pos } of list) {
@@ -409,7 +477,7 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
     }),
   );
   await runBatches(env, statements);
-  // Mirrored exits: an opposite-side market order on the member's own Kraken account.
+  // Mirrored exits: an opposite-side market order on the member's own live account.
   for (const job of exitJobs) {
     try {
       await queueLiveExit(
@@ -422,6 +490,8 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
           baseAsset: job.ref.baseAsset,
           qty: job.qty,
           lotDecimals: job.ref.lotDecimals,
+          qtyStep: job.ref.qtyStep,
+          priceTick: job.ref.priceTick,
           reason: job.reason,
           at: nowIso,
           side: job.pos.direction === 'short' ? 'BUY' : 'SELL',
@@ -434,7 +504,7 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
     }
   }
   await processMemberLiveExits(env);
-  return { checked, error: failed.length > 0 ? `No Kraken prices for ${[...new Set(failed)].join(', ')} (member trades)` : '' };
+  return { checked, error: failed.length > 0 ? `No ${perpVenue ? 'Bybit' : 'Kraken'} prices for ${[...new Set(failed)].join(', ')} (member trades)` : '' };
 }
 
 // ---------------------------------------------------------------------------
@@ -480,32 +550,36 @@ export async function memberFollow(env: Env, member: Member, signalId: number): 
   const direction = sig.direction as Direction;
   if (await openFor(env, member, signalId)) throw new ActionError('You already have this trade open.');
   const live = member.settings.mode === 'live';
+  const perpVenue = isPerpVenue(env);
+  const livePerp = live && perpVenue;
+  const label = venueLabel(env);
   const ctx = makePriceContext(env);
   let ex: ExchangeAdapter | null = null;
   let quote: 'USD' | 'USDT' | 'USDC' | undefined;
   let cash: number;
   if (live) {
     ex = await memberExchange(env, member.user_id);
-    if (!ex) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
-    const read = await loadMemberKrakenCash(env, member.user_id, 0);
-    if (!read.ok) throw new ActionError(`Kraken balance could not be read: ${read.error}. No trade was taken.`, 502);
+    if (!ex) throw new ActionError(`Add your own ${label} API key and secret in Settings → My keys first.`);
+    const read = await loadMemberLiveCash(env, member.user_id, 0);
+    if (!read.ok) throw new ActionError(`${label} balance could not be read: ${read.error}. No trade was taken.`, 502);
     const picked = pickCash(read.cash);
-    if (!picked) throw new ActionError('No USD, USDT or USDC cash in your Kraken account.');
+    if (!picked) throw new ActionError(`No USD, USDT or USDC cash in the ${label} account.`);
     quote = picked.quote;
     cash = picked.amount;
   } else {
     const account = await env.DB.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM members m WHERE m.user_id = ?`).bind(member.user_id).first<Record<string, unknown>>();
     cash = freeCash(member.settings, account ?? {});
   }
-  const ref = await ctx.resolve(sig.pair as string, quote);
+  // Live perpetuals (Bybit) use the venue's own market; paper and Kraken live use Kraken public data.
+  const ref = livePerp ? await ctx.resolvePerp(sig.pair as string) : await ctx.resolve(sig.pair as string, quote);
   const price = ref ? await ctx.price(ref) : null;
-  if (!ref || price === null) throw new ActionError(`No Kraken price for ${sig.pair} right now.`);
+  if (!ref || price === null) throw new ActionError(`No ${live ? label : 'Kraken'} price for ${sig.pair} right now.`);
   const stopLoss = sig.stop_loss as number;
   if (direction === 'long' ? stopLoss >= price : stopLoss <= price) throw new ActionError('The price is already past the stop loss.');
   const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
-  if (direction === 'short' && pairMax < 2) throw new ActionError('Kraken spot margin is not available for this pair on the short side.');
+  if (direction === 'short' && pairMax < 2 && !livePerp) throw new ActionError('Kraken spot margin is not available for this pair on the short side.');
   const leverage = maxLeverageForStop(pairMax, member.settings.max_leverage, price, stopLoss);
-  if (live && direction === 'short' && leverage < 2) throw new ActionError('Stop loss is too far for a live short at 2x or more leverage.');
+  if (live && !livePerp && direction === 'short' && leverage < 2) throw new ActionError('Stop loss is too far for a live short at 2x or more leverage.');
   const plan = planEntry(env, member.user_id, member.settings, sig, ref, price, cash, { direction, leverage, liveEx: ex });
   if (!plan.ok) throw new ActionError(plan.note);
   if (live && ex) {
@@ -513,7 +587,7 @@ export async function memberFollow(env: Env, member: Member, signalId: number): 
     const posId = Number(res.meta?.last_row_id ?? 0);
     if (!(posId > 0)) throw new ActionError('You already have this trade open.');
     const sent = await sendMemberLiveEntry(env, member.user_id, sig.id, posId, ref, ex);
-    if (!sent.ok) throw new ActionError(`Kraken rejected the order: ${sent.error}`, 502);
+    if (!sent.ok) throw new ActionError(`${label} rejected the order: ${sent.error}`, 502);
     await outcomeStatement(env, member.user_id, sig.id, 'followed', `Live position #${posId}`).run();
     return;
   }
@@ -529,22 +603,39 @@ export async function memberIgnore(env: Env, member: Member, signalId: number): 
 export async function memberClose(env: Env, member: Member, id: number, percent: unknown, reason: 'manual' | 'management_notice' = 'manual'): Promise<void> {
   const { pos, log } = await memberPosition(env, member, id);
   const pct = Math.min(100, Math.max(1, Number(percent) || 100));
+  const label = venueLabel(env);
+  const perpVenue = isPerpVenue(env);
+  const liveName = pos.mode === 'live' ? label : 'Kraken';
   const ctx = makePriceContext(env);
-  const ref = pos.symbol ? await ctx.bySymbol(pos.symbol) : null;
+  const ref = pos.symbol
+    ? await ctx.bySymbol(pos.symbol, pos.price_source === 'bybit' ? 'bybit' : 'kraken')
+    : pos.mode === 'live' && perpVenue
+      ? await ctx.resolvePerp(pos.pair)
+      : null;
   const marketPrice = ref ? await ctx.price({ ...ref, pair: pos.pair }) : null;
-  if (marketPrice === null) throw new ActionError('Kraken did not send a price. Try again in a moment.', 503);
+  if (marketPrice === null) throw new ActionError(`${liveName} did not send a price. Try again in a moment.`, 503);
   // Paper manual closes fill a little worse than the shown price when slippage is set.
   const price = pos.mode === 'live' ? marketPrice : worseFill(marketPrice, pos.direction, member.settings.slippage_bps, 'exit');
-  const livePrefix = pos.mode === 'live' ? 'Kraken order sent. ' : '';
+  const livePrefix = pos.mode === 'live' ? `${label} order sent. ` : '';
   if (pos.mode === 'live') {
     const ex = await memberExchange(env, member.user_id);
-    if (!ex) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
-    if (!ref) throw new ActionError('No Kraken market is known for this trade');
+    if (!ex) throw new ActionError(`Add your own ${label} API key and secret in Settings → My keys first.`);
+    if (!ref) throw new ActionError(`No ${label} market is known for this trade`);
     const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
     const side: 'BUY' | 'SELL' = pos.direction === 'short' ? 'BUY' : 'SELL';
     const leverage = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
-    const r = await ex.closePosition({ symbol: ref.symbol, base: ref.base, baseAsset: ref.baseAsset, qty: closeQty, side, lotDecimals: ref.lotDecimals, leverage });
-    if (!r.ok) throw new ActionError(`Kraken ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    const r = await ex.closePosition({
+      symbol: ref.symbol,
+      base: ref.base,
+      baseAsset: ref.baseAsset,
+      qty: closeQty,
+      side,
+      lotDecimals: ref.lotDecimals,
+      leverage,
+      qtyStep: ref.qtyStep,
+      priceTick: ref.priceTick,
+    });
+    if (!r.ok) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
   }
   const { closeQty, pnl, fee, remaining, fully } = planClose(pos, pct, price, member.settings.fee_pct);
   const now = new Date().toISOString();
@@ -628,12 +719,14 @@ const PRICE_TTL_MS = 12_000;
 
 async function livePrice(ctx: PriceContext, pos: PositionRow): Promise<number | null> {
   if (!pos.symbol) return pos.current_price;
-  const hit = priceCache.get(pos.symbol);
+  const source: 'kraken' | 'bybit' = pos.price_source === 'bybit' ? 'bybit' : 'kraken';
+  const key = `${source}:${pos.symbol}`;
+  const hit = priceCache.get(key);
   if (hit && Date.now() - hit.at < PRICE_TTL_MS) return hit.price;
-  const ref = await ctx.bySymbol(pos.symbol);
+  const ref = await ctx.bySymbol(pos.symbol, source);
   const price = ref ? await ctx.price({ ...ref, pair: pos.pair }) : null;
   if (price === null) return pos.current_price;
-  priceCache.set(pos.symbol, { at: Date.now(), price });
+  priceCache.set(key, { at: Date.now(), price });
   return price;
 }
 
@@ -700,28 +793,35 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
   // Private error texts can name the owner's feeds, so members only learn that a read failed.
   const pollOk = poll?.channels ? channels.every((c) => poll.channels?.[c.handle]?.ok !== false) : null;
 
-  // The member's own account: their key status, their Kraken cash when they brought keys.
+  // The member's own account: their key status and their live cash when they brought keys for the site's venue.
+  const info = getExchangeInfo(env);
   let exchange: AppState['exchange'];
   if (hasKeys && keys.exchange) {
-    const read = await loadMemberKrakenCash(env, id, 20_000);
+    const read = await loadMemberLiveCash(env, id, 20_000);
     exchange = {
-      name: 'Kraken',
+      name: info.name,
+      venue: info.venue,
+      kind: info.kind,
+      ownerKeyEnv: info.ownerKeyEnv,
       configured: true,
       apiKeyHint: keys.exchange.hint,
       missing: [],
-      canTrade: true,
-      note: 'Your own Kraken account. Live orders, limit orders and copy trades use only your keys and your cash.',
+      canTrade: info.canTrade,
+      note: `Your own ${info.name} account. Live orders, limit orders and copy trades use only your keys and your cash.`,
       cash: read.ok ? { ...read.cash, total: round(read.cash.USD + read.cash.USDT + read.cash.USDC, 4), at: read.at } : null,
       cashError: read.ok ? null : read.error,
     };
   } else {
     exchange = {
-      name: 'Kraken',
+      name: info.name,
+      venue: info.venue,
+      kind: info.kind,
+      ownerKeyEnv: info.ownerKeyEnv,
       configured: false,
       apiKeyHint: null,
-      missing: ['your Kraken API key and secret'],
+      missing: [`your ${info.name} API key and secret`],
       canTrade: false,
-      note: 'Add your own Kraken API key and secret in Settings → My keys to copy trades live. Paper mode works without keys.',
+      note: `Add your own ${info.name} API key and secret in Settings → My keys to copy trades live. Paper mode works without keys.`,
       cash: null,
       cashError: null,
     };

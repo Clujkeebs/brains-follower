@@ -26,14 +26,15 @@
 //    100% of free cash, so every clean trade uses all free cash as margin minus the fee.
 //  - The AI never changes the stop loss, the take profits, the direction or the size.
 
-import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import { worseFill } from '../../lib/fees';
 import type { Direction, PositionRow, Settings, SignalRow, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, mapPosition } from '../db';
-import { getExchange } from '../exchange/registry';
+import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
+import { floorToStep } from '../exchange/bybit';
 import type { QuoteCurrency } from '../exchange/types';
-import { loadKrakenCash, paperCash, pickCash } from './cash';
+import { loadLiveCash, paperCash, pickCash } from './cash';
 import { aiCallShort, aiCallSummary, runEntryCall, saveAiCall } from './exec';
 import { executeLiveEntry } from './live';
 import { rescueLiveBuyFailure } from './rescue';
@@ -72,24 +73,29 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const direction = sig.direction as Direction;
   const stopLoss = sig.stop_loss as number;
   const mode = settings.mode;
+  const perpVenue = isPerpVenue(env);
+  /** Live on a perpetual venue (Bybit): market, price, leverage and funding are perp style. */
+  const livePerp = mode === 'live' && perpVenue;
+  /** Venue name for live messages: the live venue on live, Kraken (paper prices) on paper. */
+  const liveName = mode === 'live' ? venueLabel(env) : 'Kraken';
   let liveCash: { quote: QuoteCurrency; amount: number } | null = null;
   if (mode === 'live') {
     const ex = getExchange(env);
     if (!ex || !settings.live_confirmed_trade_only || !settings.live_enabled_at) {
-      await setStatus('not_followed', 'Live mode is not ready (Kraken keys or confirmation missing)');
+      await setStatus('not_followed', `Live mode is not ready (${liveName} keys or confirmation missing)`);
       return;
     }
-    const read = await loadKrakenCash(env, 10_000);
+    const read = await loadLiveCash(env, 10_000);
     if (!read.ok) {
-      await setStatus('needs_review', `Kraken cash balance could not be read: ${read.error}. No trade was taken.`);
+      await setStatus('needs_review', `${liveName} cash balance could not be read: ${read.error}. No trade was taken.`);
       return;
     }
     liveCash = pickCash(read.cash);
     if (!liveCash) {
-      await setStatus('skipped_no_cash', 'No USD, USDT or USDC cash in the Kraken account. No trade was taken.');
+      await setStatus('skipped_no_cash', `No USD, USDT or USDC cash in the ${liveName} account. No trade was taken.`);
       return;
     }
-    // Live mode: every clean long signal goes to the AI trade call below, then to Kraken on execute.
+    // Live mode: every clean signal goes to the AI trade call below, then to the venue on execute.
   }
   const dup = await env.DB.prepare(
     `SELECT id, status FROM positions WHERE pair = ? AND direction = ? AND ABS(stop_loss - ?) < 0.000000000001 AND status IN ('open', 'pending') AND mode = ?`,
@@ -101,38 +107,43 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     return;
   }
 
-  const ref = await ctx.resolve(pair, liveCash?.quote as KrakenQuote | undefined);
+  // Live on a perpetual venue uses that venue's market and price; paper and Kraken live use Kraken.
+  const ref = livePerp ? await ctx.resolvePerp(pair) : await ctx.resolve(pair, liveCash?.quote as KrakenQuote | undefined);
   if (!ref) {
-    await setStatus('skipped_no_price', `No Kraken ${liveCash?.quote ?? 'USD/USDT/USDC'} market found for ${pair}. No trade was taken.`);
+    const notFound = livePerp
+      ? `No ${liveName} USDT market found for ${pair}. No trade was taken.`
+      : `No Kraken ${liveCash?.quote ?? 'USD/USDT/USDC'} market found for ${pair}. No trade was taken.`;
+    await setStatus('skipped_no_price', notFound);
     return;
   }
   const firstPrice = await ctx.price(ref);
   if (firstPrice === null || !(firstPrice > 0)) {
-    await setStatus('skipped_no_price', `Kraken price unavailable for ${ref.symbol} right now. Try again with Sync now.`);
+    await setStatus('skipped_no_price', `${liveName} price unavailable for ${ref.symbol} right now. Try again with Sync now.`);
     return;
   }
   let price: number = firstPrice;
 
-  // Max leverage for this trade: the most Kraken allows for this pair and side, capped by the
-  // owner's setting and by the stop distance. Shorts need spot margin (at least 2x).
+  // Max leverage for this trade: the most the venue allows for this pair and side, capped by the
+  // owner's setting and by the stop distance. Kraken shorts need spot margin (at least 2x);
+  // perpetuals (Bybit live) are long or short from 1x; paper is perp style and allows 1x.
   const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
-  if (direction !== 'long' && pairMax < 2) {
+  if (direction !== 'long' && pairMax < 2 && !livePerp) {
     await setStatus('skipped_spot_short', `Kraken spot margin is not available for ${pair} on the short side. Short signals need a margin-enabled pair.`);
     return;
   }
   let leverage = maxLeverageForStop(pairMax, settings.max_leverage, price, stopLoss);
-  // Live shorts on Kraken need spot margin (2x or more); paper is perp style and allows 1x.
-  if (mode === 'live' && direction === 'short' && leverage < 2) {
+  // Live shorts on Kraken need spot margin (2x or more); paper and live perpetuals allow 1x.
+  if (mode === 'live' && !livePerp && direction === 'short' && leverage < 2) {
     await setStatus('skipped_invalid', 'Stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
     return;
   }
 
-  // Every entry is a market order at the current Kraken price: limit and range signals fill now too.
+  // Every entry is a market order at the current market price: limit and range signals fill now too.
   const cash = mode === 'live' && liveCash ? liveCash.amount : await paperCash(env, settings);
   if (!(cash > 0)) {
     await setStatus(
       'skipped_no_cash',
-      mode === 'live' ? 'No cash is free in the Kraken account. Close a position or add cash first.' : 'No free paper cash. Close or cancel a position first.',
+      mode === 'live' ? `No cash is free in the ${liveName} account. Close a position or add cash first.` : 'No free paper cash. Close or cancel a position first.',
     );
     return;
   }
@@ -150,10 +161,28 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     await setStatus('skipped_invalid', size.reason || 'Sizing failed');
     return;
   }
+  // Live perpetuals trade in whole lot steps: round the quantity down to the venue step and
+  // recompute notional, margin and fee from the quantity that will really be sent.
+  if (livePerp && ref.qtyStep) {
+    const stepQty = floorToStep(size.qty, ref.qtyStep);
+    if (!(stepQty > 0)) {
+      await setStatus('skipped_invalid', `Order is below the ${liveName} minimum for ${ref.symbol}. No trade was taken.`);
+      return;
+    }
+    const notional = round(stepQty * price, 8);
+    size = {
+      ...size,
+      qty: stepQty,
+      notional,
+      margin: round(notional / leverage, 8),
+      riskAmount: round(stepQty * Math.abs(price - stopLoss), 8),
+      entryFee: feeFor(notional, settings.fee_pct),
+    };
+  }
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) {
     await setStatus(
       'skipped_invalid',
-      `Order ${round(size.notional, 2)} ${ref.quote} is below the Kraken minimum for ${ref.symbol} (${ref.costmin} ${ref.quote} or ${ref.ordermin} ${ref.base}). No trade was taken.`,
+      `Order ${round(size.notional, 2)} ${ref.quote} is below the ${liveName} minimum for ${ref.symbol} (${ref.costmin} ${ref.quote} or ${ref.ordermin} ${ref.base}). No trade was taken.`,
     );
     return;
   }
@@ -268,11 +297,11 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       return;
     }
     const execLeverage = maxLeverageForStop(pairMax, settings.max_leverage, execPrice, stopLoss);
-    if (mode === 'live' && direction === 'short' && execLeverage < 2) {
+    if (mode === 'live' && !livePerp && direction === 'short' && execLeverage < 2) {
       await setStatus('skipped_invalid', 'AI call EXECUTE, but the stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
       return;
     }
-    const execSize = sizePosition({
+    let execSize = sizePosition({
       cash,
       entryPrice: execPrice,
       stopLoss,
@@ -286,8 +315,24 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       await setStatus('skipped_invalid', `AI call EXECUTE, but sizing failed at the new price ${execPrice}: ${execSize.reason || 'sizing failed'}. No trade was taken.`);
       return;
     }
+    if (livePerp && ref.qtyStep) {
+      const stepQty = floorToStep(execSize.qty, ref.qtyStep);
+      if (!(stepQty > 0)) {
+        await setStatus('skipped_invalid', `AI call EXECUTE, but at the new price ${execPrice} the order is below the ${liveName} minimum. No trade was taken.`);
+        return;
+      }
+      const notional = round(stepQty * execPrice, 8);
+      execSize = {
+        ...execSize,
+        qty: stepQty,
+        notional,
+        margin: round(notional / execLeverage, 8),
+        riskAmount: round(stepQty * Math.abs(execPrice - stopLoss), 8),
+        entryFee: feeFor(notional, settings.fee_pct),
+      };
+    }
     if ((ref.costmin > 0 && execSize.notional < ref.costmin) || (ref.ordermin > 0 && execSize.qty < ref.ordermin)) {
-      await setStatus('skipped_invalid', `AI call EXECUTE, but at the new price ${execPrice} the order is below the Kraken minimum. No trade was taken.`);
+      await setStatus('skipped_invalid', `AI call EXECUTE, but at the new price ${execPrice} the order is below the ${liveName} minimum. No trade was taken.`);
       return;
     }
     // The owner's reward:risk rule is checked again at the price the trade will really pay.
@@ -377,7 +422,7 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const posId = Number(res.meta?.last_row_id ?? 0);
   const cashLabel = settings.position_size_pct >= 100 ? (leverage > 1 ? 'all free cash as margin' : 'all free cash') : `${settings.position_size_pct}% of free cash${leverage > 1 ? ' as margin' : ''}`;
   const riskNote = settings.risk_cap_pct < 100 ? `, risk cap ${settings.risk_cap_pct}%` : '';
-  const levNote = leverage > 1 ? `${leverage}x max leverage` : 'max leverage 1x, cash only';
+  const levNote = leverage > 1 ? `${leverage}x max leverage` : livePerp ? 'max leverage 1x' : 'max leverage 1x, cash only';
   const callLine =
     call && call.lock && call.recheck
       ? ` Trader AI: ${call.final === 'execute' ? 'EXECUTE' : 'SKIP'}${call.reversed ? ` (re-check reversed the locked ${call.lock.call})` : `, re-check confirmed (${Math.round(call.recheck.confidence * 100)}%)`}.`

@@ -14,7 +14,7 @@ export function PeopleSettings({ state, busy, onAct }: { state: AppState; busy: 
   const save = (open: boolean, limit: number, msg: string) => onAct('people', '/api/people', { action: 'limits', open, max: limit }, msg);
   return (
     <>
-      <p className="lede">People sign up on the first screen and get their own practice account. They share your public Telegram channels. They cannot see your trades or settings, and they can never use your Kraken account.</p>
+      <p className="lede">People sign up on the first screen and get their own practice account. They share your public Telegram channels. They cannot see your trades or settings, and they can never use your {state.exchange.name} account.</p>
       {!people.available && (
         <div className="notice warn">
           <p>Sign-up is not switched on for this site yet. Turn on Sign in with Freebuff in Sites, then deploy again.</p>

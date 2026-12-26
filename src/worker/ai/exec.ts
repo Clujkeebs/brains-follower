@@ -29,6 +29,8 @@ export interface ExecBrief {
   postText: string;
   pair: string;
   symbol: string;
+  /** Market data and live order venue: 'kraken' (spot/spot margin) or 'bybit' (USDT perpetuals). Default kraken. */
+  venue?: 'kraken' | 'bybit';
   mode: 'paper' | 'live';
   /** Trade direction from the signal. */
   direction?: 'long' | 'short';
@@ -81,13 +83,18 @@ function factsLines(b: ExecBrief): string[] {
   const dir = b.direction ?? 'long';
   const lev = Math.max(1, Math.floor(Number(b.leverage ?? 1) || 1));
   const margin = b.orderNotional / lev;
+  const perp = b.venue === 'bybit';
+  const V = perp ? 'Bybit' : 'Kraken';
+  const venueRule = perp
+    ? `Bybit perpetual: ${fmt(margin)} margin tied, max leverage for this pair, sent to Bybit`
+    : `Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken`;
   const lines = [
-    `Pair: ${b.pair} (${b.symbol}) · Direction: ${dir === 'short' ? 'SHORT (sell to open, profit when price falls)' : 'LONG (buy, profit when price rises)'} · Mode: ${b.mode === 'live' ? 'LIVE (real Kraken order)' : 'PAPER (simulated with paper cash)'}`,
+    `Pair: ${b.pair} (${b.symbol}) · Direction: ${dir === 'short' ? 'SHORT (sell to open, profit when price falls)' : 'LONG (buy, profit when price rises)'} · Mode: ${b.mode === 'live' ? `LIVE (real ${V} order)` : 'PAPER (simulated with paper cash)'}`,
     `Signal entry type: ${b.signalEntryType ?? 'unknown'}${b.signalEntry !== null ? ` (signal limit price ${b.signalEntry})` : ''} → filled at MARKET at the current price ${b.market ? fmt(b.market.price, 8) : 'unknown'}`,
     `Stop loss (fixed): ${b.stopLoss} · Stop distance from entry: ${fmt(b.stopPct)}%${dir === 'short' ? ' above entry' : ' below entry'}`,
     `Take profits (fixed, nearest first): ${b.takeProfits.length > 0 ? b.takeProfits.join(', ') : 'none'}${b.droppedTakeProfits > 0 ? ` (${b.droppedTakeProfits} target(s) on the wrong side of the market price were dropped)` : ''}`,
     `First target distance from entry: ${fmt(b.firstTargetPct)}% · Reward:risk to first target: ${b.rewardRisk !== null ? fmt(b.rewardRisk) : 'n/a'}`,
-    `Order: market ${dir === 'short' ? 'sell to open a short' : 'buy to open a long'} with ${fmt(b.orderNotional)} ${b.mode === 'live' ? 'quote notional' : 'USD notional'} (${b.positionSizePct}% of ${fmt(b.freeCash)} free cash, fee ${b.feePct}% per side) at ${lev}x leverage (Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken)`,
+    `Order: market ${dir === 'short' ? 'sell to open a short' : 'buy to open a long'} with ${fmt(b.orderNotional)} ${b.mode === 'live' ? 'quote notional' : 'USD notional'} (${b.positionSizePct}% of ${fmt(b.freeCash)} free cash, fee ${b.feePct}% per side) at ${lev}x leverage (${venueRule})`,
   ];
   if (b.openPositions.length === 0) {
     lines.push('Open positions now: none');
@@ -102,10 +109,10 @@ function factsLines(b: ExecBrief): string[] {
   if (b.market) {
     const m = b.market;
     lines.push(
-      `Kraken market facts at price ${fmt(m.price, 8)}: 1h change ${signed(m.change1hPct)} · 24h change ${signed(m.change24hPct)} · 24h high ${m.high24h !== null ? fmt(m.high24h, 8) : 'unknown'} · 24h low ${m.low24h !== null ? fmt(m.low24h, 8) : 'unknown'} · price sits at ${m.rangePosPct !== null ? `${fmt(m.rangePosPct, 1)}%` : 'an unknown position'} of the 24h range (${m.candles} hourly candles read)`,
+      `${V} market facts at price ${fmt(m.price, 8)}: 1h change ${signed(m.change1hPct)} · 24h change ${signed(m.change24hPct)} · 24h high ${m.high24h !== null ? fmt(m.high24h, 8) : 'unknown'} · 24h low ${m.low24h !== null ? fmt(m.low24h, 8) : 'unknown'} · price sits at ${m.rangePosPct !== null ? `${fmt(m.rangePosPct, 1)}%` : 'an unknown position'} of the 24h range (${m.candles} hourly candles read)`,
     );
   } else {
-    lines.push('Kraken market facts: unavailable');
+    lines.push(`${V} market facts: unavailable`);
   }
   if (b.review) {
     const r = b.review;
@@ -118,12 +125,18 @@ function factsLines(b: ExecBrief): string[] {
   return lines;
 }
 
-const HARD_RULES = [
-  'Hard rules (the desk enforces them; never suggest anything else):',
-  '- LONG and SHORT trades are both supported. The direction is fixed by the signal. The desk uses the most leverage Kraken allows for this pair (spot margin), up to the desk limit, and the stop is placed so it is hit before liquidation. Never suggest another leverage or direction.',
-  '- Every entry of a followed signal is a market order at the current Kraken price. A limit or range entry in the post is filled at market now.',
-  '- The stop loss and the take profits below are fixed. Never suggest changing them. Do not ask to wait: the call is execute now or skip.',
-];
+function hardRules(b: ExecBrief): string[] {
+  const perp = b.venue === 'bybit';
+  const V = perp ? 'Bybit' : 'Kraken';
+  return [
+    'Hard rules (the desk enforces them; never suggest anything else):',
+    perp
+      ? '- LONG and SHORT trades are both supported. The direction is fixed by the signal. The desk uses the most leverage Bybit allows for this pair (USDT perpetual, 1x to 20x), up to the desk limit, and the stop is placed so it is hit before liquidation. Never suggest another leverage or direction.'
+      : '- LONG and SHORT trades are both supported. The direction is fixed by the signal. The desk uses the most leverage Kraken allows for this pair (spot margin), up to the desk limit, and the stop is placed so it is hit before liquidation. Never suggest another leverage or direction.',
+    `- Every entry of a followed signal is a market order at the current ${V} price. A limit or range entry in the post is filled at market now.`,
+    '- The stop loss and the take profits below are fixed. Never suggest changing them. Do not ask to wait: the call is execute now or skip.',
+  ];
+}
 
 const JSON_SHAPE = 'Return ONLY one JSON object (no markdown, no prose, no code fences):';
 
@@ -140,10 +153,14 @@ function ownerRulesLines(b: ExecBrief): string[] {
 
 /** Pass 1 prompt: lock in execute or skip. */
 export function buildExecPrompt(b: ExecBrief): string {
+  const intro =
+    b.venue === 'bybit'
+      ? 'You are the trader of an automated crypto signal desk on a Bybit USDT perpetual account (long or short, 1x to 20x leverage, funding paid or received). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.'
+      : 'You are the trader of an automated crypto signal desk on a Kraken spot account (cash or spot margin). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.';
   return [
-    'You are the trader of an automated crypto signal desk on a Kraken spot account (cash or spot margin). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.',
+    intro,
     '',
-    ...HARD_RULES,
+    ...hardRules(b),
     '',
     ...ownerRulesLines(b),
     'Think like a disciplined trader before you lock the call:',
@@ -171,7 +188,7 @@ export function buildRecheckPrompt(b: ExecBrief, locked: TradeCallDecision): str
     '',
     'Now re-check that call critically. Try to prove yourself wrong: look for a mistake, a contradiction, a changed price, a worse reward:risk or a reason to be more careful. Keep the locked call only if it still holds; otherwise change it. EXECUTE = open the trade now at market; SKIP = no trade.',
     '',
-    ...HARD_RULES,
+    ...hardRules(b),
     '',
     ...ownerRulesLines(b),
     'Fresh facts from code (treat them as true):',

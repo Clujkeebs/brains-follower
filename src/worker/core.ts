@@ -26,7 +26,7 @@
 // index.ts and the tests import from this file, so this stays the single public surface.
 
 export { ActionError, PENDING_TTL_MS, SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './core/common';
-export { paperCash, totalCash, loadKrakenCash, pickCash } from './core/cash';
+export { paperCash, totalCash, loadLiveCash, loadKrakenCash, pickCash } from './core/cash';
 export { runSync, runBackgroundSync, ingestSimulatedPosts, pollIntervalMs } from './core/sync';
 export type { SyncOptions, SyncResult } from './core/sync';
 export { watchDeletedPosts } from './core/watch';
@@ -47,10 +47,11 @@ export {
   rejectLivePosition,
   memberOpenLive,
   memberExchange,
+  loadMemberLiveCash,
   loadMemberKrakenCash,
 } from './core/live';
 export type { LiveExitItem } from './core/live';
-export { encryptSecret, decryptSecret, saveUserAiKey, removeUserAiKey, saveUserExchangeKeys, removeUserExchangeKeys, userKeysStatus, getUserAiSpec, getUserExchangeCreds, hasUserExchange, verifyKrakenKeys, AI_KEY_PROVIDERS } from './core/keys';
+export { encryptSecret, decryptSecret, saveUserAiKey, removeUserAiKey, saveUserExchangeKeys, removeUserExchangeKeys, userKeysStatus, getUserAiSpec, getUserExchangeCreds, hasUserExchange, verifyExchangeKeys, verifyKrakenKeys, AI_KEY_PROVIDERS } from './core/keys';
 export { openManualTrade, checkManualPending, cancelPendingManual, LIMIT_TTL_MS } from './core/trade';
 export type { ManualTradeResult } from './core/trade';
 export { aiChainFor, MISSING_AI_KEY_MESSAGE } from './ai';

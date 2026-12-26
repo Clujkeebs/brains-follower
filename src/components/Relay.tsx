@@ -40,7 +40,7 @@ export function Relay({ state, now }: { state: AppState; now: number }) {
     },
     live
       ? {
-          name: 'Kraken',
+          name: exchange.name,
           tone: exchange.cash ? 'up' : 'down',
           value: exchange.cash ? `${fmtUsd(exchange.cash.total)} free` : 'Balance unavailable',
           detail: exchange.cashError || 'Real orders',

@@ -12,6 +12,8 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
   const [tps, setTps] = useState('');
   const events = state.events[pos.id] ?? [];
   const live = pos.mode === 'live';
+  const venue = pos.price_source === 'bybit' ? 'Bybit' : state.exchange.kind === 'perp' && live ? state.exchange.name : 'Kraken';
+  const perp = live && (pos.price_source === 'bybit' || state.exchange.kind === 'perp');
   const filled = pos.status === 'open' && pos.entry_price !== null;
   const lev = Math.max(1, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1));
   const short = pos.direction === 'short';
@@ -23,7 +25,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
 
   const close = (percent: number) => {
     const what = percent >= 100 ? `Close all of ${pos.pair}` : `Close ${percent}% of ${pos.pair}`;
-    const liveNote = ` This sends a real Kraken ${short ? 'buy order (closes the short)' : 'sell order'}.`;
+    const liveNote = ` This sends a real ${venue} ${short ? 'buy order (closes the short)' : 'sell order'}.`;
     if ((live || percent >= 100) && !window.confirm(`${what} at the current price?${live ? liveNote : ''}`)) return;
     void onAct(`close-${pos.id}`, `/api/positions/${pos.id}/close`, { percent }, percent >= 100 ? `${pos.pair} closed` : `Closed ${percent}% of ${pos.pair}`);
   };
@@ -42,11 +44,11 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
         <div>
           <h3>
             {pos.pair} <span className={short ? 'down' : 'up'}>{short ? 'Short' : 'Long'}</span>{' '}
-            <Badge tone={lev > 1 ? 'info' : 'quiet'}>{lev > 1 ? `${lev}x` : 'Cash 1x'}</Badge>
+            <Badge tone={lev > 1 ? 'info' : 'quiet'}>{lev > 1 ? `${lev}x` : perp ? '1x' : 'Cash 1x'}</Badge>
           </h3>
           <p className="meta">
             {sourceName(pos.channel, state.terminals)} · {shortTime(pos.filled_at ?? pos.created_at)}
-            {live && ' · real Kraken order'}
+            {live && ` · real ${venue} order`}
           </p>
         </div>
         {filled ? (
@@ -70,7 +72,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
           ['Now', fmtPrice(pos.current_price)],
           ['Size', pos.notional ? fmtUsd(pos.notional) : 'Not filled'],
           ['Margin', pos.margin ? fmtUsd(pos.margin) : '—'],
-          ['Leverage', lev > 1 ? `${lev}x` : 'Cash 1x'],
+          ['Leverage', lev > 1 ? `${lev}x` : perp ? '1x' : 'Cash 1x'],
           ['Lost if stopped', fmtUsd(pos.risk_amount)],
         ]}
       />
@@ -143,7 +145,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
               className="btn"
               disabled={busy}
               onClick={() => {
-                if (live && !window.confirm(`Cancel this real Kraken limit order for ${pos.pair}?`)) return;
+                if (live && !window.confirm(`Cancel this real ${venue} limit order for ${pos.pair}?`)) return;
                 void onAct(`cancel-${pos.id}`, `/api/positions/${pos.id}/cancel`, {}, `${pos.pair} order cancelled`);
               }}
             >

@@ -15,9 +15,12 @@ import {
 } from '../../config/bots';
 import { round } from '../../lib/engine';
 import type { Env } from '../env';
+import { loadSettings, safeJson } from '../db';
+import { isPerpVenue, venueLabel } from '../exchange/registry';
 import { makePriceContext, summarizeMarket, type PriceContext } from '../prices';
 import { OWNER_ID } from './alerts';
 import { ActionError } from './common';
+import { hasUserExchange } from './keys';
 import { notifyTools } from './tools';
 import { openManualTrade } from './trade';
 
@@ -210,9 +213,25 @@ export async function runBot(env: Env, userId: string, bot: BotStatus, ctx: Pric
     await env.DB.prepare(`UPDATE bots SET last_status = ?, last_note = ?, updated_at = ? WHERE id = ? AND user_id = ?`).bind(status, note, nowIso, bot.id, userId).run();
   };
   try {
-    const ref = await ctx.resolve(bot.coin);
+    // A live perpetual desk (Bybit) watches the venue's own market, the same market the live
+    // order will use. Paper and Kraken live watch Kraken public prices.
+    let live = false;
+    try {
+      if (userId === OWNER_ID) {
+        live = (await loadSettings(env)).mode === 'live';
+      } else {
+        const row = await env.DB.prepare(`SELECT settings FROM members WHERE user_id = ? AND status = 'active'`).bind(userId).first<{ settings: string }>();
+        const stored = row ? safeJson<{ mode?: string; live_confirmed_trade_only?: boolean; live_enabled_at?: string | null }>(row.settings, {}) : {};
+        live = stored.mode === 'live' && stored.live_confirmed_trade_only === true && !!stored.live_enabled_at && (await hasUserExchange(env, userId));
+      }
+    } catch {
+      live = false;
+    }
+    const livePerp = live && isPerpVenue(env);
+    const feedName = livePerp ? venueLabel(env) : 'Kraken';
+    const ref = livePerp ? await ctx.resolvePerp(bot.coin) : await ctx.resolve(bot.coin);
     if (!ref) {
-      const message = `No Kraken market found for ${bot.coin}.`;
+      const message = `No ${feedName} market found for ${bot.coin}.`;
       await saveNote('error', message);
       return { ok: false, status: 'error', message };
     }

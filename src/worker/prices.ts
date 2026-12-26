@@ -1,38 +1,47 @@
-// Public Kraken spot market data for paper fills and position tracking. No API keys are used here.
-// Docs: https://docs.kraken.com/api-reference/market-data/
+// Public market data for paper fills, position tracking and live Bybit perpetuals. No API keys are used here.
+// Kraken (default, paper and Kraken live):
 //   GET /0/public/AssetPairs?pair=XBTUSD  -> pair name, base/quote, minimum order size, lot decimals
 //   GET /0/public/Ticker?pair=XBTUSD      -> last trade price (result.c[0])
 //   GET /0/public/OHLC?pair=XBTUSD&interval=1 -> 1-minute candles (time is in seconds)
 //   GET /0/public/OHLC?pair=XBTUSD&interval=60 -> 1-hour candles (market facts for the AI trade call)
+// Bybit USDT linear perpetuals (live when EXCHANGE=bybit):
+//   GET /v5/market/instruments-info?category=linear&symbol=BTCUSDT -> status, qtyStep, tickSize, min order, max leverage
+//   GET /v5/market/tickers?category=linear&symbol=BTCUSDT          -> lastPrice / markPrice
+//   GET /v5/market/kline?category=linear&symbol=BTCUSDT&interval=1|60&limit=... -> candles, newest first
 
 import { round, type Candle } from '../lib/engine';
 import type { Env } from './env';
 import { getJsonMeta, setMeta } from './db';
+import { bybitBaseUrls, decimalsFromStep } from './exchange/bybit';
 
 export type KrakenQuote = 'USD' | 'USDT' | 'USDC';
 export const KRAKEN_QUOTES: KrakenQuote[] = ['USD', 'USDT', 'USDC'];
 
 export interface MarketRef {
-  source: 'kraken';
-  /** Kraken pair name used for orders and market data (altname), e.g. XBTUSD. */
+  source: 'kraken' | 'bybit';
+  /** Exchange market symbol used for orders and market data: Kraken pair name (XBTUSD) or Bybit symbol (BTCUSDT). */
   symbol: string;
-  /** Symbol from the signal (BTC) or the Kraken base (XBT). */
+  /** Symbol from the signal (BTC) or the base (XBT). */
   pair: string;
-  /** Base coin name on Kraken, e.g. XBT or XDG. */
+  /** Base coin name, e.g. XBT or BTC. */
   base: string;
-  /** Exact Kraken asset name from AssetPairs for balance lookups, e.g. XXBT, XETH, XDG, SOL. */
+  /** Exact Kraken asset name from AssetPairs for balance lookups, e.g. XXBT, XETH, XDG, SOL. On Bybit: the base coin. */
   baseAsset: string;
   quote: KrakenQuote;
   /** Smallest order size in base units. */
   ordermin: number;
-  /** Smallest order cost in quote currency (USD). */
+  /** Smallest order cost in quote currency. */
   costmin: number;
   lotDecimals: number;
   pairDecimals: number;
-  /** Highest spot-margin leverage Kraken offers for longs on this pair (1 = cash only). */
+  /** Highest leverage the venue offers for longs on this pair (1 = cash only on Kraken, 1x perp on Bybit). */
   maxLeverageLong: number;
-  /** Highest spot-margin leverage Kraken offers for shorts on this pair (1 = no margin short). */
+  /** Highest leverage the venue offers for shorts on this pair (1 = no margin short on Kraken, 1x perp on Bybit). */
   maxLeverageShort: number;
+  /** Bybit lot step in base units (perpetuals). Undefined for Kraken. */
+  qtyStep?: number;
+  /** Bybit price tick (perpetuals). Undefined for Kraken. */
+  priceTick?: number;
 }
 
 const KRAKEN_BASE = 'https://api.kraken.com';
@@ -129,8 +138,7 @@ export function parseKrakenPair(candidate: string, json: unknown): PairInfo | nu
 }
 
 /** Look up one Kraken pair by name (BTCUSD, XBTUSDT, DOGEUSD...) and cache the answer in D1. */
-export async function krakenPair(env: Env, candidate: string): Promise<PairInfo | null> {
-  const key = `kpair:${candidate.toUpperCase()}`;
+export async function krakenPair(env: Env, candidate: string): Promise<PairInfo | null> {  const key = `kpair:${candidate.toUpperCase()}`;
   const cached = await getJsonMeta<PairCache>(env, key);
   if (cached) {
     // Entries saved before leverage was read have no maxLeverage fields: refetch them once.
@@ -183,6 +191,85 @@ async function fetchOhlc(symbol: string, interval: 1 | 60, lim: number): Promise
   }
 }
 
+interface RawBybitInstrument {
+  symbol?: string;
+  contractType?: string;
+  status?: string;
+  baseCoin?: string;
+  quoteCoin?: string;
+  priceFilter?: { tickSize?: string | number };
+  lotSizeFilter?: { minOrderQty?: string | number; qtyStep?: string | number; minNotionalValue?: string | number };
+  leverageFilter?: { maxLeverage?: string | number };
+}
+
+/** Read one Bybit instruments-info reply. Keeps only trading USDT linear perpetuals. */
+export function parseBybitInstrument(candidate: string, json: unknown): PairInfo | null {
+  const j = json as { retCode?: number; result?: { list?: RawBybitInstrument[] } };
+  if (Number(j?.retCode) !== 0) return null;
+  const row = Array.isArray(j?.result?.list) ? j.result?.list?.[0] : undefined;
+  if (!row) return null;
+  if (row.status && String(row.status) !== 'Trading') return null;
+  const contract = String(row.contractType ?? '');
+  if (contract && !/Perpetual/i.test(contract)) return null;
+  const symbol = String(row.symbol ?? candidate).toUpperCase();
+  const quote = String(row.quoteCoin ?? '').toUpperCase();
+  if (quote !== 'USDT') return null;
+  const base = String(row.baseCoin ?? candidate.toUpperCase().replace(/USDT$/, '')).toUpperCase() || symbol.replace(/USDT$/, '');
+  const tickRaw = Number(row.priceFilter?.tickSize);
+  const stepRaw = Number(row.lotSizeFilter?.qtyStep);
+  const minQty = Number(row.lotSizeFilter?.minOrderQty);
+  const minNotional = Number(row.lotSizeFilter?.minNotionalValue);
+  const maxLevRaw = Number(row.leverageFilter?.maxLeverage);
+  const qtyStep = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : undefined;
+  const priceTick = Number.isFinite(tickRaw) && tickRaw > 0 ? tickRaw : undefined;
+  const maxLev = Number.isFinite(maxLevRaw) && maxLevRaw >= 1 ? Math.min(20, Math.max(1, Math.floor(maxLevRaw))) : 1;
+  return {
+    source: 'bybit',
+    symbol,
+    base,
+    baseAsset: base,
+    quote: 'USDT',
+    ordermin: Number.isFinite(minQty) && minQty > 0 ? minQty : 0,
+    costmin: Number.isFinite(minNotional) && minNotional > 0 ? minNotional : 0,
+    lotDecimals: qtyStep ? decimalsFromStep(qtyStep) : 8,
+    pairDecimals: priceTick ? decimalsFromStep(priceTick) : 8,
+    maxLeverageLong: maxLev,
+    maxLeverageShort: maxLev,
+    qtyStep,
+    priceTick,
+  };
+}
+
+/** Look up one Bybit linear perpetual symbol (BTCUSDT, 1000PEPEUSDT...) and cache the answer in D1. */
+export async function bybitInstrument(env: Env, candidate: string): Promise<PairInfo | null> {
+  const sym = candidate.toUpperCase();
+  const key = `bpair:${sym}`;
+  const cached = await getJsonMeta<PairCache>(env, key);
+  if (cached) {
+    if (cached.ref && cached.at && Date.now() - cached.at < TTL_PAIR_MS && cached.ref.source === 'bybit') return cached.ref;
+    if (!cached.ref && cached.at && Date.now() - cached.at < TTL_MISS_MS) return null;
+  }
+  try {
+    const json = await fetchJson(`${bybitBaseUrls(env).public}/v5/market/instruments-info?category=linear&symbol=${encodeURIComponent(sym)}`);
+    const ref = parseBybitInstrument(sym, json);
+    if (ref) {
+      const entry: PairCache = { at: Date.now(), ref };
+      await setMeta(env, key, JSON.stringify(entry));
+      await setMeta(env, `bpair:${ref.symbol.toUpperCase()}`, JSON.stringify(entry));
+      return ref;
+    }
+    // Remember "not listed" only when Bybit actually answered with an error code (not on a network failure).
+    const code = Number((json as { retCode?: number })?.retCode);
+    const msg = String((json as { retMsg?: string })?.retMsg ?? '');
+    if (code === 10001 || /symbol|not exist|invalid/i.test(msg)) {
+      await setMeta(env, key, JSON.stringify({ at: Date.now(), ref: null } satisfies PairCache));
+    }
+  } catch {
+    // Network error: fall through to the last cached value when there is one.
+  }
+  return cached?.ref ?? null;
+}
+
 /** Per-run market context: shares pair lookups, prices and candles between positions in one sync. */
 export class PriceContext {
   private prices = new Map<string, Promise<number | null>>();
@@ -193,7 +280,7 @@ export class PriceContext {
 
   /**
    * Find a Kraken market for a signal base. USD is preferred; USDT and USDC are used when
-   * there is no USD market (or when the live cash sits in USDT/USDC).
+   * there is no USD market (or when the live cash sits in USDT/USDC). Paper mode always uses this.
    */
   async resolve(pairRaw: string, preferredQuote?: KrakenQuote): Promise<MarketRef | null> {
     const signal = pairRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -204,42 +291,109 @@ export class PriceContext {
     for (const q of KRAKEN_QUOTES) if (!quotes.includes(q)) quotes.push(q);
     for (const b of baseCandidates(base)) {
       for (const q of quotes) {
-        const ref = await this.bySymbol(`${b}${q}`);
+        const ref = await this.bySymbol(`${b}${q}`, 'kraken');
         if (ref) return { ...ref, pair: signal };
       }
     }
     return null;
   }
 
-  /** Full pair details by Kraken pair name (e.g. XBTUSD), cached in D1. */
-  bySymbol(symbol: string): Promise<PairInfo | null> {
+  /** Find a Bybit USDT linear perpetual for a signal base (BTC -> BTCUSDT, PEPE -> 1000PEPEUSDT). */
+  async resolvePerp(pairRaw: string): Promise<MarketRef | null> {
+    const signal = pairRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const base = signalBase(signal);
+    if (!base) return null;
+    const candidates: string[] = [];
+    const add = (b: string) => {
+      if (!b) return;
+      const s = `${b}USDT`;
+      if (!candidates.includes(s)) candidates.push(s);
+    };
+    add(base);
+    if (!base.startsWith('1000')) add(`1000${base}`);
+    if (base.startsWith('1000') && base.length > 4) add(base.slice(4));
+    for (const c of candidates) {
+      const ref = await this.bySymbol(c, 'bybit');
+      if (ref) return { ...ref, pair: signal };
+    }
+    return null;
+  }
+
+  /** Full market details by symbol (Kraken pair name or Bybit symbol), cached in D1. */
+  bySymbol(symbol: string, source: 'kraken' | 'bybit' = 'kraken'): Promise<PairInfo | null> {
     const sym = symbol.toUpperCase();
-    let p = this.pairs.get(sym);
+    const key = `${source}:${sym}`;
+    let p = this.pairs.get(key);
     if (!p) {
-      p = krakenPair(this.env, sym);
-      this.pairs.set(sym, p);
+      p = source === 'bybit' ? bybitInstrument(this.env, sym) : krakenPair(this.env, sym);
+      this.pairs.set(key, p);
     }
     return p;
   }
 
+  private async fetchKrakenPrice(symbol: string): Promise<number | null> {
+    try {
+      const json = (await fetchJson(`${KRAKEN_BASE}/0/public/Ticker?pair=${encodeURIComponent(symbol)}`)) as {
+        error?: string[];
+        result?: Record<string, { c?: string[] }>;
+      };
+      if (Array.isArray(json?.error) && json.error.length > 0) return null;
+      const row = Object.values(json?.result ?? {})[0];
+      const price = Number(row?.c?.[0]);
+      return Number.isFinite(price) && price > 0 ? price : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchBybitPrice(symbol: string): Promise<number | null> {
+    try {
+      const json = (await fetchJson(`${bybitBaseUrls(this.env).public}/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`)) as {
+        retCode?: number;
+        result?: { list?: Array<{ lastPrice?: string; markPrice?: string }> };
+      };
+      if (Number(json?.retCode) !== 0) return null;
+      const row = Array.isArray(json?.result?.list) ? json.result?.list?.[0] : undefined;
+      const last = Number(row?.lastPrice);
+      if (Number.isFinite(last) && last > 0) return last;
+      const mark = Number(row?.markPrice);
+      return Number.isFinite(mark) && mark > 0 ? mark : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Bybit klines (interval 1 or 60 minutes), oldest first. Returns [] on any error. */
+  private async fetchBybitKlines(symbol: string, interval: 1 | 60, lim: number): Promise<Candle[]> {
+    try {
+      const want = Math.max(2, Math.min(1000, Math.max(lim, 200)));
+      const json = (await fetchJson(
+        `${bybitBaseUrls(this.env).public}/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${want}`,
+      )) as { retCode?: number; result?: { list?: unknown[][] } };
+      if (Number(json?.retCode) !== 0) return [];
+      const rows = Array.isArray(json?.result?.list) ? json.result?.list ?? [] : [];
+      return rows
+        .map((k) => ({
+          time: Number(k[0]),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+        }))
+        .filter((k) => Number.isFinite(k.time) && Number.isFinite(k.open) && Number.isFinite(k.high) && Number.isFinite(k.low) && Number.isFinite(k.close))
+        .sort((a, b) => a.time - b.time)
+        .slice(-lim);
+    } catch {
+      return [];
+    }
+  }
+
   async price(ref: MarketRef): Promise<number | null> {
-    let p = this.prices.get(ref.symbol);
+    const key = `${ref.source}:${ref.symbol}`;
+    let p = this.prices.get(key);
     if (!p) {
-      p = (async () => {
-        try {
-          const json = (await fetchJson(`${KRAKEN_BASE}/0/public/Ticker?pair=${encodeURIComponent(ref.symbol)}`)) as {
-            error?: string[];
-            result?: Record<string, { c?: string[] }>;
-          };
-          if (Array.isArray(json?.error) && json.error.length > 0) return null;
-          const row = Object.values(json?.result ?? {})[0];
-          const price = Number(row?.c?.[0]);
-          return Number.isFinite(price) && price > 0 ? price : null;
-        } catch {
-          return null;
-        }
-      })();
-      this.prices.set(ref.symbol, p);
+      p = ref.source === 'bybit' ? this.fetchBybitPrice(ref.symbol) : this.fetchKrakenPrice(ref.symbol);
+      this.prices.set(key, p);
     }
     const price = await p;
     if (price !== null) return price;
@@ -248,19 +402,21 @@ export class PriceContext {
     return last ? last.close : null;
   }
 
-  /** 1-minute Kraken candles, oldest first, at most 720 (Kraken's limit for interval=1). */
+  /** 1-minute candles, oldest first, at most 720. Kraken interval=1, or Bybit interval=1 (limit 1000). */
   async klines(ref: MarketRef, limit = 200): Promise<Candle[]> {
     const lim = Math.max(2, Math.min(720, Math.floor(limit)));
+    if (ref.source === 'bybit') return this.fetchBybitKlines(ref.symbol, 1, lim);
     return fetchOhlc(ref.symbol, 1, lim);
   }
 
-  /** 1-hour Kraken candles, oldest first, at most 720. Used for the AI market facts. */
+  /** 1-hour candles, oldest first, at most 720. Used for the AI market facts and bot 24h change. */
   async hourly(ref: MarketRef, limit = 30): Promise<Candle[]> {
     const lim = Math.max(2, Math.min(720, Math.floor(limit)));
-    let p = this.hourlies.get(ref.symbol);
+    const key = `${ref.source}:${ref.symbol}`;
+    let p = this.hourlies.get(key);
     if (!p) {
-      p = fetchOhlc(ref.symbol, 60, 720);
-      this.hourlies.set(ref.symbol, p);
+      p = ref.source === 'bybit' ? this.fetchBybitKlines(ref.symbol, 60, 720) : fetchOhlc(ref.symbol, 60, 720);
+      this.hourlies.set(key, p);
     }
     return (await p).slice(-lim);
   }

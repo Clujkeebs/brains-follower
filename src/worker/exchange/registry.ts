@@ -1,27 +1,66 @@
 import type { Env } from '../env';
 import type { ExchangeInfo } from '../../lib/types';
 import type { ExchangeAdapter } from './types';
-import { KrakenAdapter, type KrakenCreds } from './kraken';
+import { KrakenAdapter } from './kraken';
+import { BybitAdapter } from './bybit';
+import type { BybitCreds } from './bybit';
 
 export const DEFAULT_EXCHANGE = 'kraken';
 
+/** Exchange API credentials for one account (owner env keys or a member's own saved keys). */
+export interface ExchangeCreds {
+  apiKey: string;
+  secret: string;
+}
+export type { BybitCreds };
+
+const rawExchange = (env: Env): string => (env.EXCHANGE || DEFAULT_EXCHANGE).trim().toLowerCase();
+
+/** Venue name used for orders and messages. Default: kraken. */
+export function exchangeVenue(env: Env): 'kraken' | 'bybit' | null {
+  const name = rawExchange(env);
+  return name === 'kraken' || name === 'bybit' ? name : null;
+}
+
+/** True when live mode uses linear perpetuals (Bybit): leverage 1-20x, longs and shorts, funding. */
+export function isPerpVenue(env: Env): boolean {
+  return exchangeVenue(env) === 'bybit';
+}
+
+/** Display name of the configured exchange: Kraken, Bybit, or the raw unimplemented name. */
+export function venueLabel(env: Env): string {
+  const name = rawExchange(env);
+  if (name === 'bybit') return 'Bybit';
+  if (name === 'kraken' || !name) return 'Kraken';
+  return name;
+}
+
+/** Environment secret names the owner must set for the configured exchange. */
+export function ownerKeyEnv(env: Env): string[] {
+  return isPerpVenue(env) ? ['BYBIT_API_KEY', 'BYBIT_API_SECRET'] : ['KRAKEN_API_KEY', 'KRAKEN_API_SECRET'];
+}
+
 /**
- * Exchange registry. Kraken is the only adapter today. Add another exchange by
- * implementing ExchangeAdapter and registering it here.
- * The owner's keys come from environment secrets (Wrangler secrets / Sites secrets); a member
- * passes their own decrypted keys (`creds`) from their key store. Never log or return keys.
+ * Exchange registry. Kraken (spot / spot margin) and Bybit (USDT linear perpetuals) are
+ * implemented. The owner's keys come from environment secrets (Wrangler secrets / Sites
+ * secrets); a member passes their own decrypted keys (`creds`) from their key store.
+ * Never log or return keys.
  */
-export function getExchange(env: Env, creds?: KrakenCreds): ExchangeAdapter | null {
-  const name = (env.EXCHANGE || DEFAULT_EXCHANGE).toLowerCase();
+export function getExchange(env: Env, creds?: ExchangeCreds): ExchangeAdapter | null {
+  const name = rawExchange(env);
   if (name === 'kraken') {
     const adapter = new KrakenAdapter(env, creds);
+    return adapter.configured() ? adapter : null;
+  }
+  if (name === 'bybit') {
+    const adapter = new BybitAdapter(env, creds);
     return adapter.configured() ? adapter : null;
   }
   return null;
 }
 
 export function getExchangeInfo(env: Env): ExchangeInfo {
-  const name = (env.EXCHANGE || DEFAULT_EXCHANGE).toLowerCase();
+  const name = rawExchange(env);
   if (name === 'kraken') {
     const key = (env.KRAKEN_API_KEY || '').trim();
     const secret = (env.KRAKEN_API_SECRET || '').trim();
@@ -30,6 +69,9 @@ export function getExchangeInfo(env: Env): ExchangeInfo {
     if (!secret) missing.push('KRAKEN_API_SECRET');
     return {
       name: 'Kraken',
+      venue: 'kraken',
+      kind: 'spot-margin',
+      ownerKeyEnv: ['KRAKEN_API_KEY', 'KRAKEN_API_SECRET'],
       configured: missing.length === 0,
       apiKeyHint: key ? `••••${key.slice(-4)}` : null,
       missing,
@@ -40,13 +82,37 @@ export function getExchangeInfo(env: Env): ExchangeInfo {
       cashError: null,
     };
   }
+  if (name === 'bybit') {
+    const key = (env.BYBIT_API_KEY || '').trim();
+    const secret = (env.BYBIT_API_SECRET || '').trim();
+    const missing: string[] = [];
+    if (!key) missing.push('BYBIT_API_KEY');
+    if (!secret) missing.push('BYBIT_API_SECRET');
+    return {
+      name: 'Bybit',
+      venue: 'bybit',
+      kind: 'perp',
+      ownerKeyEnv: ['BYBIT_API_KEY', 'BYBIT_API_SECRET'],
+      configured: missing.length === 0,
+      apiKeyHint: key ? `••••${key.slice(-4)}` : null,
+      missing,
+      canTrade: true,
+      note:
+        'Bybit USDT linear perpetuals (v5 API, UNIFIED account, one-way position mode). Every trade is a long or short perpetual from 1x to the desk limit (20x max) set in Settings → Trading, with margin in free USDT cash. Market and limit orders are supported; stops and targets close with reduce-only market orders. Perpetual funding is read from your Bybit transaction log and booked to each live position (paid or received). One desk position per market: close a position before a new trade on the same coin. Set the Bybit account to one-way position mode. Built from the public Bybit v5 docs; live orders were not tested with real money in this build. Bybit blocks some regions (for example the US). For testing use BYBIT_DEMO=1 (api-demo.bybit.com). Key permissions: Contract — Orders & Positions (read and write) and Account — Read; no withdrawal or transfer permission (Bybit keys cannot withdraw when IP-bound, keep IP binding on).',
+      cash: null,
+      cashError: null,
+    };
+  }
   return {
     name: name || 'none',
+    venue: name || 'none',
+    kind: 'unknown',
+    ownerKeyEnv: [],
     configured: false,
     apiKeyHint: null,
     missing: [],
     canTrade: false,
-    note: `Exchange "${name}" is not implemented. Supported: kraken. Add an adapter in src/worker/exchange and register it in registry.ts.`,
+    note: `Exchange "${name}" is not implemented. Supported: kraken, bybit. Add an adapter in src/worker/exchange and register it in registry.ts.`,
     cash: null,
     cashError: null,
   };

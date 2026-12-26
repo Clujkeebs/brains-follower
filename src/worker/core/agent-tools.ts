@@ -44,7 +44,7 @@ export const AGENT_TOOL_SPECS: AgentToolSpec[] = [
   { name: 'list_trades', kind: 'read', args: '{"status":"all|open|pending|closed|cancelled","coin":"BTC","limit":25,"offset":0}', help: 'Every trade on this desk, newest first. The reply shows total and has_more; page with offset to read more.' },
   { name: 'performance', kind: 'read', args: '{}', help: 'Results from all finished trades: win rate, profit factor, best and worst trade, results by coin and by channel.' },
   { name: 'list_signals', kind: 'read', args: '{"status":"all|waiting|followed|skipped","coin":"BTC","limit":12}', help: 'Recent channel signals with what happened to each one and why.' },
-  { name: 'market_price', kind: 'read', args: '{"coin":"BTC"}', help: 'Kraken price now with 1 hour and 24 hour change.' },
+  { name: 'market_price', kind: 'read', args: '{"coin":"BTC"}', help: 'Price now (Kraken public prices, or Bybit perpetuals on a live Bybit site) with 1 hour and 24 hour change.' },
   { name: 'list_alerts', kind: 'read', args: '{}', help: 'Price alerts on this desk.' },
   { name: 'list_automations', kind: 'read', args: '{}', help: 'Automations on this desk with schedule, on/off state and last result.' },
   { name: 'close_trade', kind: 'change', args: '{"trade_id":<id from list_trades>,"percent":100}', help: 'Close an open trade fully (percent 100) or partly (1 to 99).' },
@@ -53,22 +53,22 @@ export const AGENT_TOOL_SPECS: AgentToolSpec[] = [
     name: 'open_trade',
     kind: 'change',
     args: '{"coin":"BTC","side":"buy|sell","order_type":"market|limit","limit_price":60000,"stop_loss":58000,"take_profits":[65000],"amount":100,"percent":100,"leverage":10}',
-    help: 'Open a trade by hand at market (or as a limit order). side buy = long, sell = short (short needs spot margin). The stop loss is required. Leverage defaults to the most Kraken allows for the coin and the stop, up to the desk max; give a lower whole number to override. amount is the USD margin to use (else percent of free cash, else all free cash). No take_profits = one target at 2x risk. In live mode this is a real order on Kraken.',
+    help: 'Open a trade by hand at market (or as a limit order). side buy = long, sell = short (Kraken shorts need spot margin; Bybit perpetuals allow 1x shorts). The stop loss is required. Leverage defaults to the most the venue allows for the coin and the stop, up to the desk max; give a lower whole number to override. amount is the USD margin to use (else percent of free cash, else all free cash). No take_profits = one target at 2x risk. In live mode this is a real order on the venue (Kraken or Bybit).',
   },
   {
     name: 'place_limit_order',
     kind: 'change',
     args: '{"coin":"BTC","side":"buy|sell","limit_price":60000,"stop_loss":58000,"take_profits":[65000],"amount":100,"leverage":10}',
-    help: 'Place a limit order that waits for the price (buy limit fills at or below the limit, sell limit at or above). It is cancelled after 24 hours. Same fields as open_trade. In live mode the order rests on Kraken.',
+    help: 'Place a limit order that waits for the price (buy limit fills at or below the limit, sell limit at or above). It is cancelled after 24 hours. Same fields as open_trade. In live mode the order rests on the venue (Kraken or Bybit).',
   },
-  { name: 'cancel_order', kind: 'change', args: '{"trade_id":<id from list_trades with status pending>}', help: 'Cancel a pending limit order (on Kraken too when live).' },
-  { name: 'follow_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Open a trade from a signal, long or short, with the desk settings, the maximum leverage and the desk limits. A live desk sends the order to its own Kraken account.' },
+  { name: 'cancel_order', kind: 'change', args: '{"trade_id":<id from list_trades with status pending>}', help: 'Cancel a pending limit order (on the venue too when live).' },
+  { name: 'follow_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Open a trade from a signal, long or short, with the desk settings, the maximum leverage and the desk limits. A live desk sends the order to its own exchange account (Kraken or Bybit, whichever the site uses).' },
   { name: 'ignore_signal', kind: 'change', args: '{"signal_id":<id from list_signals>}', help: 'Mark a signal as ignored (no trade).' },
   {
     name: 'update_settings',
     kind: 'change',
     args: '{"preset":"Careful|Balanced|All in"} or {"follow_new":true,"position_size_pct":35,"risk_cap_pct":2.5,"max_leverage":20,"max_open_positions":3,"max_trades_per_day":5,"min_ai_confidence_pct":60,"min_reward_risk":1}',
-    help: 'Change trading settings. Include only what should change. "Safer" or "more careful" means the Careful preset. max_leverage is a whole number 1 to 20 (upper limit; trades use the most Kraken allows up to it). max_open_positions and max_trades_per_day of 0 mean no limit.',
+    help: 'Change trading settings. Include only what should change. "Safer" or "more careful" means the Careful preset. max_leverage is a whole number 1 to 20 (upper limit; trades use the most the venue allows up to it). max_open_positions and max_trades_per_day of 0 mean no limit.',
   },
   { name: 'set_practice_balance', kind: 'change', args: '{"amount":2500}', help: 'Set the practice balance again ($10 to $100,000,000). This clears all practice trades first, so use it only when asked to start over.' },
   { name: 'add_price_alert', kind: 'change', args: '{"coin":"BTC","price":70000}', help: 'Add a price alert. Up to 10 alerts on a desk.' },
@@ -337,7 +337,7 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
       // The snapshot in the prompt already holds these facts; this gives the same view on demand.
       const s = state.settings;
       const data = {
-        money: s.mode === 'live' ? 'REAL MONEY on Kraken' : 'practice money only',
+        money: s.mode === 'live' ? `REAL MONEY on ${state.exchange.name}` : 'practice money only',
         account: {
           balance_usd: round(state.stats.equity, 2),
           result_usd: round(state.stats.totalPnl, 2),
@@ -392,16 +392,18 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
     case 'market_price': {
       const coin = coinOf(a.coin ?? a.pair ?? a.symbol);
       if (!coin) throw new ActionError('Name a coin, for example BTC');
+      const livePerp = state.settings.mode === 'live' && state.exchange.kind === 'perp';
+      const feedName = livePerp ? state.exchange.name : 'Kraken';
       const ctx = makePriceContext(env);
-      const ref = await ctx.resolve(coin).catch(() => null);
+      const ref = livePerp ? await ctx.resolvePerp(coin).catch(() => null) : await ctx.resolve(coin).catch(() => null);
       const price = ref ? await ctx.price(ref).catch(() => null) : null;
       const summary = ref ? summarizeMarket(await ctx.hourly(ref, 30).catch(() => []), price) : null;
       if (!summary) {
-        const data = { coin, note: 'No Kraken price for this coin right now' };
+        const data = { coin, note: `No ${feedName} price for this coin right now` };
         return { ok: true, label: `Check ${coin} price`, detail: data.note, data };
       }
       const data = { coin, price: summary.price, change_1h_pct: summary.change1hPct, change_24h_pct: summary.change24hPct, high_24h: summary.high24h, low_24h: summary.low24h };
-      return { ok: true, label: `Check ${coin} price`, detail: `${coin} is at ${money(summary.price)} on Kraken.`, data };
+      return { ok: true, label: `Check ${coin} price`, detail: `${coin} is at ${money(summary.price)} on ${feedName}.`, data };
     }
     case 'list_alerts': {
       const alerts = await loadAlerts(env, scope.userId);
@@ -488,7 +490,7 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
       const detail =
         pos.status === 'pending'
           ? `Order placed for ${pos.pair} (trade #${pos.id}); it fills when price reaches ${pos.planned_entry}.`
-          : `${pos.pair} trade #${pos.id} (${pos.direction}${pos.mode === 'live' ? ', live on Kraken' : ''}) opened at ${pos.entry_price}${(pos.leverage_used ?? pos.leverage) > 1 ? ` at ${pos.leverage_used ?? pos.leverage}x` : ''}.`;
+          : `${pos.pair} trade #${pos.id} (${pos.direction}${pos.mode === 'live' ? `, live on ${state.exchange.name}` : ''}) opened at ${pos.entry_price}${(pos.leverage_used ?? pos.leverage) > 1 ? ` at ${pos.leverage_used ?? pos.leverage}x` : ''}.`;
       return { ok: true, label, detail, data: tradeView(pos), changed: true };
     }
     case 'ignore_signal': {

@@ -10,13 +10,14 @@ const REASON: Record<string, string> = {
   expired: 'Order expired',
   cancelled_manual: 'You cancelled it',
   cancelled_ai: 'Cancelled by the AI',
-  live_rejected: 'Kraken rejected it',
+  live_rejected: 'The exchange rejected it',
   manual: 'You closed it',
   management_notice: 'Closed on a channel update',
 };
 
-export function closeReason(t: PositionRow): string {
+export function closeReason(t: PositionRow, venue = 'The exchange'): string {
   const key = t.close_reason ?? t.status;
+  if (key === 'live_rejected') return `${venue} rejected it`;
   return REASON[key] ?? key.replace(/_/g, ' ');
 }
 
@@ -36,7 +37,7 @@ export function TradeRow({ t, state }: { t: PositionRow; state: AppState }) {
         <span className="trade-what">
           <b>{t.pair}</b>
           <span className="meta">
-            {closeReason(t)} · {shortTime(t.closed_at ?? t.updated_at)}
+            {closeReason(t, state.exchange.name)} · {shortTime(t.closed_at ?? t.updated_at)}
           </span>
         </span>
         <span className="trade-result num">

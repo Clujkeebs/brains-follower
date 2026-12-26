@@ -5,10 +5,11 @@ import { worseFill } from '../../lib/fees';
 import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, addLiveLog, ensureSchema, getJsonMeta, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
-import { getExchange } from '../exchange/registry';
+import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { ActionError, PENDING_TTL_MS } from './common';
 import { followSignal } from './follow';
+import { syncOwnerFunding } from './funding';
 import { processLiveExitQueue, queueLiveExit } from './live';
 import { rescuePendingEntry } from './rescue';
 import { notifyTools } from './tools';
@@ -24,6 +25,13 @@ export const QUIET_SAVE_MS = 5 * 60_000;
  */
 export async function checkPositions(env: Env, settings: Settings, opts: { background?: boolean } = {}): Promise<number> {
   const now = Date.now();
+  // Perpetual funding (Bybit live): runs first, so it also covers recently closed live positions
+  // when no trade is open. Best effort; never breaks the position check.
+  try {
+    await syncOwnerFunding(env);
+  } catch {
+    /* funding sync is best effort */
+  }
   const ctx = makePriceContext(env);
   const rows = (await env.DB.prepare(`SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id`).all<Record<string, unknown>>()).results.map(mapPosition);
   if (rows.length === 0) {
@@ -55,12 +63,13 @@ export async function checkPositions(env: Env, settings: Settings, opts: { backg
 }
 
 async function refForPosition(env: Env, pos: PositionRow, ctx: PriceContext): Promise<MarketRef | null> {
-  if (pos.symbol && pos.price_source === 'kraken') {
-    const known = await ctx.bySymbol(pos.symbol);
+  const source: 'kraken' | 'bybit' | null = pos.price_source === 'bybit' ? 'bybit' : pos.price_source === 'kraken' ? 'kraken' : null;
+  if (pos.symbol && source) {
+    const known = await ctx.bySymbol(pos.symbol, source);
     if (known) return { ...known, pair: pos.pair };
   }
-  // Unknown or legacy symbol: resolve the pair on Kraken again and store it.
-  const ref = await ctx.resolve(pos.pair);
+  // Unknown or legacy symbol: resolve the pair again (Bybit market for live perpetual positions, else Kraken) and store it.
+  const ref = pos.mode === 'live' && isPerpVenue(env) ? await ctx.resolvePerp(pos.pair) : await ctx.resolve(pos.pair);
   if (ref) {
     await env.DB.prepare(`UPDATE positions SET symbol = ?, price_source = ? WHERE id = ?`).bind(ref.symbol, ref.source, pos.id).run();
   }
@@ -207,6 +216,8 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
         baseAsset: ref.baseAsset,
         qty: x.qty,
         lotDecimals: ref.lotDecimals,
+        qtyStep: ref.qtyStep,
+        priceTick: ref.priceTick,
         reason: x.reason,
         at: nowIso,
         side: pos.direction === 'short' ? 'BUY' : 'SELL',
@@ -253,21 +264,35 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
   const ctx = makePriceContext(env);
   const settings = await loadSettings(env);
   if (pos.mode === 'live') {
+    const label = venueLabel(env);
+    const perp = isPerpVenue(env);
     const ex = getExchange(env);
-    if (!ex) throw new ActionError('Kraken API keys are missing');
+    if (!ex) throw new ActionError(`${label} API keys are missing`);
     const liveRef = await refForPosition(env, pos, ctx);
-    if (!liveRef) throw new ActionError('No Kraken market is known for this position');
+    if (!liveRef) throw new ActionError(`No ${label} market is known for this position`);
     const closeQty = pct >= 100 ? pos.qty : (pos.qty * pct) / 100;
     const side: 'BUY' | 'SELL' = pos.direction === 'short' ? 'BUY' : 'SELL';
     const leverage = Math.max(1, Math.min(20, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1)));
-    const r = await ex.closePosition({ symbol: liveRef.symbol, base: liveRef.base, baseAsset: liveRef.baseAsset, qty: closeQty, side, lotDecimals: liveRef.lotDecimals, leverage });
+    const r = await ex.closePosition({
+      symbol: liveRef.symbol,
+      base: liveRef.base,
+      baseAsset: liveRef.baseAsset,
+      qty: closeQty,
+      side,
+      lotDecimals: liveRef.lotDecimals,
+      leverage,
+      qtyStep: liveRef.qtyStep,
+      priceTick: liveRef.priceTick,
+    });
     await addLiveLog(
       env,
       `manual close ${pos.pair}`,
       r.ok,
-      r.ok ? `Kraken market ${side} sent for ${pct}% of position #${pos.id}${leverage > 1 ? ` at ${leverage}x` : ''}. Order ${r.data?.orderId || '(no id)'}` : r.error || 'failed',
+      r.ok
+        ? `${label} market ${side} sent for ${pct}% of position #${pos.id}${leverage > 1 ? ` at ${leverage}x` : perp ? ' at 1x' : ''}. Order ${r.data?.orderId || '(no id)'}`
+        : r.error || 'failed',
     );
-    if (!r.ok) throw new ActionError(`Kraken ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
+    if (!r.ok) throw new ActionError(`${label} ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
   }
   const ref = await refForPosition(env, pos, ctx);
   const marketPrice = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;

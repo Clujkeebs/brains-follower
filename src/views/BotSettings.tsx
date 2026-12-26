@@ -66,6 +66,9 @@ export function BotSettings({ state, now, busy, onAct }: { state: AppState; now:
   const [editingId, setEditingId] = useState<number | null>(null);
   const trigger = BOT_TRIGGERS.find((t) => t.id === f.trigger);
   const needsPrice = trigger?.needs === 'price';
+  const live = state.settings.mode === 'live';
+  const venue = state.exchange.name;
+  const marketVenue = live ? venue : 'Kraken';
   const editing = editingId === null ? null : state.bots.find((b) => b.id === editingId) ?? null;
   const reset = () => {
     setF(BLANK);
@@ -112,7 +115,7 @@ export function BotSettings({ state, now, busy, onAct }: { state: AppState; now:
             <label className="field">
               <span>Coin</span>
               <input className="input" value={f.coin} maxLength={15} onChange={(e) => setF({ ...f, coin: e.target.value })} placeholder="BTC" autoComplete="off" spellCheck={false} />
-              <small>The desk trades it on the Kraken market it can find.</small>
+              <small>The desk trades it on the {marketVenue} market it can find.</small>
             </label>
             <label className="field">
               <span>Direction</span>
@@ -287,7 +290,7 @@ export function BotSettings({ state, now, busy, onAct }: { state: AppState; now:
       )}
 
       <p className="meta">
-        Bots use the same paper or live mode as your desk. Live bot trades need your own Kraken keys and live mode on (Settings → {state.viewer.role === 'member' ? 'Live trading' : 'Go live'}). A failed check (no cash, below the Kraken minimum, price moved past the stop) is logged in Recent bot runs and no trade is opened.
+        Bots use the same paper or live mode as your desk. Live bot trades need your own {venue} keys and live mode on (Settings → {state.viewer.role === 'member' ? 'Live trading' : 'Go live'}). A failed check (no cash, below the {marketVenue} minimum, price moved past the stop) is logged in Recent bot runs and no trade is opened.
       </p>
     </>
   );

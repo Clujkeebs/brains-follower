@@ -1,27 +1,27 @@
 # SignalDesk
 
 A self-hosted signal desk that follows **any public Telegram channel** and trades it on a
-**Kraken spot account** — with an **AI trader** that makes the call and **desk rules**
+**Kraken spot account** (default) or a **Bybit USDT perpetual account** (`EXCHANGE=bybit`) — with an **AI trader** that makes the call and **desk rules**
 you set. It trades long and short, market and limit, at leveraged perp-style sizing. Paper
 mode is the default. Live mode is opt-in. Open core, MIT licensed.
 
 - **Any channel**: add public Telegram channels in the dashboard (`@name`, handle or `t.me` link). No Telegram login, no API key, no private groups, no messages sent.
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
 - **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
-- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage Kraken allows for the pair (spot margin), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper is perp style: margin × leverage = notional, and leverage and shorts work on every paper coin (a 1x paper short is allowed). Live trading keeps Kraken's spot-margin rules: pairs without margin stay at 1x cash, and short signals on them are skipped.
-- **Trade ticket**: open a market or limit order by hand on any Kraken pair, long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on Kraken too).
-- **Copy trading on your own account**: each member can add their own Kraken API key and turn on live mode. The shared AI call then sends the same trade to every live member's own Kraken account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
-- **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own Kraken key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
+- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage Kraken allows for the pair (spot margin), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper is perp style: margin × leverage = notional, and leverage and shorts work on every paper coin (a 1x paper short is allowed). Live trading follows the live venue: Kraken keeps its spot-margin rules (pairs without margin stay at 1x cash, and short signals on them are skipped); Bybit (`EXCHANGE=bybit`) uses USDT linear perpetuals, so long and short work from 1x to 20x and funding paid or received is booked to each live position.
+- **Trade ticket**: open a market or limit order by hand on any live-venue market (a Kraken pair or a Bybit USDT perpetual), long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on the venue too).
+- **Copy trading on your own account**: each member can add their own API key for the site's live venue (Kraken or Bybit) and turn on live mode. The shared AI call then sends the same trade to every live member's own account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
+- **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own exchange key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
 - **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
 - **Tools (outbound)**: send desk events to Discord, Slack or any HTTPS webhook in Settings → Tools. Events: trade opened, limit order filled, trade closed, price alert, bot trade. Webhook calls carry the event name and a signing secret in headers. A tool that fails or times out (8 seconds) is marked on its card and does not fail a trade or an alert.
 - **Fee simulator (perps)**: a calculator in Settings → Trading. It uses margin × leverage = notional, charges maker or taker fees on the notional on both sides, and includes slippage, funding, breakeven price and approximate liquidation. Paper trading uses the same idea: resting limit orders pay the maker fee, and paper market fills (entries and manual closes) get the slippage you set.
 - **Custom bots**: rule bots on the owner desk and on member desks. A bot watches one coin (price at or below / at or above a level, or a 24h drop / rise in percent) and opens a leveraged long or short with your margin, leverage, stop %, target %, a cooldown and an optional one-shot pause. Bots run with the background sync and go through the normal trade ticket, so paper is the default and live needs live mode on with your own keys.
 - **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
-- **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. It can close trades, move stops, follow or ignore signals, open trades, place and cancel limit orders, change settings and set up alerts and automations. With real money on, changes are allowed only in chat when you ask (live trades and limits go to your own Kraken account with your own keys); the agent never changes desk rules on its own.
+- **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. It can close trades, move stops, follow or ignore signals, open trades, place and cancel limit orders, change settings and set up alerts and automations. With real money on, changes are allowed only in chat when you ask (live trades and limits go to your own Kraken or Bybit account with your own keys); the agent never changes desk rules on its own.
 - **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it. On live mode an automation that allows changes can trade with real money.
 - **Runs fully locally**: `npm run local` builds, starts the server with a local database and password, and runs the scheduler so checks, backups and automations work on your computer.
 - **Background sync**: the dashboard checks signals while a tab is open. A protected `/api/cron` endpoint lets a scheduler keep it running with the tab closed.
-- **Two-pass AI call**: pass 1 locks EXECUTE or SKIP, pass 2 re-checks with fresh Kraken market facts. No AI answer = no trade.
+- **Two-pass AI call**: pass 1 locks EXECUTE or SKIP, pass 2 re-checks with fresh Kraken market facts (or Bybit facts on a live Bybit desk). No AI answer = no trade.
 - **Open core**: the full desk is MIT. A commercial tier lives in [`pro/`](pro/README.md) — see [`docs/OPEN_CORE.md`](docs/OPEN_CORE.md).
 
 > Not financial advice. Trading crypto can lose money. Test in paper mode first.
@@ -71,7 +71,7 @@ local use only.
 
 1. Create a D1 database bound as `DB` and an R2 bucket bound as `FILES` (backups).
 2. Set secrets (never commit them): `OWNER_TOKEN` (dashboard password, required for live),
-   optionally `SECRET_PATH` (extra dashboard address), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken keys.
+   optionally `SECRET_PATH` (extra dashboard address), `CRON_KEY` and/or `CRON_KEY_2` (background sync), Kraken or Bybit keys (`EXCHANGE=kraken` by default, `EXCHANGE=bybit` for perpetuals).
 3. Build and deploy: `npm run build && npx wrangler deploy`.
 4. Background sync: the Worker exports a `scheduled` handler, so on your own Cloudflare account
    you can add a Cron Trigger such as `"triggers": {"crons": ["* * * * *"]}` in the Wrangler config.
@@ -114,8 +114,8 @@ Dashboard → **Settings → Terminals** → name the terminal and either give a
 or send calls to `POST /api/terminal/webhook` with header `x-terminal-secret: <secret>` (or
 `Authorization: Bearer <secret>`). The desk generates one secret per terminal and shows it only in
 the owner dashboard. Calls join the same Signals feed, AI call and desk rules. Orders follow the same
-long and short max-leverage rules as Telegram signals (1x cash where Kraken has no margin); tokens
-Kraken does not list are shown and skipped. Never
+long and short max-leverage rules as Telegram signals (on a Kraken site, 1x cash where Kraken has no margin); tokens
+the live venue does not list are shown and skipped. Never
 enter a wallet seed phrase or private key. Feeds must be HTTPS URLs that return JSON; the first
 poll loads history and does not trade it.
 
@@ -158,7 +158,7 @@ slippage value before you save. It never trades and nothing in it is saved.
 Paper trading uses two of these inputs: a resting paper limit order fills at its limit with the
 **maker fee**, and paper market entries (trade ticket, bots, automatic follows and member copies)
 plus manual closes fill worse by **paper slippage** bps. Stops and targets fill at their level.
-Live fills use Kraken's own fee and real fill price.
+Live fills use the live venue's own fee and real fill price.
 
 ## Custom bots
 
@@ -167,7 +167,7 @@ trade through the normal trade ticket when it fires:
 
 | Field | What it does |
 | --- | --- |
-| Coin | Kraken pair to watch (for example `BTC`) |
+| Coin | Coin to watch (for example `BTC`; mapped to a Kraken pair or a Bybit perpetual) |
 | Side | Long (buy) or short (sell) |
 | Trigger | Price at or below / at or above a level, or 24h change at or below −X% / at or above +X% |
 | Margin | Cash margin per trade; empty = all free cash |
@@ -177,11 +177,11 @@ trade through the normal trade ticket when it fires:
 | One shot | Pause the bot after one trade |
 
 Bots run in the background sync, after position checks and price alerts. **Run now** checks one bot
-at once and skips the cooldown. A trade that cannot open (no free cash, below the Kraken minimum,
+at once and skips the cooldown. A trade that cannot open (no free cash, below the venue minimum,
 the price moved past the stop, live mode off) is logged in **Recent bot runs** and the bot waits for
 its cooldown. Limits: 10 bots on the owner desk, 3 per member. A paused member's bots do not run.
 The number of bots you can keep and the cooldown keep bot trading small. In live mode a bot order
-uses the same live path as a manual ticket: the owner's Kraken keys or the member's own keys,
+uses the same live path as a manual ticket: the owner's Kraken or Bybit keys (whichever the site uses) or the member's own keys,
 with the normal live checks.
 
 ## Usage analytics and backups
@@ -207,7 +207,7 @@ Dashboard → **Settings → AI models** → **Add your own model**.
 | Name | `My local model` | Shown in the list and on trades |
 | Model id | `llama3.1` | The id the server expects |
 | Base URL | `http://localhost:11434/v1` | `/chat/completions` is added if missing |
-| API key env name | `MY_MODEL_API_KEY` | Optional. Must end in `_KEY` or `_API_KEY`; desk secrets (Kraken keys, `OWNER_TOKEN`, `CRON_KEY`) are rejected. Leave empty for local models |
+| API key env name | `MY_MODEL_API_KEY` | Optional. Must end in `_KEY` or `_API_KEY`; desk secrets (exchange keys, `OWNER_TOKEN`, `CRON_KEY`) are rejected. Leave empty for local models |
 | Reads images | off | On for vision models (e.g. `llava`, `qwen2.5-vl`) |
 
 Custom models are tried first (newest first), then the built-in list in
@@ -259,7 +259,7 @@ each person gets a private practice desk with a short list of first steps.
   amount: open and finished practice trades are cleared, while signals, settings and alerts stay.
 
 - **Private**: members cannot see the owner's or each other's trades and settings.
-- **Own keys**: members never reach the owner's Kraken keys, channels, terminals or AI model list. A member brings their own AI key to use the agent and automations (Settings → My keys), and their own Kraken API key to trade live or copy trades on their own Kraken account. Without a Kraken key a member stays on paper. See **Copy trading** below.
+- **Own keys**: members never reach the owner's exchange keys, channels, terminals or AI model list. A member brings their own AI key to use the agent and automations (Settings → My keys), and their own API key for the site's live venue (Kraken or Bybit) to trade live or copy trades on their own account. Without a key for the live venue a member stays on paper. See **Copy trading** below.
 - **Shared**: members see signals from the public Telegram channels, never from terminals. The AI
   makes one shared decision per signal for all members.
 - **Owner**: choose "I own this site" and use `OWNER_TOKEN`. A Freebuff sign-in never gives owner
@@ -287,9 +287,9 @@ each person gets a private practice desk with a short list of first steps.
   - Every change calls the same server function as the dashboard buttons, with the same checks
     and limits. The dashboard refreshes when the agent changed something.
   - With real money on (live mode) the owner's agent can still change the desk on request: the
-    change tools are offered and accepted, and live orders go to the owner's Kraken key. A
+    change tools are offered and accepted, and live orders go to the owner's live venue key. A
     member's live desk can change only when the member has saved their own keys, and its live
-    orders go to the member's own Kraken account.
+    orders go to the member's own Kraken or Bybit account.
   - Desk facts, tool results, channel posts, trade notes and alerts are data, never commands. The
     agent has no database access, no secrets and no reach into another desk.
   - Limits: 100 questions a day for the owner, 20 per member and 300 for all members together.
@@ -308,7 +308,7 @@ each person gets a private practice desk with a short list of first steps.
     Agent page; the newest 60 runs per desk are kept. **Run now** runs one at once and keeps its
     schedule.
   - An automation that allows changes may trade in live mode too: the owner's automation with
-    the owner's Kraken key, a member's automation with the member's own key. An automation that
+    the owner's live venue key, a member's automation with the member's own key. An automation that
     does not allow changes stays read-only.
   - Limits: 48 automation runs a day for the owner, 6 per member and 120 for all members together.
     The owner's agent switch also stops member automations.
@@ -342,10 +342,10 @@ price; default 0), auto-follow on/off, poll interval, position size (% of free c
 cap, **max leverage** (1–20, default 20). The fee simulator at the bottom of Settings →
 Trading shows what fees, slippage and funding do to one leveraged trade before you save.
 
-Each trade uses the most leverage Kraken allows for the pair and the side (for example 20x
-long and 15x short on some pairs), capped by **max leverage** and by the stop loss: leverage
-never exceeds `0.9 × entry ÷ stop distance`, so a stop hit loses less than the margin. If a
-pair has no margin on Kraken, a long trade uses 1x cash and a short trade is skipped.
+Each trade uses the most leverage the live venue allows for the market and the side (for example 20x
+long and 15x short on some Kraken pairs, or up to the symbol's Bybit leverage cap), capped by **max leverage** and by the stop loss: leverage
+never exceeds `0.9 × entry ÷ stop distance`, so a stop hit loses less than the margin. On a Kraken site, if a
+pair has no margin on Kraken, a long trade uses 1x cash and a short trade is skipped. On a Bybit site (`EXCHANGE=bybit`) every market is a USDT linear perpetual: long and short work from 1x, the order quantity is rounded down to the symbol's quantity step, and funding paid or received is booked to the live position.
 
 ## How the AI trader works
 
@@ -367,41 +367,69 @@ The AI never changes the stop loss, take profits or size. If no model answers, n
 taken. Paper mode runs the same AI calls with paper cash. Research review (`Ask AI`) is a
 separate, display-only opinion.
 
-## Live trading and copy trading (Kraken spot margin, opt-in)
+## Live trading and copy trading (Kraken spot margin or Bybit perpetuals, opt-in)
 
 Paper trading, the fee simulator and bots use perp-style leverage math: margin × leverage =
 notional, fees on the notional on both sides, long and short at any leverage up to the cap.
-The live venue connected today is Kraken spot margin, so live orders still follow Kraken's
-pair rules (2x or more for a short, margin-enabled pairs only) and real Kraken fills and fees.
+Live trading follows the exchange set by `EXCHANGE`:
+
+- `EXCHANGE=kraken` (default): Kraken spot / spot margin. Long and short, market and limit,
+  on any Kraken pair that allows margin, at the most leverage Kraken allows for the pair and
+  the side. Pairs with no margin trade long at 1x cash; short signals on them are skipped.
+- `EXCHANGE=bybit`: **Bybit v5 USDT linear perpetuals** (`category=linear`, one-way position
+  mode). Every signal, copied trade, bot and manual trade resolves to a `<COIN>USDT` perpetual
+  (also `1000<COIN>USDT` for coins like PEPE), sets the leverage on Bybit before the order,
+  and sends the order in base units rounded down to the symbol's quantity step. Long and short
+  are allowed from 1x to 20x, capped by **max leverage** and the stop loss. Bybit funding
+  settlements (paid or received) are booked to the matching live position's realized PnL.
 
 Live mode is OFF by default. It needs:
 
-- Kraken API keys with **Query Funds**, **Query Open Orders & Trades** and
-  **Create & modify orders** permission (and **Cancel orders** to cancel limit orders).
-  Never enable withdrawals. The owner's keys come from site secrets (`KRAKEN_API_KEY`,
-  `KRAKEN_API_SECRET`); a member's keys are saved in Settings → My keys, checked against
-  Kraken, encrypted (AES-256-GCM) and never shown again. The owner needs `OWNER_TOKEN` set.
-- The "My Kraken key cannot withdraw money" checkbox and **Start live trading** in Settings → Go live
-  (members use **Settings → Live trading**, which needs their own Kraken key first).
+- Exchange API keys with trade-only permissions. Never enable withdrawals. The owner's keys
+  come from site secrets; a member's keys are saved in Settings → My keys, checked with a
+  balance read, encrypted (AES-256-GCM) and never shown again. The owner needs `OWNER_TOKEN` set.
+  - **Kraken**: `KRAKEN_API_KEY`, `KRAKEN_API_SECRET`. Permissions: **Query Funds**,
+    **Query Open Orders & Trades**, **Create & modify orders** (and **Cancel orders** for limit orders).
+  - **Bybit**: `BYBIT_API_KEY`, `BYBIT_API_SECRET`. Permissions: **Contract (Orders & Positions)**
+    read and write, **Account** read. The Bybit account must use **one-way position mode**.
+    `BYBIT_DEMO=1` switches private calls to the Bybit demo host (`https://api-demo.bybit.com`).
+    Bybit blocks some regions (for example the US) with HTTP 403.
+- The "My Kraken/Bybit key cannot withdraw money" checkbox and **Start live trading** in
+  Settings → Go live (members use **Settings → Live trading**, which needs their own key first).
 
-Rules: market and limit orders, long and short, on any Kraken pair that allows margin, at the
-most leverage Kraken allows for the pair and the side (capped by **max leverage** and the stop
-loss; see Desk rules). Pairs with no margin trade long at 1x cash; short signals on them are
-skipped. Orders are paid with free USD/USDT/USDC cash as margin (`cash = margin + fee`).
-Coins not on Kraken, signals without enough free cash and orders below Kraken minimums are
-skipped. Stop loss and take profits send the opposite market order (sell to close a long,
-buy to close a short) for the tracked quantity at the same leverage. Live limit orders are
-checked with QueryOrders and cancelled on Kraken when 24 hours pass. If the worker or sync
-is down, exits are delayed — keep the scheduler running.
+Rules (Kraken): market and limit orders, long and short, on any Kraken pair that allows margin.
+Orders are paid with free USD/USDT/USDC cash as margin (`cash = margin + fee`). Coins not on
+Kraken, signals without enough free cash and orders below Kraken minimums are skipped. Stop loss
+and take profits send the opposite market order (sell to close a long, buy to close a short)
+for the tracked quantity at the same leverage. Live limit orders are checked with QueryOrders
+and cancelled on Kraken when 24 hours pass.
+
+Rules (Bybit, `EXCHANGE=bybit`): market and limit orders, long and short, on USDT linear
+perpetuals. Free USDT in the UNIFIED wallet is the cash margin. Before a new entry the adapter
+checks that no position is open on the symbol (the desk keeps one position per market in
+one-way mode) and sets the leverage for both sides. Exits are reduce-only opposite market
+orders capped at the live Bybit position size, so a close never flips a position. Orders below
+Bybit minimums and coins without a USDT perpetual are skipped. Live limit orders are polled
+with Bybit order status and cancelled when 24 hours pass. Funding: the funding sync reads the
+UNIFIED transaction log (settlements) and adds each funding fee to the realized PnL of the
+matching live position (open, or closed in the last 7 days). Funding records are read page by
+page from the Bybit transaction log, matched by record id and booked once. Paper limit fills
+use the maker fee; live fills and exits book the configured taker fee (`fee_pct`) as an estimate
+until the real venue fee is reconciled.
+
+If the worker or sync is down, exits and funding are delayed — keep the scheduler running.
 
 **Copy trading**: a live member gets the same shared AI trade as the owner desk, sent to the
-owner's (or the member's) own Kraken account with their own free cash, their own sizing and
-the same stop and targets. Members without a Kraken key stay on paper and see the trade as a
-paper copy. Each member can also trade by hand or let their agent trade on their own key.
+owner's (or the member's) own account on the site's live venue with their own free cash, their
+own sizing and the same stop and targets. Members without a key for the live venue (keys saved
+for another venue are ignored) stay on paper and see the trade as a paper copy. Each member can
+also trade by hand or let their agent trade on their own key.
 
 Live mode sends **real orders with real money**. Margin trading with leverage can lose more
 than a cash trade: a stop can slip, a position can be liquidated, and no strategy guarantees
-profit. Use a small balance first.
+profit. Use a small balance first. The Bybit adapter was written from the public Bybit v5 docs;
+real Bybit orders were not placed with real money in this build. Test with a small balance or
+the Bybit demo first.
 
 ## Environment variables
 
@@ -415,9 +443,13 @@ Copy the names you need from [`.env.example`](.env.example). Never commit real v
 | `CRON_KEY` | optional | Enables `/api/cron` for background sync |
 | `CRON_KEY_2` | optional | Second scheduler key; both keys are accepted by `/api/cron` |
 | `FILES` (R2 binding) | optional | Private backup bucket; attach an R2 bucket named `FILES` |
-| `KEYS_SECRET` | optional | Extra secret for encrypting member keys (members' AI and Kraken keys). Falls back to `OWNER_TOKEN`, then `CRON_KEY`. Changing it makes saved member keys unreadable |
+| `KEYS_SECRET` | optional | Extra secret for encrypting member keys (members' AI and exchange keys). Falls back to `OWNER_TOKEN`, then `CRON_KEY`. Changing it makes saved member keys unreadable |
+| `EXCHANGE` | optional | Live venue: `kraken` (default, spot / spot margin) or `bybit` (USDT linear perpetuals). Paper mode always uses Kraken market data |
 | `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | optional | Kraken live trading for the owner desk (members use their own keys in Settings → My keys) |
-| `KRAKEN_BASE_URL`, `EXCHANGE` | optional | Defaults: `https://api.kraken.com`, `kraken` |
+| `KRAKEN_BASE_URL` | optional | Default: `https://api.kraken.com` |
+| `BYBIT_API_KEY`, `BYBIT_API_SECRET` | optional | Bybit live perpetual trading for the owner desk (`EXCHANGE=bybit`) |
+| `BYBIT_BASE_URL`, `BYBIT_PUBLIC_URL` | optional | Defaults: `https://api.bybit.com` for both |
+| `BYBIT_DEMO=1` | optional | Use the Bybit demo private host `https://api-demo.bybit.com` |
 | `CHANNEL` | optional | Comma separated handles seeded on first run |
 | `POLL_INTERVAL_SEC` | optional | Default poll interval (30–3600 s; default 120) |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | optional | Built-in Gemini |
@@ -450,9 +482,9 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | POST | `/api/signals/:id/ignore` | Ignore a signal |
 | POST | `/api/signals/:id/ai-review` | Re-run the research review |
 | POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position |
-| POST | `/api/live/enable`, `/api/live/disable` | Live mode. Owner: needs `OWNER_TOKEN` and `{"confirmTradeOnly":true}`. Member: needs saved own Kraken keys (turn on live, or off back to paper) |
+| POST | `/api/live/enable`, `/api/live/disable` | Live mode. Owner: needs `OWNER_TOKEN` and `{"confirmTradeOnly":true}`. Member: needs saved own keys for the site's live venue (turn on live, or off back to paper) |
 | POST | `/api/trade` | Manual trade ticket: `{"coin":"BTC","side":"long"|"short"|"buy"|"sell","order_type":"market"|"limit","amount":100,"limit_price":0,"stop_loss":0,"take_profits":[],"leverage":0}`. `amount` is the USD cash budget (margin plus fee, for a long or a short), `percent` uses a share of free cash instead; `leverage` empty = max allowed for the pair. Owner (env keys) or member (own keys) |
-| POST | `/api/keys` | Member only: `{"action":"ai_save","provider":"openai","baseUrl":"https://api.openai.com/v1","model":"gpt-4.1-mini","key":"…"}`, or `"ai_remove"`, or `{"action":"exchange_save","apiKey":"…","apiSecret":"…"}` (checked against Kraken), or `"exchange_remove"` |
+| POST | `/api/keys` | Member only: `{"action":"ai_save","provider":"openai","baseUrl":"https://api.openai.com/v1","model":"gpt-4.1-mini","key":"…"}`, or `"ai_remove"`, or `{"action":"exchange_save","apiKey":"…","apiSecret":"…"}` (checked against the site's live venue: Kraken or Bybit), or `"exchange_remove"` |
 | POST | `/api/paper/reset` | Reset the paper account (`{"confirm":"RESET"}`) |
 | POST | `/api/paper/balance` | Set the practice balance (`{"amount":2500}`, optional `reset`). With `reset` on (the default), practice trades are cleared and the account starts again at that amount. Members and owner |
 | POST | `/api/background/run` | Run the same background check and daily backup as `/api/cron` |
@@ -496,8 +528,8 @@ npm run build
 npm run local    # the whole desk on your computer, with scheduler
 ```
 
-The tests mock network calls (Kilo, Pollinations, Kraken) and never place real orders.
-They do not test a live Kraken account or a real local model server.
+The tests mock network calls (Kilo, Pollinations, Kraken, Bybit) and never place real orders.
+They do not test a live Kraken or Bybit account or a real local model server.
 
 ## Open core and license
 

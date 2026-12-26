@@ -1,10 +1,10 @@
-// Cash helpers: the paper cash ledger and the free Kraken cash balance.
+// Cash helpers: the paper cash ledger and the free live exchange cash balance (Kraken or Bybit).
 
 import { round } from '../../lib/engine';
 import type { Settings } from '../../lib/types';
 import type { Env } from '../env';
 import { getJsonMeta, setMeta } from '../db';
-import { getExchange } from '../exchange/registry';
+import { exchangeVenue, getExchange, venueLabel } from '../exchange/registry';
 import type { CashBalances, QuoteCurrency } from '../exchange/types';
 
 /**
@@ -25,22 +25,28 @@ export async function paperCash(env: Env, settings: Settings): Promise<number> {
 
 export type CashRead = { ok: true; cash: CashBalances; at: string } | { ok: false; error: string };
 
-/** Free Kraken cash (USD, USDT, USDC), cached in D1 for a few seconds. */
-export async function loadKrakenCash(env: Env, maxAgeMs = 15_000): Promise<CashRead> {
+/** Free live cash (USD, USDT, USDC) from the configured venue, cached in D1 for a few seconds. */
+export async function loadLiveCash(env: Env, maxAgeMs = 15_000): Promise<CashRead> {
+  const venue = exchangeVenue(env) ?? ((env.EXCHANGE || 'kraken').trim().toLowerCase() || 'kraken');
+  const label = venueLabel(env);
+  const key = `${venue}_cash`;
   if (maxAgeMs > 0) {
-    const cached = await getJsonMeta<{ at: number; cash: CashBalances }>(env, 'kraken_cash');
+    const cached = await getJsonMeta<{ at: number; cash: CashBalances }>(env, key);
     if (cached && cached.cash && Number.isFinite(cached.at) && Date.now() - cached.at < maxAgeMs) {
       return { ok: true, cash: cached.cash, at: new Date(cached.at).toISOString() };
     }
   }
   const ex = getExchange(env);
-  if (!ex) return { ok: false, error: 'Kraken API keys are not set' };
+  if (!ex) return { ok: false, error: `${label} API keys are not set` };
   const res = await ex.getCash();
-  if (!res.ok || !res.data) return { ok: false, error: res.error || 'Kraken balance request failed' };
+  if (!res.ok || !res.data) return { ok: false, error: res.error || `${label} balance request failed` };
   const at = Date.now();
-  await setMeta(env, 'kraken_cash', JSON.stringify({ at, cash: res.data }));
+  await setMeta(env, key, JSON.stringify({ at, cash: res.data }));
   return { ok: true, cash: res.data, at: new Date(at).toISOString() };
 }
+
+/** Old name kept for callers and tests; loads the cash of the configured live venue. */
+export const loadKrakenCash = loadLiveCash;
 
 export function totalCash(c: CashBalances): number {
   return round(c.USD + c.USDT + c.USDC, 8);

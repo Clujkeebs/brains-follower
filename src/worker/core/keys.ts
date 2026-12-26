@@ -1,19 +1,21 @@
-// Bring-your-own keys: each person saves their own AI key and their own Kraken API key.
+// Bring-your-own keys: each person saves their own AI key and their own exchange API key
+// (Kraken on a Kraken site, Bybit on a Bybit site).
 //
 // Rules:
 //  - Secrets are encrypted with AES-256-GCM before they are stored in D1. The browser only ever
 //    gets a hint (the last 4 characters) and whether a key is set.
 //  - The encryption key is derived (HKDF-SHA256) from KEYS_SECRET, else OWNER_TOKEN, else CRON_KEY.
 //    Nothing is stored when the site has no secret at all.
-//  - A Kraken key is tested with a real balance read before it is saved. Keys must be trade-only:
+//  - A key is tested with a real balance read before it is saved. Keys must be trade-only:
 //    the desk never needs withdrawal permission and tells every person to keep it off.
-//  - Removing a Kraken key switches that person's desk back to paper at once.
+//  - Saved keys are tied to the venue that tested them. Keys from another venue are ignored
+//    (the desk stays on paper) until keys for the current venue are saved.
+//  - Removing a key switches that person's desk back to paper at once.
 
 import { normalizeBaseUrl, type AiModelConfig } from '../../config/models';
 import type { UserKeys } from '../../lib/types';
 import type { Env } from '../env';
-import { getExchange } from '../exchange/registry';
-import type { KrakenCreds } from '../exchange/kraken';
+import { exchangeVenue, getExchange, venueLabel, type ExchangeCreds } from '../exchange/registry';
 import { ActionError } from './common';
 
 /** AI providers a person can pick with one press. `custom` takes any OpenAI-compatible address. */
@@ -129,45 +131,61 @@ export async function getUserAiSpec(env: Env, userId: string): Promise<AiModelCo
 }
 
 // ---------------------------------------------------------------------------
-// Kraken key
+// Exchange key (Kraken or Bybit, whichever the site uses)
 // ---------------------------------------------------------------------------
 
-function cleanKrakenBody(body: Record<string, unknown>): KrakenCreds {
+/** Venue id saved with a key row. Unimplemented exchange names keep their raw name. */
+function keyVenue(env: Env): string {
+  return exchangeVenue(env) ?? ((env.EXCHANGE || 'kraken').trim().toLowerCase() || 'kraken');
+}
+
+function cleanExchangeBody(env: Env, body: Record<string, unknown>): ExchangeCreds {
+  const label = venueLabel(env);
   const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
   const secret = typeof body.apiSecret === 'string' ? body.apiSecret.trim() : '';
-  if (apiKey.length < 8 || apiKey.length > 200 || /\s/.test(apiKey)) throw new ActionError('Enter your Kraken API key');
-  if (secret.length < 16 || secret.length > 400 || /\s/.test(secret)) throw new ActionError('Enter your Kraken API secret');
+  if (apiKey.length < 8 || apiKey.length > 200 || /\s/.test(apiKey)) throw new ActionError(`Enter your ${label} API key`);
+  if (secret.length < 16 || secret.length > 400 || /\s/.test(secret)) throw new ActionError(`Enter your ${label} API secret`);
   return { apiKey, secret };
 }
 
-/** Check a Kraken key pair with a real balance read. Throws a readable error when Kraken refuses. */
-export async function verifyKrakenKeys(env: Env, creds: KrakenCreds): Promise<number | null> {
+/** Check an exchange key pair with a real balance read. Throws a readable error when the venue refuses. */
+export async function verifyExchangeKeys(env: Env, creds: ExchangeCreds): Promise<number | null> {
+  const label = venueLabel(env);
   const ex = getExchange(env, creds);
-  if (!ex) throw new ActionError('Kraken is not available on this site');
+  if (!ex) throw new ActionError(`${label} is not available on this site`);
   const cash = await ex.getCash();
   if (!cash.ok || !cash.data) {
-    throw new ActionError(`Kraken did not accept these keys: ${cash.error || 'balance request failed'}. Check that Query Funds is allowed on the key.`, 400);
+    const hint =
+      exchangeVenue(env) === 'bybit'
+        ? 'Check that the key has Contract (Orders & Positions) and Account read permission, and is not expired or IP-locked.'
+        : 'Check that Query Funds is allowed on the key.';
+    throw new ActionError(`${label} did not accept these keys: ${cash.error || 'balance request failed'}. ${hint}`, 400);
   }
   return Number(cash.data.USD) + Number(cash.data.USDT) + Number(cash.data.USDC);
 }
 
+/** Backwards-compatible name for the Kraken-only helper. */
+export const verifyKrakenKeys = verifyExchangeKeys;
+
 export async function saveUserExchangeKeys(env: Env, userId: string, body: Record<string, unknown>): Promise<UserKeys> {
-  const creds = cleanKrakenBody(body);
-  await verifyKrakenKeys(env, creds);
+  const creds = cleanExchangeBody(env, body);
+  await verifyExchangeKeys(env, creds);
   const keyEnc = await encryptSecret(env, creds.apiKey);
   const secretEnc = await encryptSecret(env, creds.secret);
   await env.DB.prepare(
-    `INSERT INTO user_exchange (user_id, api_key_enc, api_secret_enc, key_hint, updated_at) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET api_key_enc = excluded.api_key_enc, api_secret_enc = excluded.api_secret_enc, key_hint = excluded.key_hint, updated_at = excluded.updated_at`,
+    `INSERT INTO user_exchange (user_id, venue, api_key_enc, api_secret_enc, key_hint, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET venue = excluded.venue, api_key_enc = excluded.api_key_enc, api_secret_enc = excluded.api_secret_enc, key_hint = excluded.key_hint, updated_at = excluded.updated_at`,
   )
-    .bind(userId, keyEnc, secretEnc, hintOf(creds.apiKey), new Date().toISOString())
+    .bind(userId, keyVenue(env), keyEnc, secretEnc, hintOf(creds.apiKey), new Date().toISOString())
     .run();
   return userKeysStatus(env, userId);
 }
 
-export async function getUserExchangeCreds(env: Env, userId: string): Promise<KrakenCreds | null> {
-  const row = await env.DB.prepare(`SELECT api_key_enc, api_secret_enc FROM user_exchange WHERE user_id = ?`).bind(userId).first<{ api_key_enc: string; api_secret_enc: string }>();
+export async function getUserExchangeCreds(env: Env, userId: string): Promise<ExchangeCreds | null> {
+  const row = await env.DB.prepare(`SELECT api_key_enc, api_secret_enc, venue FROM user_exchange WHERE user_id = ?`).bind(userId).first<{ api_key_enc: string; api_secret_enc: string; venue?: string }>();
   if (!row) return null;
+  // Keys saved for another venue (for example old Kraken keys on a Bybit site) are ignored: paper only.
+  if (String(row.venue ?? 'kraken') !== keyVenue(env)) return null;
   try {
     return { apiKey: await decryptSecret(env, row.api_key_enc), secret: await decryptSecret(env, row.api_secret_enc) };
   } catch {
@@ -176,7 +194,7 @@ export async function getUserExchangeCreds(env: Env, userId: string): Promise<Kr
 }
 
 export async function hasUserExchange(env: Env, userId: string): Promise<boolean> {
-  const row = await env.DB.prepare(`SELECT user_id FROM user_exchange WHERE user_id = ?`).bind(userId).first();
+  const row = await env.DB.prepare(`SELECT user_id FROM user_exchange WHERE user_id = ? AND venue = ?`).bind(userId, keyVenue(env)).first();
   return row !== null;
 }
 
@@ -191,9 +209,10 @@ export async function removeUserExchangeKeys(env: Env, userId: string): Promise<
       /* unreadable settings: mapMember keeps the desk on paper anyway */
     }
   }
-  if (live) throw new ActionError('Switch your desk back to paper before you remove your Kraken key.');
+  const label = venueLabel(env);
+  if (live) throw new ActionError(`Switch your desk back to paper before you remove your ${label} key.`);
   const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM member_positions WHERE user_id = ? AND mode = 'live' AND status IN ('open', 'pending')`).bind(userId).first<{ n: number }>();
-  if (Number(open?.n ?? 0) > 0) throw new ActionError('You still have live positions or live limit orders. Close or cancel them before you remove your Kraken key.');
+  if (Number(open?.n ?? 0) > 0) throw new ActionError(`You still have live positions or live limit orders. Close or cancel them before you remove your ${label} key.`);
   await env.DB.prepare(`DELETE FROM user_exchange WHERE user_id = ?`).bind(userId).run();
   if (member) {
     try {
@@ -216,7 +235,7 @@ export async function removeUserExchangeKeys(env: Env, userId: string): Promise<
 export async function userKeysStatus(env: Env, userId: string): Promise<UserKeys> {
   const [ai, ex] = await Promise.all([
     env.DB.prepare(`SELECT base_url, model, key_hint FROM user_ai WHERE user_id = ?`).bind(userId).first<{ base_url: string; model: string; key_hint: string }>(),
-    env.DB.prepare(`SELECT key_hint FROM user_exchange WHERE user_id = ?`).bind(userId).first<{ key_hint: string }>(),
+    env.DB.prepare(`SELECT key_hint FROM user_exchange WHERE user_id = ? AND venue = ?`).bind(userId, keyVenue(env)).first<{ key_hint: string }>(),
   ]);
   return {
     ai: ai ? { configured: true, baseUrl: String(ai.base_url), model: String(ai.model), hint: String(ai.key_hint ?? '') } : null,

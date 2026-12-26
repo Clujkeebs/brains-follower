@@ -89,11 +89,19 @@ function PostText({ sig }: { sig: SignalRow }) {
 
 export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: SignalRow; state: AppState; busy: boolean; onAct: Act; onOpenTrades: () => void }) {
   const live = state.settings.mode === 'live';
+  const venue = state.exchange.name;
+  const perp = state.exchange.kind === 'perp';
   const { terminals } = state;
   const fromTerminal = sourceIsTerminal(sig.channel, terminals);
   const source = sourceName(sig.channel, terminals);
   const trade = sig.follow_status === 'followed' ? [...state.positions, ...state.trades].find((p) => p.signal_id === sig.id) : undefined;
-  const outcome = tradeOutcome(trade) ?? OUTCOME[sig.follow_status] ?? { label: sig.follow_status.replace(/_/g, ' '), tone: 'quiet' as Tone };
+  const venueOutcome =
+    sig.follow_status === 'skipped_no_price'
+      ? { label: `Not on ${venue}`, tone: 'warn' as Tone }
+      : sig.follow_status === 'live_failed'
+        ? { label: `${venue} order failed`, tone: 'down' as Tone }
+        : undefined;
+  const outcome = tradeOutcome(trade) ?? venueOutcome ?? OUTCOME[sig.follow_status] ?? { label: sig.follow_status.replace(/_/g, ' '), tone: 'quiet' as Tone };
   const raw = sig.post?.text ?? '';
   const isTrade = sig.kind === 'signal';
   const isUpdate = sig.kind === 'management';
@@ -107,12 +115,12 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
   const closeAll = /close\s*(fully|all)|100\s*%/i.test(raw) || (!pctMatch && !breakEven && /close/i.test(raw));
 
   const apply = (action: 'close_partial' | 'break_even' | 'close_all', percent?: number) => {
-    if (live && !window.confirm(`Apply this update to ${linked?.pair}? This can send a real Kraken order.`)) return;
+    if (live && !window.confirm(`Apply this update to ${linked?.pair}? This can send a real ${venue} order.`)) return;
     void onAct(`apply-${sig.id}`, `/api/signals/${sig.id}/apply`, { action, percent }, `Applied to ${linked?.pair}`);
   };
   const approve = () => {
     const short = sig.direction === 'short';
-    if (live && !window.confirm(`Send a real ${short ? 'short sell' : 'buy'} order for ${sig.pair ?? 'this signal'} on Kraken? It uses the most leverage Kraken allows for the coin, up to your cap.`)) return;
+    if (live && !window.confirm(`Send a real ${short ? 'short sell' : 'buy'} order for ${sig.pair ?? 'this signal'} on ${venue}? It uses the most leverage ${venue} allows for the coin, up to your cap.`)) return;
     void onAct(`follow-${sig.id}`, `/api/signals/${sig.id}/follow`, {}, `${sig.pair ?? 'Signal'} trade opened`);
   };
 
@@ -170,7 +178,7 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
   const override = call !== null && call.final !== 'execute' && sig.follow_status === 'followed';
   const decision = call?.recheck ?? call?.lock ?? null;
   // The server refuses a trade without a coin, stop or target. Long and short are both supported;
-  // shorts need Kraken spot margin on the pair and pay margin from free cash.
+  // live Kraken shorts need spot margin on the pair; live Bybit shorts are perpetuals from 1x.
   const complete = sig.pair !== null && sig.stop_loss !== null && sig.take_profits.length > 0 && (sig.entry_type !== null || sig.entry !== null);
   const canApprove = APPROVABLE.includes(sig.follow_status) && complete;
   // The facts row already says "Missing" for these.
@@ -198,7 +206,7 @@ export function SignalCard({ sig, state, busy, onAct, onOpenTrades }: { sig: Sig
             ['Targets', sig.take_profits.length > 0 ? sig.take_profits.map((t) => fmtPrice(t)).join(', ') : <span className="warn">Missing</span>],
           ]}
         />
-        {sig.direction === 'short' && <p className="meta">Short trades use Kraken spot margin. If the pair has no margin, the trade is skipped.</p>}
+        {sig.direction === 'short' && (perp ? <p className="meta">Short trades open a {venue} perpetual position.</p> : <p className="meta">Short trades use Kraken spot margin. If the pair has no margin, the trade is skipped.</p>)}
         {issues.length > 0 && (
           <ul className="issues">
             {issues.map((iss, i) => (

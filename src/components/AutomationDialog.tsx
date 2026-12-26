@@ -35,6 +35,7 @@ export function AutomationDialog({
   initial,
   presetKey,
   live,
+  exchangeName,
   busy,
   onSave,
   onClose,
@@ -42,6 +43,7 @@ export function AutomationDialog({
   initial: Automation | null;
   presetKey: string | null;
   live: boolean;
+  exchangeName: string;
   busy: boolean;
   onSave: (form: AutomationForm) => Promise<boolean>;
   onClose: () => void;
@@ -174,7 +176,7 @@ export function AutomationDialog({
             <b>Let this automation make changes</b>
             <small>
               {live
-                ? 'Real money is on: it can open or close trades, place limit orders and change settings, alerts and automations on its own. Those trades are real orders on your Kraken account. Leave it off for reports and checks.'
+                ? `Real money is on: it can open or close trades, place limit orders and change settings, alerts and automations on its own. Those trades are real orders on your ${exchangeName} account. Leave it off for reports and checks.`
                 : 'It can open or close trades, place limit orders, change settings, alerts and automations on its own, using practice money only. Keep it off for reports and checks.'}
             </small>
           </span>

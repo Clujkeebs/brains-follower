@@ -4,17 +4,20 @@ import { api, type ApiError } from '../lib/api';
 import { fmtUsd } from '../lib/format';
 import { Section } from './ui';
 
-const LIVE_OR_PAPER = (live: boolean, member: boolean) =>
-  live ? `Live: a real order on ${member ? 'your own Kraken account' : 'your Kraken account'}.` : 'Paper: simulated with practice money.';
+const LIVE_OR_PAPER = (live: boolean, member: boolean, venue: string) =>
+  live ? `Live: a real order on ${member ? `your own ${venue} account` : `your ${venue} account`}.` : 'Paper: simulated with practice money.';
 
 /**
  * Manual trade ticket: buy (long) or sell (short), market or limit, on paper or live.
- * The server picks the most leverage Kraken allows for the coin and the stop, up to the desk cap,
+ * The server picks the most leverage the live venue allows for the coin and the stop, up to the desk cap,
  * unless a lower whole number is given here. A stop loss is always required.
  */
 export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: boolean; refresh: () => Promise<void> }) {
   const live = state.settings.mode === 'live';
   const member = state.viewer.role === 'member';
+  const venue = state.exchange.name;
+  const perp = state.exchange.kind === 'perp';
+  const priceVenue = live ? venue : 'Kraken';
   const [coin, setCoin] = useState('BTC');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
   const [orderType, setOrderType] = useState<'market' | 'limit'>('market');
@@ -93,7 +96,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
                 Sell (short)
               </button>
             </div>
-            <small>{long ? 'Profit when the price rises.' : 'Profit when the price falls. Needs Kraken spot margin.'}</small>
+            <small>{long ? 'Profit when the price rises.' : perp ? (live ? `Profit when the price falls. Opens a ${venue} short perpetual.` : 'Profit when the price falls. Paper uses perp-style leverage and allows 1x shorts.') : 'Profit when the price falls. Needs Kraken spot margin.'}</small>
           </div>
           <div className="field">
             <span>Order type</span>
@@ -105,7 +108,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
                 Limit
               </button>
             </div>
-            <small>{orderType === 'market' ? 'Opens now at the current Kraken price.' : 'Waits for the price. Cancelled after 24 hours.'}</small>
+            <small>{orderType === 'market' ? `Opens now at the current ${priceVenue} price.` : 'Waits for the price. Cancelled after 24 hours.'}</small>
           </div>
           {orderType === 'limit' && (
             <label className="field">
@@ -132,11 +135,11 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
           <label className="field">
             <span>Leverage</span>
             <input className="input num" type="number" inputMode="numeric" min={1} max={cap} step={1} value={leverage} placeholder={`max (up to ${cap}x)`} onChange={(e) => setLeverage(e.target.value)} />
-            <small>Empty = the most Kraken allows for this coin and stop, up to {cap}x. 1 = cash only.</small>
+            <small>Empty = the most {live ? venue : 'the desk'} allows for this coin and stop, up to {cap}x.{perp ? ' 1 = no leverage (shorts still allowed).' : ' 1 = cash only.'}</small>
           </label>
         </div>
         <p className="meta">
-          {LIVE_OR_PAPER(live, member)} Free cash: {fmtUsd(free)}. Trades use the most leverage Kraken allows for the coin, up to {cap}x.
+          {LIVE_OR_PAPER(live, member, venue)} Free cash: {fmtUsd(free)}. Trades use the most leverage {live ? venue : 'the desk'} allows for the coin, up to {cap}x.
         </p>
         <button className="btn primary" type="submit" disabled={busy || working || !coin.trim() || !(Number(stopLoss) > 0)}>
           {working ? 'Placing…' : orderType === 'limit' ? `Place limit order: ${long ? 'long' : 'short'} ${coin.trim().toUpperCase() || 'coin'}` : `Open ${long ? 'long' : 'short'} trade: ${coin.trim().toUpperCase() || 'coin'}`}

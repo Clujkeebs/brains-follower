@@ -110,7 +110,7 @@ function TerminalSettings({ state, busy, onAct }: TabProps) {
   return (
     <>
       <p className="lede">
-        Take calls from a memecoin terminal or your own script, such as GMGN, Axiom, Photon or BullX.         The desk can only trade coins that Kraken lists. It shows the rest and skips them.
+        Take calls from a memecoin terminal or your own script, such as GMGN, Axiom, Photon or BullX. The desk can only trade coins that {state.settings.mode === 'live' ? state.exchange.name : 'Kraken'} lists. It shows the rest and skips them.
       </p>
       <div className="notice warn">
         <p>Never enter a wallet seed phrase or private key here. The desk does not need one.</p>
@@ -289,14 +289,16 @@ const providerFromUrl = (url: string | null | undefined): string => AI_PROVIDERS
 
 /** Owner: the keys come from the site secrets, not from a form. */
 function OwnerKeysPanel({ state }: { state: AppState }) {
+  const venue = state.exchange.name;
+  const envNames = state.exchange.ownerKeyEnv.join(' and ');
   return (
     <>
       <p className="lede">The owner desk takes its keys from the site secrets, not from this page. Members bring their own keys under Settings → My keys.</p>
       <ul className="rows">
         <li>
           <div>
-            <b>Kraken</b>
-            <span className="meta">Save KRAKEN_API_KEY and KRAKEN_API_SECRET in Freebuff under Sites, Secrets, then deploy again.</span>
+            <b>{venue}</b>
+            <span className="meta">Save {envNames} in Freebuff under Sites, Secrets, then deploy again.</span>
           </div>
           <Badge tone={state.exchange.configured ? 'up' : 'quiet'}>{state.exchange.configured ? 'Connected' : 'Not set'}</Badge>
         </li>
@@ -309,15 +311,20 @@ function OwnerKeysPanel({ state }: { state: AppState }) {
         </li>
       </ul>
       <div className="notice warn">
-        <p>The owner's keys are never used for a member's desk. Each member connects their own Kraken account and their own AI key.</p>
+        <p>The owner's keys are never used for a member's desk. Each member connects their own {venue} account and their own AI key.</p>
       </div>
     </>
   );
 }
 
-/** Member: bring your own AI key and your own Kraken API key. Secrets are encrypted and never sent back. */
+/** Member: bring your own AI key and your own exchange API key. Secrets are encrypted and never sent back. */
 function KeysSettings({ state, busy, onAct, go }: TabProps & { go: (to: string) => void }) {
   const { keys, exchange } = state;
+  const venue = exchange.name;
+  const perp = exchange.kind === 'perp';
+  const keyHelp = perp
+    ? `Create an API key in ${venue} with Contract (Orders & Positions) read and write, and Account read. Turn withdrawals and transfers OFF (do not enable Withdraw or Transfer). Set your ${venue} account to one-way position mode. Never enter a withdrawal key or a seed phrase. The desk checks the keys with a balance read before saving them. Removing the keys switches your desk back to paper at once; open live positions are not closed.`
+    : 'In Kraken create an API key with Query Funds, Query Open and Closed Orders, Create & modify orders and Cancel/Close Orders. Turn withdrawals OFF. Never enter a withdrawal key or a seed phrase. The desk checks the keys with a balance read before saving them. Removing the keys switches your desk back to paper at once; open live positions are not closed.';
   const saved = keys.ai;
   const [provider, setProvider] = useState(saved ? providerFromUrl(saved.baseUrl) : 'openai');
   const [baseUrl, setBaseUrl] = useState(saved?.baseUrl ?? AI_PROVIDERS[0].baseUrl);
@@ -336,9 +343,9 @@ function KeysSettings({ state, busy, onAct, go }: TabProps & { go: (to: string) 
     e.preventDefault();
     if (await onAct('save-ai-key', '/api/keys', { action: 'ai_save', provider, baseUrl: baseUrl.trim(), model: model.trim(), key: aiKey.trim() }, 'AI key saved')) setAiKey('');
   };
-  const saveKraken = async (e: FormEvent) => {
+  const saveExchange = async (e: FormEvent) => {
     e.preventDefault();
-    if (await onAct('save-kraken-keys', '/api/keys', { action: 'exchange_save', apiKey: apiKey.trim(), apiSecret: apiSecret.trim() }, 'Kraken keys checked and saved')) {
+    if (await onAct('save-exchange-keys', '/api/keys', { action: 'exchange_save', apiKey: apiKey.trim(), apiSecret: apiSecret.trim() }, `${venue} keys checked and saved`)) {
       setApiKey('');
       setApiSecret('');
     }
@@ -406,11 +413,11 @@ function KeysSettings({ state, busy, onAct, go }: TabProps & { go: (to: string) 
         </form>
       </Section>
 
-      <Section title="Kraken account">
+      <Section title={`${venue} account`}>
         {keys.exchange ? (
           <div className="notice">
             <p>
-              <b>Your Kraken account is connected.</b> Key {keys.exchange.hint}.
+              <b>Your {venue} account is connected.</b> Key {keys.exchange.hint}.
               {exchange.cash ? ` ${fmtUsd(exchange.cash.total)} free to trade.` : exchange.cashError ? ` Balance read failed: ${exchange.cashError}` : ''}
             </p>
             <button
@@ -418,35 +425,35 @@ function KeysSettings({ state, busy, onAct, go }: TabProps & { go: (to: string) 
               type="button"
               disabled={busy}
               onClick={() => {
-                if (window.confirm('Remove your Kraken keys? Your desk goes back to paper at once. Open live positions are not closed.')) {
-                  void onAct('remove-kraken-keys', '/api/keys', { action: 'exchange_remove' }, 'Kraken keys removed. Your desk is on paper.');
+                if (window.confirm(`Remove your ${venue} keys? Your desk goes back to paper at once. Open live positions are not closed.`)) {
+                  void onAct('remove-exchange-keys', '/api/keys', { action: 'exchange_remove' }, `${venue} keys removed. Your desk is on paper.`);
                 }
               }}
             >
-              Remove Kraken keys
+              Remove {venue} keys
             </button>
           </div>
         ) : (
           <div className="notice warn">
             <p>
-              <b>No Kraken account yet.</b> Live trading and copy trades use only your own Kraken API key and your own cash. Paper mode works without keys.
+              <b>No {venue} account yet.</b> Live trading and copy trades use only your own {venue} API key and your own cash. Paper mode works without keys.
             </p>
           </div>
         )}
         <div className="notice warn">
           <p>
-            <b>Use a trade-only key.</b> In Kraken create an API key with Query Funds, Query Open and Closed Orders, Create &amp; modify orders and Cancel/Close Orders. Turn withdrawals OFF. Never enter a withdrawal key or a seed phrase. The desk checks the keys with a balance read before saving them. Removing the keys switches your desk back to paper at once; open live positions are not closed.
+            <b>Use a trade-only key.</b> {keyHelp}
           </p>
         </div>
-        <form className="form" onSubmit={saveKraken}>
+        <form className="form" onSubmit={saveExchange}>
           <div className="grid">
             <label className="field">
               <span>API key</span>
-              <input className="input" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Your Kraken API key" autoComplete="off" spellCheck={false} />
+              <input className="input" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={`Your ${venue} API key`} autoComplete="off" spellCheck={false} />
             </label>
             <label className="field">
               <span>API secret</span>
-              <input className="input" type="password" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder="Your Kraken API secret" autoComplete="new-password" spellCheck={false} />
+              <input className="input" type="password" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder={`Your ${venue} API secret`} autoComplete="new-password" spellCheck={false} />
               <small>Stored encrypted. It is never sent back to the browser.</small>
             </label>
           </div>
@@ -471,22 +478,23 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
   const { exchange, stats, settings, keys } = state;
   const member = state.viewer.role === 'member';
   const live = settings.mode === 'live';
+  const venue = exchange.name;
+  const perp = exchange.kind === 'perp';
+  const envNames = exchange.ownerKeyEnv.join(' and ');
+  const ownerSteps = perp
+    ? `Create an API key in ${venue} with Contract (Orders & Positions) read and write, and Account read. Turn withdrawals and transfers OFF (do not enable Withdraw or Transfer). Set your ${venue} account to one-way position mode. Save the key and secret in Freebuff under Sites, Secrets as ${envNames}, then deploy again.`
+    : `Make a Kraken API key that can query funds and create orders, but not withdraw. Save it in Freebuff under Sites, Secrets as ${envNames}, then deploy again.`;
+  const memberSteps = `Add your own ${venue} API key and secret in Settings → My keys. Make it trade-only: it can query funds and create orders, but not withdraw.`;
   const bg = bgStatus(state.sync.background, now);
   const allIn = matchPreset(toDraft(settings)) === 'All in';
   const steps: Array<{ ok: boolean; title: string; text: string; to?: [string, string] }> = [
     {
       ok: exchange.configured,
-      title: member ? 'Connect your Kraken account' : 'Connect Kraken',
-      text: exchange.configured
-        ? member
-          ? 'Your own Kraken API key is saved.'
-          : 'Your API key is saved.'
-        : member
-          ? 'Add your own Kraken API key and secret in Settings → My keys. Make it trade-only: it can query funds and create orders, but not withdraw.'
-          : 'Make a Kraken API key that can query funds and create orders, but not withdraw. Save it in Freebuff under Sites, Secrets as KRAKEN_API_KEY and KRAKEN_API_SECRET, then deploy again.',
+      title: member ? `Connect your ${venue} account` : `Connect ${venue}`,
+      text: exchange.configured ? (member ? `Your own ${venue} API key is saved.` : 'Your API key is saved.') : member ? memberSteps : ownerSteps,
       to: member && !exchange.configured ? ['Add your keys', 'settings/keys'] : undefined,
     },
-    { ok: exchange.cash !== null, title: 'See your balance', text: exchange.cash ? `${fmtUsd(exchange.cash.total)} is free to trade.` : exchange.cashError || 'Your cash shows here once Kraken is connected.' },
+    { ok: exchange.cash !== null, title: 'See your balance', text: exchange.cash ? `${fmtUsd(exchange.cash.total)} is free to trade.` : exchange.cashError || `Your cash shows here once ${venue} is connected.` },
     {
       ok: state.ai.ready,
       title: 'AI is answering',
@@ -507,7 +515,7 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
       <p className="lede">
         {live
           ? member
-            ? 'Your desk is trading with real money on your own Kraken account.'
+            ? `Your desk is trading with real money on your own ${venue} account.`
             : 'The desk is trading with real money.'
           : member
             ? 'Your desk is on paper. Add your own keys and work through this list before you use real money.'
@@ -516,7 +524,7 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
       {member && !keys.exchange && (
         <div className="notice warn">
           <p>
-            <b>Bring your own Kraken account.</b> Live trading and copy trades use only your own Kraken API key and your own cash. The owner's account and keys are never used for your desk.
+            <b>Bring your own {venue} account.</b> Live trading and copy trades use only your own {venue} API key and your own cash. The owner's account and keys are never used for your desk.
           </p>
           <button className="btn" type="button" onClick={() => go('settings/keys')}>
             Open My keys
@@ -541,7 +549,7 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
       </ol>
       <div className="notice warn">
         <p>
-          <b>Know the risks.</b> {state.liveLog.length === 0 ? 'This desk has not placed a real Kraken order yet. ' : ''}Every trade uses the most leverage Kraken allows for the coin, up to your {settings.max_leverage}x cap. Higher leverage raises risk and can lose the margin quickly. The desk closes a trade at the stop only when a check runs, so a late check can lose more than planned. Only use money you can afford to lose.
+          <b>Know the risks.</b> {state.liveLog.length === 0 ? `This desk has not placed a real ${venue} order yet. ` : ''}Every trade uses the most leverage {venue} allows for the coin, up to your {settings.max_leverage}x cap. Higher leverage raises risk and can lose the margin quickly. The desk closes a trade at the stop only when a check runs, so a late check can lose more than planned. Only use money you can afford to lose.
         </p>
       </div>
       {live ? (
@@ -549,13 +557,13 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
           <button className="btn danger" disabled={busy} onClick={() => onAct('disableLive', '/api/live/disable', {}, 'Back on paper. No new real orders.')}>
             Switch to paper
           </button>
-          <p className="meta">Switching to paper does not close open positions on Kraken. Live positions stay open until a stop, a target or you close them.</p>
+          <p className="meta">Switching to paper does not close open positions on {venue}. Live positions stay open until a stop, a target or you close them.</p>
         </>
       ) : (
         <>
           <label className="check">
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-            <span>My Kraken key cannot withdraw money</span>
+            <span>My {venue} key cannot withdraw money</span>
           </label>
           <button
             className="btn danger"
@@ -563,7 +571,7 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
             onClick={async () => {
               if (
                 !window.confirm(
-                  `Trade with real money? New signals the AI approves will each open with ${settings.position_size_pct}% of your free Kraken cash (${member ? 'your own Kraken account' : 'this Kraken account'}), at up to ${settings.max_leverage}x leverage, without asking you.`,
+                  `Trade with real money? New signals the AI approves will each open with ${settings.position_size_pct}% of your free ${venue} cash (${member ? `your own ${venue} account` : `this ${venue} account`}), at up to ${settings.max_leverage}x leverage, without asking you.`,
                 )
               )
                 return;
@@ -574,13 +582,13 @@ function LiveSettings({ state, now, busy, onAct, go }: TabProps & { go: (to: str
           </button>
           {!canEnable && (
             <p className="meta">
-              {member ? 'Add your own Kraken keys in Settings → My keys first.' : exchange.configured ? 'Set the OWNER_TOKEN password secret first.' : 'Connect Kraken first.'}
+              {member ? `Add your own ${venue} keys in Settings → My keys first.` : exchange.configured ? 'Set the OWNER_TOKEN password secret first.' : `Connect ${venue} first.`}
             </p>
           )}
         </>
       )}
       {state.liveLog.length > 0 && (
-        <Section title="Kraken activity">
+        <Section title={`${venue} activity`}>
           <ul className="log">
             {state.liveLog.map((l) => (
               <li key={l.id}>

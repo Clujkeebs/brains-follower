@@ -1,31 +1,35 @@
 // Manual trades and limit orders, for the owner and for every member (paper and live).
 //
 // One ticket for everything the desk can do by hand:
-//   - buy / long or sell / short, on a Kraken spot pair that allows margin
-//   - market orders (fill at the current Kraken price) and limit orders (rest until the price
+//   - buy / long or sell / short, on the site's live venue: Kraken spot pairs with optional spot
+//     margin (EXCHANGE=kraken, default) or Bybit USDT linear perpetuals (EXCHANGE=bybit: every
+//     listed coin is long or short from 1x to 20x)
+//   - market orders (fill at the current market price) and limit orders (rest until the price
 //     reaches the limit, or 24 hours pass)
-//   - the most leverage Kraken allows for the pair, up to Settings → Trading → max leverage
+//   - the most leverage the venue allows for the pair, up to Settings → Trading → max leverage
 //     (the default), or a lower whole number if the person asks for one
 //   - the stop loss and the take profits from the person (no targets = one target at 2x risk)
 //
-// Paper orders never touch an exchange. Live orders go to the person's own Kraken account: the
-// owner's env keys for the owner desk, the member's own encrypted keys for a member desk.
-// Paper limit orders fill when the Kraken price reaches the limit. Live limit orders are polled
-// with QueryOrders. A limit order that is not filled in 24 hours is cancelled (Kraken too).
+// Paper orders never touch an exchange and always use Kraken public prices (perp-style engine).
+// Live orders go to the person's own account on the configured venue: the owner's env keys for
+// the owner desk, the member's own encrypted keys for a member desk. Paper limit orders fill when
+// the Kraken price reaches the limit. Live limit orders are polled with the venue order status
+// call. A limit order that is not filled in 24 hours is cancelled on the venue too.
 
 import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import { worseFill } from '../../lib/fees';
 import type { Direction, Mode, PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, loadSettings, mapPosition, safeJson } from '../db';
-import { getExchange } from '../exchange/registry';
+import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
+import { floorToStep } from '../exchange/bybit';
 import type { ExchangeAdapter } from '../exchange/types';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { OWNER_ID } from './alerts';
-import { loadKrakenCash, paperCash, pickCash, type CashRead } from './cash';
+import { loadLiveCash, paperCash, pickCash, type CashRead } from './cash';
 import { ActionError, PENDING_TTL_MS } from './common';
 import { hasUserExchange } from './keys';
-import { executeLiveEntry, loadMemberKrakenCash, memberExchange, rejectLivePosition } from './live';
+import { executeLiveEntry, loadMemberLiveCash, memberExchange, rejectLivePosition } from './live';
 import { mapMember } from './people';
 import type { LogEntry } from './positions';
 import { notifyTools } from './tools';
@@ -86,11 +90,15 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   const settings: Settings = owner ? await loadSettings(env) : (member as NonNullable<typeof member>).settings;
   const mode: Mode = settings.mode;
   const live = mode === 'live';
+  const perpVenue = isPerpVenue(env);
+  const perpLive = live && perpVenue;
+  const label = venueLabel(env);
+  const marketLabel = live ? label : 'Kraken';
   if (live) {
     if (owner && (!settings.live_confirmed_trade_only || !settings.live_enabled_at)) throw new ActionError('Live mode is not ready. Turn it on in Settings → Live trading first.');
     if (!owner) {
       const exCheck = await memberExchange(env, userId);
-      if (!exCheck) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
+      if (!exCheck) throw new ActionError(`Add your own ${label} API key and secret in Settings → My keys first.`);
       if (!settings.live_confirmed_trade_only || !settings.live_enabled_at) throw new ActionError('Turn on live trading in Settings → Live trading first.');
     }
   }
@@ -115,28 +123,30 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   if (live) {
     if (owner) {
       ex = getExchange(env);
-      if (!ex) throw new ActionError('Live mode is on but Kraken API keys are missing');
-      cashRead = await loadKrakenCash(env, 0);
+      if (!ex) throw new ActionError(`Live mode is on but ${label} API keys are missing`);
+      cashRead = await loadLiveCash(env, 0);
     } else {
       ex = await memberExchange(env, userId);
-      if (!ex) throw new ActionError('Add your own Kraken API key and secret in Settings → My keys first.');
-      cashRead = await loadMemberKrakenCash(env, userId, 0);
+      if (!ex) throw new ActionError(`Add your own ${label} API key and secret in Settings → My keys first.`);
+      cashRead = await loadMemberLiveCash(env, userId, 0);
     }
-    if (!cashRead.ok) throw new ActionError(`Kraken balance could not be read: ${cashRead.error}. No order was sent.`, 502);
+    if (!cashRead.ok) throw new ActionError(`${label} balance could not be read: ${cashRead.error}. No order was sent.`, 502);
     const picked = pickCash(cashRead.cash);
-    if (!picked) throw new ActionError('No USD, USDT or USDC cash in the Kraken account.');
+    if (!picked) throw new ActionError(`No USD, USDT or USDC cash in the ${label} account.`);
     freeCash = picked.amount;
   } else {
     freeCash = owner ? await paperCash(env, settings) : await memberFreePaperCash(env, userId, settings);
   }
-  if (!(freeCash > 0)) throw new ActionError(live ? 'No free cash in the Kraken account.' : 'No free practice cash.');
+  if (!(freeCash > 0)) throw new ActionError(live ? `No free cash in the ${label} account.` : 'No free practice cash.');
 
   const ctx = makePriceContext(env);
   const quote = live && cashRead && cashRead.ok ? pickCash(cashRead.cash)?.quote : undefined;
-  const ref = await ctx.resolve(coinRaw, quote);
-  if (!ref) throw new ActionError(`No Kraken market found for ${coinRaw}.`);
+  // Live on a perpetual venue uses that venue's market, price and leverage rules. Paper and Kraken
+  // live use Kraken public market data.
+  const ref = perpLive ? await ctx.resolvePerp(coinRaw) : await ctx.resolve(coinRaw, quote);
+  if (!ref) throw new ActionError(`No ${marketLabel} market found for ${coinRaw}.`);
   const marketPrice = await ctx.price(ref);
-  if (marketPrice === null || !(marketPrice > 0)) throw new ActionError(`Kraken price unavailable for ${ref.symbol} right now.`);
+  if (marketPrice === null || !(marketPrice > 0)) throw new ActionError(`${marketLabel} price unavailable for ${ref.symbol} right now.`);
 
   // Paper market orders fill a little worse than the shown Kraken price when slippage is set.
   const paperSlip = !live && orderType === 'market' ? Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0)) : 0;
@@ -148,10 +158,11 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
 
   // Leverage: default = the most the pair allows for this side, capped by Settings and by the stop
   // distance. A lower whole number is allowed. Paper mode is a perp-style engine: leverage and
-  // shorts work on every paper coin. Live mode keeps the venue's Kraken spot-margin rules.
+  // shorts work on every paper coin. A live perpetual venue (Bybit) is perp-style too: 1-20x long
+  // and short on every listed market. Kraken live keeps its spot-margin rules.
   const venueMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
   const pairMax = live ? venueMax : Math.max(2, venueMax);
-  if (live && direction === 'short' && pairMax < 2) throw new ActionError(`Kraken spot margin is not available for ${ref.pair} on the short side. Short trades need a margin-enabled pair.`);
+  if (live && !perpVenue && direction === 'short' && pairMax < 2) throw new ActionError(`Kraken spot margin is not available for ${ref.pair} on the short side. Short trades need a margin-enabled pair.`);
   const levCap = maxLeverageForStop(pairMax, settings.max_leverage, entryRef, stopLoss);
   let leverage = levCap;
   if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
@@ -159,7 +170,7 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
     if (!Number.isFinite(wanted) || !Number.isInteger(wanted) || wanted < 1 || wanted > levCap) {
       throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the pair maximum for ${ref.pair} and the stop distance)`);
     }
-    if (live && direction === 'short' && wanted < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
+    if (live && !perpVenue && direction === 'short' && wanted < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
     leverage = wanted;
   }
 
@@ -185,10 +196,10 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   if (body.amount !== undefined && body.amount !== null && body.amount !== '') {
     const a = Number(body.amount);
     if (!Number.isFinite(a) || a <= 0) throw new ActionError('Enter an amount above zero');
-    if (a > freeCash + 1e-9) throw new ActionError(`That is more than your free ${live ? 'Kraken' : 'practice'} cash (${round(freeCash, 2)} USD)`);
+    if (a > freeCash + 1e-9) throw new ActionError(`That is more than your free ${live ? label : 'practice'} cash (${round(freeCash, 2)} USD)`);
     budget = a;
   }
-  const size = sizePosition({
+  let size = sizePosition({
     cash: budget,
     entryPrice: entryRef,
     stopLoss,
@@ -199,14 +210,34 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
     leverage,
   });
   if (!size.ok) throw new ActionError(size.reason || 'The trade size could not be worked out');
+  // Live perpetuals trade in whole lot steps: round the quantity down to the venue step and
+  // recompute notional, margin and fee from the quantity that will really be sent.
+  if (perpLive && ref.qtyStep) {
+    const stepQty = floorToStep(size.qty, ref.qtyStep);
+    if (!(stepQty > 0)) throw new ActionError(`Order is below the ${marketLabel} minimum for ${ref.symbol}`);
+    const notional = round(stepQty * entryRef, 8);
+    size = {
+      ...size,
+      qty: stepQty,
+      notional,
+      margin: round(notional / leverage, 8),
+      riskAmount: round(stepQty * Math.abs(entryRef - stopLoss), 8),
+      entryFee: feeFor(notional, settings.fee_pct),
+    };
+  }
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) {
-    throw new ActionError(`Order ${round(size.notional, 2)} ${ref.quote} is below the Kraken minimum for ${ref.symbol} (${ref.costmin} ${ref.quote} or ${ref.ordermin} ${ref.base})`);
+    throw new ActionError(`Order ${round(size.notional, 2)} ${ref.quote} is below the ${marketLabel} minimum for ${ref.symbol} (${ref.costmin} ${ref.quote} or ${ref.ordermin} ${ref.base})`);
   }
 
   const allocations = allocateTakeProfits(tpPrices.length, settings.tp_weights);
   const tps: TakeProfit[] = tpPrices.map((price, i) => ({ price, allocation: allocations[i], hitAt: null, hitPrice: null }));
   const now = new Date().toISOString();
-  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? ' (Kraken spot margin)' : ''}` : '1x cash';
+  const levText =
+    leverage > 1
+      ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? (perpVenue ? ` (${label} perpetual)` : ' (Kraken spot margin)') : ''}`
+      : perpLive
+        ? `1x ${direction === 'short' ? 'short' : 'long'} (${label} perpetual)`
+        : '1x cash';
   const sideWord = direction === 'long' ? 'Buy' : 'Short';
   const slipNote = paperSlip > 0 ? ` Paper fill includes ${paperSlip} bps slippage.` : '';
 
@@ -231,9 +262,11 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
       base: ref.base,
       lotDecimals: ref.lotDecimals,
       pairDecimals: ref.pairDecimals,
+      qtyStep: ref.qtyStep,
+      priceTick: ref.priceTick,
       timeInForce: 'GTC',
     });
-    if (!r.ok) throw new ActionError(`Kraken rejected the limit order: ${r.error || 'unknown error'}`, 502);
+    if (!r.ok) throw new ActionError(`${label} rejected the limit order: ${r.error || 'unknown error'}`, 502);
     exchangeOrderId = r.data?.orderId || null;
   }
 
@@ -267,7 +300,7 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
       qty: size.qty,
       pnl: realized,
       message: pending
-        ? `${noteBase} Limit order placed${exchangeOrderId ? ` on Kraken (#${exchangeOrderId})` : ''}. It fills when the price reaches ${entryRef} and is cancelled after 24 hours.`
+        ? `${noteBase} Limit order placed${exchangeOrderId ? ` on ${live ? label : 'Kraken'} (#${exchangeOrderId})` : ''}. It fills when the price reaches ${entryRef} and is cancelled after 24 hours.`
         : `${noteBase} Filled at market ${entryRef}.`,
     });
   } else {
@@ -306,7 +339,7 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
       // Only a clear Kraken refusal means no order exists. A network or HTTP error leaves the state unknown.
       const reason = sent.rejected
         ? `Manual order rejected: ${sent.error}`
-        : `Manual order failed: ${sent.error}. Kraken did not clearly reject it (network or HTTP error), so the order state is unknown. Check Kraken open orders and trades before trading ${ref.pair} again.`;
+        : `Manual order failed: ${sent.error}. ${label} did not clearly reject it (network or HTTP error), so the order state is unknown. Check ${label} open orders and trades before trading ${ref.pair} again.`;
       await rejectLivePosition(env, pos, reason, userId);
     } else {
       await env.DB.prepare(owner ? `UPDATE positions SET note = ? WHERE id = ?` : `UPDATE member_positions SET note = ? WHERE id = ? AND user_id = ?`)
@@ -317,8 +350,8 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   if (liveFailure) {
     throw new ActionError(
       liveFailure.rejected
-        ? `Kraken rejected the order: ${liveFailure.error}`
-        : `Kraken did not confirm the order: ${liveFailure.error}. The order state is unknown. Check Kraken open orders and trades before you try again.`,
+        ? `${label} rejected the order: ${liveFailure.error}`
+        : `${label} did not confirm the order: ${liveFailure.error}. The order state is unknown. Check ${label} open orders and trades before you try again.`,
       502,
     );
   }
@@ -351,22 +384,25 @@ async function fillPending(env: Env, pos: PositionRow, fillPrice: number, nowIso
   const fee = feeFor(notional, feePct);
   const realized = round(-fee, 8);
   const risk = round(qty * Math.abs(fillPrice - pos.stop_loss), 8);
-  const partialText = partial ? ` Kraken filled part of the order (${executedQty} of ${pos.qty}); the rest was cancelled.` : '';
-  const note = `Limit order filled at ${fillPrice}. ${round(notional, 2)} notional, ${lev > 1 ? `${lev}x leverage` : 'cash, 1x'}.${partialText}`;
+  const venueName = pos.price_source === 'bybit' ? 'Bybit' : 'Kraken';
+  const perpFill = pos.price_source === 'bybit';
+  const levText = lev > 1 || perpFill ? `${lev}x leverage` : 'cash, 1x';
+  const partialText = partial ? ` ${venueName} filled part of the order (${executedQty} of ${pos.qty}); the rest was cancelled.` : '';
+  const note = `Limit order filled at ${fillPrice}. ${round(notional, 2)} notional, ${levText}.${partialText}`;
   if (owner) {
     await env.DB.prepare(
       `UPDATE positions SET status = 'open', entry_price = ?, planned_entry = NULL, qty = ?, initial_qty = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, filled_at = ?, last_checked_at = ?, note = ?, updated_at = ? WHERE id = ?`,
     )
       .bind(fillPrice, qty, qty, notional, margin, risk, realized, fee, fillPrice, nowIso, nowIso, note, nowIso, pos.id)
       .run();
-    await addEvent(env, pos.id, 'filled', { ts: nowIso, price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${lev > 1 ? `${lev}x leverage` : 'cash, 1x'}.${partialText}` });
+    await addEvent(env, pos.id, 'filled', { ts: nowIso, price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${levText}.${partialText}` });
   } else {
     await env.DB.prepare(
       `UPDATE member_positions SET status = 'open', entry_price = ?, planned_entry = NULL, qty = ?, initial_qty = ?, notional = ?, margin = ?, risk_amount = ?, realized_pnl = ?, fees = ?, current_price = ?, filled_at = ?, last_checked_at = ?, note = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
     )
       .bind(fillPrice, qty, qty, notional, margin, risk, realized, fee, fillPrice, nowIso, nowIso, note, nowIso, pos.id, userId)
       .run();
-    await appendLog(env, userId, pos.id, { ts: nowIso, type: 'filled', price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${lev > 1 ? `${lev}x leverage` : 'cash, 1x'}.${partialText}` });
+    await appendLog(env, userId, pos.id, { ts: nowIso, type: 'filled', price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${levText}.${partialText}` });
   }
   if (owner) {
     await notifyTools(
@@ -413,7 +449,7 @@ export async function checkManualPending(env: Env, pos: PositionRow, ref: Market
   if (live && pos.exchange_order_id) {
     if (!ex) return; // keys missing right now: try again on the next check
     if (ex.getOrder) {
-      const st = await ex.getOrder(pos.exchange_order_id);
+      const st = await ex.getOrder(pos.exchange_order_id, pos.symbol ?? undefined);
       const order = st.ok ? st.data : null;
       if (order) {
         const done = order.status === 'closed' || order.status === 'canceled' || order.status === 'expired';
@@ -423,7 +459,8 @@ export async function checkManualPending(env: Env, pos: PositionRow, ref: Market
           return;
         }
         if (done) {
-          await markPendingCancelled(env, pos, userId, 'cancelled_exchange', `Kraken closed the limit order without a fill${pos.exchange_order_id ? ` (#${pos.exchange_order_id})` : ''}.`, nowIso);
+          const venueName = pos.price_source === 'bybit' ? 'Bybit' : 'Kraken';
+          await markPendingCancelled(env, pos, userId, 'cancelled_exchange', `${venueName} closed the limit order without a fill${pos.exchange_order_id ? ` (#${pos.exchange_order_id})` : ''}.`, nowIso);
           return;
         }
       }
@@ -444,8 +481,8 @@ export async function checkManualPending(env: Env, pos: PositionRow, ref: Market
   if (Number.isFinite(created) && now - created > LIMIT_TTL_MS) {
     if (live && ex && pos.exchange_order_id) {
       if (ex.cancelOrder) {
-        const c = await ex.cancelOrder(pos.exchange_order_id);
-        if (!c.ok) return; // Kraken did not confirm the cancel: keep it pending and retry next check
+        const c = await ex.cancelOrder(pos.exchange_order_id, pos.symbol ?? undefined);
+        if (!c.ok) return; // the venue did not confirm the cancel: keep it pending and retry next check
       }
     }
     await markPendingCancelled(env, pos, userId, 'expired', 'Limit order was not filled within 24 hours. Order cancelled.', nowIso);
@@ -458,15 +495,26 @@ export async function cancelPendingManual(env: Env, pos: PositionRow, userId: st
   const live = pos.mode === 'live';
   const ex = live ? await pendingExchange(env, userId) : null;
   if (live && pos.exchange_order_id) {
-    if (!ex || !ex.cancelOrder) throw new ActionError('Kraken keys are missing, so the order could not be cancelled on Kraken');
-    const c = await ex.cancelOrder(pos.exchange_order_id);
+    const label = venueLabel(env);
+    if (!ex || !ex.cancelOrder) throw new ActionError(`${label} keys are missing, so the order could not be cancelled on ${label}`);
+    const c = await ex.cancelOrder(pos.exchange_order_id, pos.symbol ?? undefined);
     if (!c.ok) {
-      // It may have filled a moment ago: check before saying it failed.
-      const st = ex.getOrder ? await ex.getOrder(pos.exchange_order_id) : null;
+      // It may have filled (or expired) a moment ago: check before saying it failed.
+      const st = ex.getOrder ? await ex.getOrder(pos.exchange_order_id, pos.symbol ?? undefined) : null;
       const order = st && st.ok ? st.data : null;
-      if (!order || (order.status !== 'closed' && order.status !== 'canceled' && order.status !== 'expired')) {
-        throw new ActionError(`Kraken did not cancel the order: ${c.error || 'unknown error'}`, 502);
+      const done = order && (order.status === 'closed' || order.status === 'canceled' || order.status === 'expired');
+      if (!done) {
+        throw new ActionError(`${label} did not cancel the order: ${c.error || 'unknown error'}`, 502);
       }
+      if (order.volExec > 0) {
+        // The order already filled on the venue: keep the executed part as an open position.
+        const settings = await loadSettings(env);
+        await fillPending(env, pos, order.price ?? pos.planned_entry ?? 0, new Date().toISOString(), userId, order.volExec, settings.fee_pct);
+        return;
+      }
+      // Closed with no fill by the venue itself (expired or cancelled elsewhere).
+      await markPendingCancelled(env, pos, userId, 'cancelled_exchange', `${label} closed the limit order without a fill${pos.exchange_order_id ? ` (#${pos.exchange_order_id})` : ''}.`, new Date().toISOString());
+      return;
     }
   }
   const nowIso = new Date().toISOString();

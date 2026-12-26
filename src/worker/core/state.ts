@@ -21,7 +21,7 @@ import {
   saveSettings,
 } from '../db';
 import { getExchangeInfo } from '../exchange/registry';
-import { loadKrakenCash, paperCash, totalCash } from './cash';
+import { loadLiveCash, paperCash, totalCash } from './cash';
 import { applyChannelToggleMap, loadChannels } from './channels';
 import { loadAnalytics } from './analytics';
 import { buildBackupStatus } from './backups';
@@ -370,7 +370,7 @@ export async function buildState(env: Env): Promise<AppState> {
     last_position_check_at: lastPositionCheckAt,
     last_position_check_error: lastPositionCheckError,
     poll_interval_sec: Math.round(pollIntervalMs(env, settings) / 1000),
-    price_source: 'Kraken public cash market (spot)',
+    price_source: getExchangeInfo(env).venue === 'bybit' ? 'Kraken public market for paper, Bybit perpetual market for live' : 'Kraken public cash market (spot)',
     channel: primaryHandle,
     bootstrapped_at: (channels.find((c) => c.handle === primaryHandle)?.bootstrapped_at ?? null) || (await getMeta(env, 'bootstrapped_at')),
     background: {
@@ -392,7 +392,7 @@ export async function buildState(env: Env): Promise<AppState> {
 
   let exchange = getExchangeInfo(env);
   if (exchange.configured) {
-    const read = await loadKrakenCash(env, 20_000);
+    const read = await loadLiveCash(env, 20_000);
     if (read.ok) exchange = { ...exchange, cash: { ...read.cash, total: totalCash(read.cash), at: read.at } };
     else exchange = { ...exchange, cashError: read.error };
   }

@@ -77,7 +77,7 @@ export function deskFacts(state: AppState) {
   const open = state.positions.filter((p) => p.status === 'open' || p.status === 'pending');
   return {
     time_utc: state.now,
-    money: s.mode === 'live' ? 'REAL MONEY on Kraken' : 'practice money only',
+    money: s.mode === 'live' ? `REAL MONEY on ${state.exchange.name}` : 'practice money only',
     account: {
       result_usd: round(state.stats.totalPnl, 2),
       balance_usd: round(state.stats.equity, 2),
@@ -181,18 +181,20 @@ turn 2: {"thought":"The automation is saved.","tool":null,"args":{},"reply":"I s
 export function buildAgentPrompt(i: AgentPromptInput): string {
   const { state, scope, automation } = i;
   const live = state.settings.mode === 'live';
-  const who = scope.role === 'owner' ? 'the owner of this site (full desk: paper and real money)' : `a member with a private desk (name: ${scope.member?.name ?? state.viewer.name}; paper, or real money on their own Kraken account when they turn live trading on)`;
-  const money = live ? 'REAL MONEY on Kraken (live mode)' : 'practice money only (paper mode)';
+  const venue = state.exchange.name;
+  const perp = state.exchange.kind === 'perp';
+  const who = scope.role === 'owner' ? 'the owner of this site (full desk: paper and real money)' : `a member with a private desk (name: ${scope.member?.name ?? state.viewer.name}; paper, or real money on their own ${venue} account when they turn live trading on)`;
+  const money = live ? `REAL MONEY on ${venue} (live mode)` : 'practice money only (paper mode)';
   const canChange = i.allowChanges;
   const tools = i.final ? 'No tools on this final turn. Use the snapshot and the tool results above.' : toolsFor(canChange).map((t) => `- ${t.name} (${t.kind}) args: ${t.args} — ${t.help}`).join('\n');
   const examples = canChange ? `EXAMPLES\n${CHANGE_EXAMPLES}\n${ACCOUNT_EXAMPLE}` : READ_ONLY_EXAMPLES;
   const changeRule = canChange
     ? live
-      ? 'You MAY use change tools when the goal needs them. This desk is in LIVE mode: any trade, close, limit order or follow is a REAL order on this person\'s own Kraken account. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear, use read tools and ask or explain instead.'
+      ? `You MAY use change tools when the goal needs them. This desk is in LIVE mode: any trade, close, limit order or follow is a REAL order on this person's own ${venue} account. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear, use read tools and ask or explain instead.`
       : 'You MAY use change tools when the goal needs them. Do only what the goal asks: no extra changes, no trades nobody asked for. If the goal is unclear or risky, use read tools and ask or explain instead.'
     : 'Changes are NOT allowed in this run. Use read tools only. If the goal asks for a change, say that this run can only read and name the screen where your person can do it (or let them ask you directly in the Agent chat, where changes are allowed).';
   const goalBlock = automation
-    ? `THIS IS AN AUTOMATION RUN\nAutomation name: ${automation.name}\nSchedule: ${scheduleText(automation)}\nChanges allowed: ${canChange ? (live ? 'yes (real money: orders go to Kraken)' : 'yes (practice money)') : 'no'}\nGOAL (the instruction from your person for this run):\n${JSON.stringify(i.goal)}`
+    ? `THIS IS AN AUTOMATION RUN\nAutomation name: ${automation.name}\nSchedule: ${scheduleText(automation)}\nChanges allowed: ${canChange ? (live ? `yes (real money: orders go to ${venue})` : 'yes (practice money)') : 'no'}\nGOAL (the instruction from your person for this run):\n${JSON.stringify(i.goal)}`
     : `USER MESSAGE (the goal of this turn):\n${JSON.stringify(i.goal)}`;
   const transcript = i.transcript.length
     ? i.transcript
@@ -215,7 +217,7 @@ export function buildAgentPrompt(i: AgentPromptInput): string {
   return `You are SignalDesk Agent, the agent that runs ONE trading desk inside SignalDesk. You are not a chat window: you do work with tools, one step at a time, and then tell your person what you found and what you did.
 
 WHAT SIGNALDESK IS
-SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and trades them on Kraken. It can buy (long) and short, open market or limit orders by hand, copy trades to each person's own Kraken account, and use spot margin. Every trade uses the most leverage Kraken allows for the coin, up to the desk limit (1x to 20x), and a stop loss. A trade has a stop (limits the loss) and targets (take profit). Higher leverage raises risk. It is not financial advice: never promise profit and never say a price will surely rise or fall.
+SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and trades them on ${venue}. ${perp ? `${venue} USDT perpetuals: every trade is a long or short with leverage and funding.` : 'Kraken spot and spot margin.'} It can buy (long) and short, open market or limit orders by hand, and copy trades to each person's own ${venue} account. Every trade uses the leverage the venue allows for the coin, up to the desk limit (1x to 20x), and a stop loss. A trade has a stop (limits the loss) and targets (take profit). Higher leverage raises risk. It is not financial advice: never promise profit and never say a price will surely rise or fall.
 
 WHO YOU ARE
 - Name: SignalDesk Agent.
@@ -240,7 +242,7 @@ YOUR RULES
 HOW TO WORK
 - For questions, look at the snapshot first; call tools only when you need more (all trades, full results, prices, signals, alerts, automations). Most jobs need no tool or one or two tools. Never repeat work the snapshot already shows.
 - For changes, do exactly what was asked, then confirm with the real numbers the tool sent back.
-- To set up repeating work, use create_automation. Use every_minutes (15 to 10080) for a repeat, or daily_at "HH:MM" in UTC for a daily time, with weekdays_only true for Monday to Friday. allow_changes true lets that automation trade or change things later (real orders too when the desk is live); set it only when the person wants the automation to act, not just report.${canChange ? '\n- For trades by hand use open_trade (market), place_limit_order (wait for a price) or follow_signal, and cancel_order for a pending limit order. In live mode, say plainly in the reply that the order was sent to Kraken with real money. Never promise profit.' : ''}
+- To set up repeating work, use create_automation. Use every_minutes (15 to 10080) for a repeat, or daily_at "HH:MM" in UTC for a daily time, with weekdays_only true for Monday to Friday. allow_changes true lets that automation trade or change things later (real orders too when the desk is live); set it only when the person wants the automation to act, not just report.${canChange ? '\n- For trades by hand use open_trade (market), place_limit_order (wait for a price) or follow_signal, and cancel_order for a pending limit order. In live mode, say plainly in the reply that the order was sent to ${state.exchange.name} with real money. Never promise profit.' : ''}
 
 TOOLS YOU MAY USE NOW (use only these exact names)
 ${tools}

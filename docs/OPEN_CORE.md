@@ -18,8 +18,11 @@ Everything in the core repository is MIT licensed (see root `LICENSE`):
 - Paper account, position management, trade log, equity curve.
 - Opt-in live trading on a Kraken spot account: long and short, market and limit orders,
   maximum leverage per pair (capped by the max leverage setting and the stop loss).
-- Trade ticket, copy trading on each member's own Kraken account with their own encrypted
-  keys, bring-your-own AI keys for members, and an agent that can trade in live mode.
+- Opt-in live trading on Bybit USDT linear perpetuals (`EXCHANGE=bybit`): long and short from
+  1x to 20x, market and limit orders, quantity steps, leverage set per order, reduce-only exits
+  and funding fees booked to live positions.
+- Trade ticket, copy trading on each member's own exchange account (Kraken or Bybit) with their
+  own encrypted keys, bring-your-own AI keys for members, and an agent that can trade in live mode.
 - Outbound tool connections (Discord, Slack and HTTPS webhooks with a signing secret).
 - Perp-style fee simulator and paper maker fee, slippage and funding math.
 - Custom rule bots on the owner desk and member desks (price and 24h change triggers,
@@ -40,7 +43,8 @@ Planned commercial additions (not shipped in the open core):
 
 - Managed hosting: the desk runs for you, with scheduled sync, updates and backups.
 - Team workspaces: several owners, roles, audit log.
-- Extra exchange adapters and order types (break-even automation, trailing stops).
+- Additional exchange adapters beyond Kraken and Bybit, and more order types (break-even
+  automation, trailing stops).
 - Email notifications and alert digests (chat webhooks and Discord/Slack tools are in the open core).
 - Priority support and setup help.
 
@@ -57,6 +61,6 @@ stays MIT.
 
 ## Why open core
 
-Trading tools need trust. The parser, the sizing math, the AI prompts and the Kraken
-rules are all readable and tested, so you can check what the desk does before you point
+Trading tools need trust. The parser, the sizing math, the AI prompts and the Kraken and
+Bybit rules are all readable and tested, so you can check what the desk does before you point
 it at real money. The commercial tier funds maintenance without hiding the core.

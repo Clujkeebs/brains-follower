@@ -75,6 +75,7 @@ import {
   OWNER_ID,
 } from './core';
 import { addCustomModel, removeCustomModel } from './ai';
+import { getExchangeInfo, venueLabel } from './exchange/registry';
 import { ensureSchema, getJsonMeta, loadSettings, setMeta } from './db';
 import {
   SESSION_COOKIE,
@@ -357,9 +358,10 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
     await leaveDesk(env, member);
     return json({ ok: true });
   } else if (path === '/api/keys') {
-    // Bring your own keys: the member's own AI key and the member's own Kraken API key.
+    // Bring your own keys: the member's own AI key and their own exchange API key for the site's venue.
     // Secrets are encrypted before storage and never come back in the state.
     const action = String(body.action || '');
+    const label = venueLabel(env);
     if (action === 'ai_save') {
       await saveUserAiKey(env, member.user_id, body);
       return done({ message: 'AI key saved. Your agent and automations will use it.' });
@@ -368,10 +370,10 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
       return done({ message: 'AI key removed.' });
     } else if (action === 'exchange_save') {
       await saveUserExchangeKeys(env, member.user_id, body);
-      return done({ message: 'Kraken keys checked and saved. You can now turn on live trading and copy trades.' });
+      return done({ message: `${label} keys checked and saved. You can now turn on live trading and copy trades.` });
     } else if (action === 'exchange_remove') {
       await removeUserExchangeKeys(env, member.user_id);
-      return done({ message: 'Kraken keys removed. Your desk is back on paper.' });
+      return done({ message: `${label} keys removed. Your desk is back on paper.` });
     }
     return json({ error: 'Send {"action":"ai_save"|"ai_remove"|"exchange_save"|"exchange_remove", ...}' }, 400);
   } else if (path === '/api/trade') {
@@ -379,9 +381,9 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
     const res = await openManualTrade(env, member.user_id, body);
     return done({ message: res.message, id: res.id });
   } else if (path === '/api/live/enable') {
-    // Members turn live mode on with THEIR OWN Kraken keys; the owner's keys are never used.
+    // Members turn live mode on with THEIR OWN keys; the owner's keys are never used.
     await enableMemberLive(env, member, body.confirmTradeOnly);
-    return done({ message: 'Live trading is on. Trades go to your own Kraken account.' });
+    return done({ message: `Live trading is on. Trades go to your own ${venueLabel(env)} account.` });
   } else if (path === '/api/live/disable') {
     await disableMemberLive(env, member);
     return done({ message: 'Back on paper. Open live positions are not changed.' });
@@ -560,7 +562,12 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
     }
     if (path === '/api/keys') {
       // The owner desk brings its keys from the site secrets and Settings → AI models.
-      throw new ActionError('The owner desk takes its keys from the site secrets (Kraken: KRAKEN_API_KEY and KRAKEN_API_SECRET; AI: Settings → AI models or *_API_KEY secrets). Settings → My keys is for members.', 400);
+      const info = getExchangeInfo(env);
+      const keyEnvs = info.ownerKeyEnv.length > 0 ? info.ownerKeyEnv.join(' and ') : 'exchange keys';
+      throw new ActionError(
+        `The owner desk takes its keys from the site secrets (${info.name}: ${keyEnvs}; AI: Settings → AI models or *_API_KEY secrets). Settings → My keys is for members.`,
+        400,
+      );
     }
     if (path === '/api/trade') {
       // Manual ticket for the owner desk (paper or live with the site Kraken keys).
