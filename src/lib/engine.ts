@@ -13,7 +13,7 @@ export interface SizeInput {
   positionSizePct?: number;
   /** Max % of free cash that may be lost at the stop (0.1-100). Default 100 = no extra cap. */
   riskCapPct?: number;
-  /** Leverage for the trade: 1 = cash only, 2-20 = Kraken spot margin. Default 1. */
+  /** Leverage for the trade: 1 = no leverage, up to 20 = leveraged. Default 1. */
   leverage?: number;
 }
 
@@ -27,7 +27,7 @@ export interface SizeResult {
   riskAmount: number;
   riskPerUnit: number;
   entryFee: number;
-  /** Price at which Kraken would liquidate the margin position (approximate). Undefined at 1x. */
+  /** Price at which the position would be liquidated (approximate). Undefined at 1x. */
   liquidationPrice?: number;
 }
 
@@ -88,8 +88,8 @@ export function allocateTakeProfits(n: number, weights: number[]): number[] {
 }
 
 /**
- * Position sizing with the maximum leverage Kraken allows for the trade:
- *   L          = leverage (1 = cash only, 2-20 = Kraken spot margin; shorts need L >= 2)
+ * Position sizing for a leveraged trade (perp style: margin x leverage = notional):
+ *   L          = leverage (1 = no leverage, up to 20 = leveraged; long or short)
  *   budget     = cash * positionSizePct / 100   (default 100% = all free cash)
  *   margin     = budget / (1 + fee * L)         (the fee is charged on the full notional)
  *   notional   = margin * L                     (what the position controls)
@@ -114,7 +114,6 @@ export function sizePosition(input: SizeInput): SizeResult {
   });
   const { cash, entryPrice, stopLoss, direction } = input;
   if (direction !== 'long' && direction !== 'short') return fail('Direction must be long or short');
-  if (direction === 'short' && L < 2) return fail('Short trades need margin (leverage 2x or more). No short was opened.');
   if (!Number.isFinite(cash) || cash <= 0) return fail('No free cash for this trade');
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) return fail('Entry price is not valid');
   if (!Number.isFinite(stopLoss) || stopLoss <= 0) return fail('Stop loss is not valid');

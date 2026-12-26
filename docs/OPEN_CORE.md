@@ -20,6 +20,10 @@ Everything in the core repository is MIT licensed (see root `LICENSE`):
   maximum leverage per pair (capped by the max leverage setting and the stop loss).
 - Trade ticket, copy trading on each member's own Kraken account with their own encrypted
   keys, bring-your-own AI keys for members, and an agent that can trade in live mode.
+- Outbound tool connections (Discord, Slack and HTTPS webhooks with a signing secret).
+- Perp-style fee simulator and paper maker fee, slippage and funding math.
+- Custom rule bots on the owner desk and member desks (price and 24h change triggers,
+  leverage, stop and target percent, cooldown, one shot).
 - The full dashboard UI, API, D1 schema and tests.
 
 You can self-host it, fork it, rebrand it, embed it in a service, or run it for your own
@@ -37,7 +41,7 @@ Planned commercial additions (not shipped in the open core):
 - Managed hosting: the desk runs for you, with scheduled sync, updates and backups.
 - Team workspaces: several owners, roles, audit log.
 - Extra exchange adapters and order types (break-even automation, trailing stops).
-- Alert channels and notifications (email, chat webhooks).
+- Email notifications and alert digests (chat webhooks and Discord/Slack tools are in the open core).
 - Priority support and setup help.
 
 Nothing in the commercial tier removes or limits a core feature. Every core improvement

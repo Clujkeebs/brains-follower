@@ -22,7 +22,7 @@ const BACKUP_COUNT_META = 'backup:count';
 const PAGE_SIZE = 500;
 
 /** Fixed table list, in restore-friendly order. Never built from user input. */
-const BACKUP_TABLES = ['posts', 'post_revisions', 'post_changes', 'signals', 'positions', 'events', 'live_log', 'analytics_daily', 'members', 'member_positions', 'member_signals', 'shared_calls', 'price_alerts', 'leaderboard', 'agent_automations', 'agent_runs'] as const;
+const BACKUP_TABLES = ['posts', 'post_revisions', 'post_changes', 'signals', 'positions', 'events', 'live_log', 'analytics_daily', 'members', 'member_positions', 'member_signals', 'shared_calls', 'price_alerts', 'leaderboard', 'agent_automations', 'agent_runs', 'bots', 'bot_runs'] as const;
 
 interface BackupMeta {
   at: number;

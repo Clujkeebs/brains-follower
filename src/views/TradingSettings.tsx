@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { AppState, Settings } from '../lib/types';
 import type { Act } from '../lib/api';
 import { BalanceDialog } from '../components/BalanceDialog';
+import { FeeSimulator } from '../components/FeeSimulator';
 import { PRESETS, type RiskPreset } from '../config/presets';
 import { allocateTakeProfits } from '../lib/engine';
 import { fmtUsd } from '../lib/format';
@@ -19,6 +20,8 @@ export interface Draft {
   tp_weights: string;
   custom_rules: string;
   fee_pct: string;
+  maker_fee_pct: string;
+  slippage_bps: string;
   poll_interval_sec: string;
 }
 
@@ -35,6 +38,8 @@ export function toDraft(s: Settings): Draft {
     tp_weights: s.tp_weights.join(', '),
     custom_rules: s.custom_rules ?? '',
     fee_pct: String(s.fee_pct),
+    maker_fee_pct: String(s.maker_fee_pct),
+    slippage_bps: String(s.slippage_bps),
     poll_interval_sec: String(s.poll_interval_sec),
   };
 }
@@ -61,6 +66,8 @@ export function fromDraft(d: Draft): Record<string, unknown> {
     tp_weights: parseWeights(d.tp_weights),
     custom_rules: d.custom_rules,
     fee_pct: num(d.fee_pct),
+    maker_fee_pct: num(d.maker_fee_pct),
+    slippage_bps: num(d.slippage_bps),
     poll_interval_sec: num(d.poll_interval_sec),
   };
 }
@@ -157,7 +164,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           <NumField label="Most new trades a day" min={0} max={100} value={d.max_trades_per_day} onChange={(v) => set({ max_trades_per_day: v })} help="Counted by UTC day. 0 means no limit." />
         </div>
         <p className="meta">
-          Trades you open by hand (trade ticket or agent) use the amount and leverage you give them there. Short trades need Kraken spot margin; the stop must sit before the approximate liquidation price.
+          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper mode is perp style: leverage and shorts work on every paper coin. Live shorts need Kraken spot margin. The stop must sit before the approximate liquidation price.
         </p>
       </fieldset>
 
@@ -179,7 +186,9 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
             <small>With 3 targets: {allocateTakeProfits(3, weights).join('%, ')}%. The last target sells the rest.</small>
           </label>
           {!member && <NumField label="Read channels every" unit="seconds" min={30} max={3600} value={d.poll_interval_sec} onChange={(v) => set({ poll_interval_sec: v })} help="120 stays inside the free database limit." />}
-          <NumField label="Kraken fee per side" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account.' : 'Taken from paper results. Check your own Kraken fee level.'} />
+          <NumField label="Taker fee (market orders and exits)" unit="%" min={0} max={1} step={0.01} value={d.fee_pct} onChange={(v) => set({ fee_pct: v })} help={member ? 'Taken from your results, as on a real account. Charged on the leveraged notional per side.' : 'Taken from paper results and live fee estimates. Charged on the leveraged notional per side. Check your own Kraken fee level.'} />
+          <NumField label="Maker fee (limit orders)" unit="%" min={0} max={1} step={0.01} value={d.maker_fee_pct} onChange={(v) => set({ maker_fee_pct: v })} help="A resting paper limit order fills as a maker and pays this fee on the notional. Live fills use Kraken's own fee." />
+          <NumField label="Paper slippage" unit="bps" min={0} max={100} step={1} value={d.slippage_bps} onChange={(v) => set({ slippage_bps: v })} help="Each paper market entry and manual close is this much worse than the shown price (100 bps = 1%). 0 = off. Applies to the trade ticket, bots, automatic follows and member copies." />
           <div className="field balance-field">
             <span>Practice balance</span>
             <div className="input-row">
@@ -207,6 +216,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
         </div>
       )}
     </form>
+    <FeeSimulator feePct={num(d.fee_pct)} makerFeePct={num(d.maker_fee_pct)} slippageBps={num(d.slippage_bps)} />
     {balanceOpen && <BalanceDialog state={state} busy={busy} onAct={onAct} onClose={() => setBalanceOpen(false)} />}
     </>
   );

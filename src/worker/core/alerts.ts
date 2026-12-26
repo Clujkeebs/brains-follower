@@ -6,6 +6,7 @@ import type { PriceAlert } from '../../lib/types';
 import type { D1PreparedStatement, Env } from '../env';
 import { makePriceContext } from '../prices';
 import { ActionError } from './common';
+import { notifyTools } from './tools';
 
 /** Freebuff ids never start with "@", so this cannot be a member. */
 export const OWNER_ID = '@owner';
@@ -63,6 +64,7 @@ export async function checkAlerts(env: Env): Promise<number> {
   const ctx = makePriceContext(env);
   const now = new Date().toISOString();
   const hits: D1PreparedStatement[] = [];
+  const ownerHits: Array<{ pair: string; direction: string; target: number; price: number }> = [];
   await Promise.all(
     [...new Set(rows.map((r) => String(r.symbol)))].map(async (symbol) => {
       const ref = await ctx.bySymbol(symbol);
@@ -77,10 +79,14 @@ export async function checkAlerts(env: Env): Promise<number> {
         const reached = above ? Math.max(last, ...since.map((k) => k.high)) : Math.min(last, ...since.map((k) => k.low));
         if (above ? reached >= Number(r.price) : reached <= Number(r.price)) {
           hits.push(env.DB.prepare(`UPDATE price_alerts SET hit_at = ?, hit_price = ? WHERE id = ? AND hit_at IS NULL`).bind(now, reached, r.id));
+          if (r.user_id === OWNER_ID) ownerHits.push({ pair: String(r.pair), direction: above ? 'above' : 'below', target: Number(r.price), price: Number(reached) });
         }
       }
     }),
   );
   for (let i = 0; i < hits.length; i += 40) await env.DB.batch(hits.slice(i, i + 40));
+  for (const h of ownerHits) {
+    await notifyTools(env, 'price_alert', h, `Price alert: ${h.pair} is ${h.price} (${h.direction} ${h.target}).`);
+  }
   return hits.length;
 }

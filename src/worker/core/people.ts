@@ -152,7 +152,7 @@ export async function leaveDesk(env: Env, member: Member): Promise<void> {
   const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM member_positions WHERE user_id = ? AND mode = 'live' AND status IN ('open', 'pending')`).bind(member.user_id).first<{ n: number }>();
   if (Number(open?.n ?? 0) > 0) throw new ActionError('You still have live positions or live limit orders open. Close or cancel them before you delete your account.');
   await env.DB.batch(
-    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'agent_automations', 'agent_runs', 'user_ai', 'user_exchange', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
+    ['member_positions', 'member_signals', 'price_alerts', 'leaderboard', 'agent_chats', 'agent_automations', 'agent_runs', 'user_ai', 'user_exchange', 'bots', 'bot_runs', 'members'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(member.user_id)),
   );
 }
 

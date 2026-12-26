@@ -87,6 +87,8 @@ export {
   buildTerminalStatuses,
 } from './core/terminals';
 export type { TerminalIngestSummary, TerminalItemResult, TerminalWebhookResult, TerminalFeedPollResult } from './core/terminals';
+export { loadTools, buildToolStatuses, addDeskTool, removeDeskTool, setDeskToolEnabled, testDeskTool, notifyTools } from './core/tools';
+export { loadBots, loadBotRuns, botsAction, runBots, runBotNow } from './core/bots';
 export { bumpAnalytics, loadAnalytics, todayUtc, ANALYTICS_DAYS, ANALYTICS_METRICS } from './core/analytics';
 export { createBackup, listBackups, getLatestBackup, maybeRunDailyBackup, buildBackupSnapshot, buildBackupStatus, BACKUP_KEEP, BACKUP_INTERVAL_MS } from './core/backups';
 export { safeJson } from './db';

@@ -28,8 +28,12 @@ export const DEFAULT_BOT_SETTINGS = {
   tp_weights: [50, 30] as number[],
   /** Paper account size in USD (mirrors a small ~$50 Kraken cash account). */
   starting_equity: 50,
-  /** Fee per side in percent (Kraken spot taker fee at the lowest volume tier). */
+  /** Taker fee per side in percent (market orders, exits and live fills). */
   fee_pct: 0.26,
+  /** Maker fee per side in percent (paper limit orders that rest until the price reaches them). */
+  maker_fee_pct: 0.16,
+  /** Paper slippage in basis points. 0 = off. Each paper market fill is this much worse than the shown price. */
+  slippage_bps: 0,
   /** Minimum confidence (0-100) of the AI's final re-check call required to execute. 0 = off. */
   min_ai_confidence_pct: 0,
   /** Minimum reward:risk to the first target required before the AI call. 0 = off. */
@@ -48,6 +52,8 @@ export const SETTING_LIMITS = {
   risk_cap_pct: { min: 0.1, max: 100 },
   starting_equity: { min: 10, max: 100_000_000 },
   fee_pct: { min: 0, max: 1 },
+  maker_fee_pct: { min: 0, max: 1 },
+  slippage_bps: { min: 0, max: 100 },
   max_leverage: { min: 1, max: 20 },
   tp_weights: { minCount: 1, maxCount: 4, maxEach: 99, maxSum: 99 },
   min_ai_confidence_pct: { min: 0, max: 100 },

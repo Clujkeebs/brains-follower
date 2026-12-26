@@ -6,12 +6,16 @@ import { fmtTime, fmtUsd, timeAgo } from '../lib/format';
 import { bgStatus, MODEL_STATUS_LABEL, shortModel } from '../components/shared';
 import { Badge, Dot, Empty, Section, Switch } from '../components/ui';
 import { PeopleSettings } from './PeopleSettings';
+import { ToolsSettings } from './ToolsSettings';
+import { BotSettings } from './BotSettings';
 import { matchPreset, toDraft, TradingSettings, type Draft } from './TradingSettings';
 
 const TABS = [
   ['trading', 'Trading'],
   ['channels', 'Channels'],
   ['terminals', 'Terminals'],
+  ['tools', 'Tools'],
+  ['bots', 'Bots'],
   ['ai', 'AI models'],
   ['people', 'People'],
   ['keys', 'Keys'],
@@ -19,7 +23,7 @@ const TABS = [
   ['desk', 'This desk'],
 ] as const;
 /** Everything else belongs to the owner. The server refuses it for members too. */
-const MEMBER_TABS = ['trading', 'keys', 'live', 'desk'];
+const MEMBER_TABS = ['trading', 'bots', 'keys', 'live', 'desk'];
 export type SettingsTab = (typeof TABS)[number][0];
 
 interface TabProps {
@@ -698,6 +702,8 @@ export function SettingsView(props: TabProps & { tab: SettingsTab; draft: Draft 
       {tab === 'trading' && <TradingSettings {...p} draft={draft} setDraft={setDraft} />}
       {tab === 'channels' && <ChannelSettings {...p} />}
       {tab === 'terminals' && <TerminalSettings {...p} />}
+      {tab === 'tools' && <ToolsSettings {...p} />}
+      {tab === 'bots' && <BotSettings {...p} />}
       {tab === 'ai' && <AiSettings {...p} />}
       {tab === 'people' && <PeopleSettings {...p} />}
       {tab === 'keys' && (member ? <KeysSettings {...p} go={go} /> : <OwnerKeysPanel state={state} />)}

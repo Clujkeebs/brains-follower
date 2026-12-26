@@ -243,7 +243,12 @@ export interface Settings {
   follow_new: boolean;
   tp_weights: number[];
   starting_equity: number;
+  /** Taker fee per side in percent (market orders, exits, live fills). */
   fee_pct: number;
+  /** Maker fee per side in percent (paper limit orders that rest until the price reaches them). */
+  maker_fee_pct: number;
+  /** Paper slippage in basis points (0.01% = 1 bps). Each paper market fill is this much worse than the shown price. */
+  slippage_bps: number;
   /** Seconds between Telegram polls (30-3600). */
   poll_interval_sec: number;
   /** Percent of free cash used per trade (1-100). 100 = all free cash. */
@@ -550,6 +555,12 @@ export interface AppState {
   channels: ChannelStatus[];
   /** Connected memecoin terminals (Settings → Memecoin terminal). */
   terminals: TerminalStatus[];
+  /** Outbound tool connections (Settings → Tools). Owner only. */
+  tools: ToolStatus[];
+  /** Custom rule bots of this desk (Settings → Bots). */
+  bots: BotStatus[];
+  /** Last bot runs, newest first. */
+  botRuns: BotRun[];
   /** Privacy-friendly usage counters from D1 (last 14 UTC days). */
   analytics: AnalyticsSummary;
   /** R2 database backup status. */
@@ -565,4 +576,58 @@ export interface AppState {
   asked_agent: boolean;
   /** The viewer's own keys (AI key and Kraken account). Hints only, never the secrets. */
   keys: UserKeys;
+}
+
+/** One outbound tool connection. */
+export interface ToolStatus {
+  id: string;
+  name: string;
+  kind: 'webhook' | 'discord' | 'slack';
+  url: string;
+  /** Shared secret for kind webhook. Empty for Discord and Slack. */
+  secret: string;
+  events: Array<'trade_opened' | 'trade_filled' | 'trade_closed' | 'price_alert' | 'bot_trade'>;
+  enabled: boolean;
+  last_at: string | null;
+  last_ok: boolean | null;
+  last_error: string | null;
+  /** Number of messages delivered to this tool. */
+  sent: number;
+}
+
+/** One custom rule bot of a desk. */
+export interface BotStatus {
+  id: number;
+  name: string;
+  coin: string;
+  side: 'long' | 'short';
+  trigger: 'price_below' | 'price_above' | 'drop_24h' | 'rise_24h';
+  trigger_price: number | null;
+  trigger_pct: number | null;
+  /** Cash margin per trade (USD). Null = all free cash. */
+  amount: number | null;
+  /** Leverage per trade. 0 = the most the desk allows. */
+  leverage: number;
+  stop_pct: number;
+  tp_pct: number;
+  cooldown_minutes: number;
+  one_shot: boolean;
+  enabled: boolean;
+  last_status: 'triggered' | 'waiting' | 'skipped' | 'error' | '';
+  last_note: string | null;
+  last_attempt_at: string | null;
+  last_trade_at: string | null;
+  trades_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One bot run that tried a trade (successful or not). */
+export interface BotRun {
+  id: number;
+  bot_id: number;
+  at: string;
+  ok: boolean;
+  message: string;
+  trade_id: number | null;
 }

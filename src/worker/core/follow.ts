@@ -27,6 +27,7 @@
 //  - The AI never changes the stop loss, the take profits, the direction or the size.
 
 import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import { worseFill } from '../../lib/fees';
 import type { Direction, PositionRow, Settings, SignalRow, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, mapPosition } from '../db';
@@ -36,6 +37,7 @@ import { loadKrakenCash, paperCash, pickCash } from './cash';
 import { aiCallShort, aiCallSummary, runEntryCall, saveAiCall } from './exec';
 import { executeLiveEntry } from './live';
 import { rescueLiveBuyFailure } from './rescue';
+import { notifyTools } from './tools';
 import type { KrakenQuote, PriceContext } from '../prices';
 
 async function postTextFor(env: Env, sig: SignalRow): Promise<string> {
@@ -119,6 +121,11 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     return;
   }
   let leverage = maxLeverageForStop(pairMax, settings.max_leverage, price, stopLoss);
+  // Live shorts on Kraken need spot margin (2x or more); paper is perp style and allows 1x.
+  if (mode === 'live' && direction === 'short' && leverage < 2) {
+    await setStatus('skipped_invalid', 'Stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
+    return;
+  }
 
   // Every entry is a market order at the current Kraken price: limit and range signals fill now too.
   const cash = mode === 'live' && liveCash ? liveCash.amount : await paperCash(env, settings);
@@ -261,6 +268,10 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       return;
     }
     const execLeverage = maxLeverageForStop(pairMax, settings.max_leverage, execPrice, stopLoss);
+    if (mode === 'live' && direction === 'short' && execLeverage < 2) {
+      await setStatus('skipped_invalid', 'AI call EXECUTE, but the stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
+      return;
+    }
     const execSize = sizePosition({
       cash,
       entryPrice: execPrice,
@@ -294,8 +305,27 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     dropped = sig.take_profits.length - movedTps.length;
   }
 
+  // Paper market entries fill a little worse than the shown price when slippage is set. Keep the
+  // shown price if the stop or any target would end up on the wrong side of the fill.
+  const slipBps = mode === 'paper' ? Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0)) : 0;
+  let appliedSlip = false;
+  if (slipBps > 0) {
+    const slipped = worseFill(price, direction, slipBps, 'entry');
+    const stopOk = direction === 'long' ? stopLoss < slipped : stopLoss > slipped;
+    const tpsOk = validTpPrices.every((tp) => (direction === 'long' ? tp > slipped : tp < slipped));
+    if (stopOk && tpsOk) {
+      const slipSize = sizePosition({ cash, entryPrice: slipped, stopLoss, direction, feePct: settings.fee_pct, positionSizePct: settings.position_size_pct, riskCapPct: settings.risk_cap_pct, leverage });
+      if (slipSize.ok && !(ref.costmin > 0 && slipSize.notional < ref.costmin) && !(ref.ordermin > 0 && slipSize.qty < ref.ordermin)) {
+        price = slipped;
+        size = slipSize;
+        appliedSlip = true;
+      }
+    }
+  }
+
   const noteParts: string[] = [];
   if (dropped > 0) noteParts.push(`${dropped} take profit(s) at or below the market entry were dropped`);
+  if (appliedSlip) noteParts.push(`paper fill includes ${slipBps} bps slippage`);
   if (sig.entry_type && sig.entry_type !== 'market') noteParts.push(`Signal gave a ${sig.entry_type} entry; filled as a market order`);
   if (leverage > 1) noteParts.push(`${leverage > 1 ? `${leverage}x leverage` : '1x cash'} (${direction === 'long' ? 'long' : 'short'})${size.liquidationPrice ? `, approximate liquidation ${round(size.liquidationPrice, 6)}` : ''}`);
   if (call) noteParts.push(aiCallShort(call));
@@ -361,12 +391,17 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   });
   await setStatus('followed', `${mode === 'live' ? 'Live' : 'Paper'} position #${posId}`);
 
+  const openedText = `Signal ${direction} ${pair} opened at ${price} (${mode}, ${leverage > 1 ? `${leverage}x` : '1x'}, ${round(size.notional, 2)} ${mode === 'live' ? ref.quote : 'USD'} notional).${appliedSlip ? ` Paper fill includes ${slipBps} bps slippage.` : ''}`;
+  const openedData = { position_id: posId, mode, pair, direction, price, notional: round(size.notional, 2), leverage, source: 'signal' };
   if (mode === 'live') {
     const raw = await env.DB.prepare(`SELECT * FROM positions WHERE id = ?`).bind(posId).first<Record<string, unknown>>();
     if (raw) {
       const pos = mapPosition(raw) as PositionRow;
       const res = await executeLiveEntry(env, pos, ref);
       if (!res.ok) await rescueLiveBuyFailure(env, settings, pos, ref, ctx, res.error, new Date().toISOString(), res.rejected);
+      else await notifyTools(env, 'trade_opened', { ...openedData, source: 'signal' }, openedText);
     }
+  } else {
+    await notifyTools(env, 'trade_opened', openedData, openedText);
   }
 }

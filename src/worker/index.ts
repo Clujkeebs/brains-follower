@@ -26,6 +26,11 @@ import {
   removeDeskTerminal,
   setDeskTerminalEnabled,
   testDeskTerminal,
+  addDeskTool,
+  removeDeskTool,
+  setDeskToolEnabled,
+  testDeskTool,
+  botsAction,
   handleTerminalWebhookRequest,
   bumpAnalytics,
   createBackup,
@@ -326,7 +331,7 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
 
   const pos = path.match(/^\/api\/positions\/(\d+)\/(close|edit|cancel)$/);
   const sig = path.match(/^\/api\/signals\/(\d+)\/(follow|ignore|apply)$/);
-  const memberPost = ['/api/settings', '/api/alerts', '/api/board', '/api/paper/reset', '/api/paper/balance', '/api/account/delete', '/api/keys', '/api/trade', '/api/live/enable', '/api/live/disable'];
+  const memberPost = ['/api/settings', '/api/alerts', '/api/board', '/api/bots', '/api/paper/reset', '/api/paper/balance', '/api/account/delete', '/api/keys', '/api/trade', '/api/live/enable', '/api/live/disable'];
   if (!pos && !sig && !memberPost.includes(path)) return json({ error: 'not_found' }, 404);
   const body = await readJson(request);
   // Leaving is always possible, also after the daily limit.
@@ -335,6 +340,11 @@ async function handleMemberApi(request: Request, env: Env, url: URL, path: strin
   if (path === '/api/settings') await updateMemberSettings(env, member, body);
   else if (path === '/api/alerts') await updateAlerts(env, member.user_id, body);
   else if (path === '/api/board') await updateBoard(env, member.user_id, body);
+  else if (path === '/api/bots') {
+    const r = await botsAction(env, member.user_id, body);
+    if (!r.ok) return json({ ok: false, error: r.message, message: r.message, state: await state() });
+    return done({ message: r.message, ...(r.id !== undefined ? { id: r.id } : {}) });
+  }
   else if (path === '/api/paper/reset') {
     if (body.confirm !== 'RESET') return json({ error: 'Type RESET to start over' }, 400);
     await memberReset(env, member);
@@ -507,6 +517,26 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
         return json({ ...test, state: await buildState(env) });
       } else return json({ error: 'Send {"action":"add"|"remove"|"toggle"|"test", ...}' }, 400);
       return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/tools') {
+      const body = await readJson(request);
+      const action = String(body.action || '');
+      if (action === 'add') {
+        const input = body.tool && typeof body.tool === 'object' && !Array.isArray(body.tool) ? (body.tool as Record<string, unknown>) : body;
+        const r = await addDeskTool(env, input);
+        return json({ ok: true, message: r.message, id: r.tool.id, state: await buildState(env) });
+      } else if (action === 'remove') await removeDeskTool(env, body.id);
+      else if (action === 'toggle') await setDeskToolEnabled(env, body.id, body.enabled);
+      else if (action === 'test') {
+        const test = await testDeskTool(env, body.id);
+        return json({ ...test, state: await buildState(env) });
+      } else return json({ error: 'Send {"action":"add"|"remove"|"toggle"|"test", ...}' }, 400);
+      return json({ ok: true, state: await buildState(env) });
+    }
+    if (path === '/api/bots') {
+      const r = await botsAction(env, OWNER_ID, await readJson(request));
+      if (!r.ok) return json({ ok: false, error: r.message, message: r.message, state: await buildState(env) });
+      return json({ ok: true, message: r.message, ...(r.id !== undefined ? { id: r.id } : {}), state: await buildState(env) });
     }
     if (path === '/api/alerts') {
       await updateAlerts(env, OWNER_ID, await readJson(request));

@@ -14,6 +14,7 @@
 // with QueryOrders. A limit order that is not filled in 24 hours is cancelled (Kraken too).
 
 import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import { worseFill } from '../../lib/fees';
 import type { Direction, Mode, PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, loadSettings, mapPosition, safeJson } from '../db';
@@ -27,6 +28,7 @@ import { hasUserExchange } from './keys';
 import { executeLiveEntry, loadMemberKrakenCash, memberExchange, rejectLivePosition } from './live';
 import { mapMember } from './people';
 import type { LogEntry } from './positions';
+import { notifyTools } from './tools';
 
 /** Live limit orders are polled at most this often between checks; a fill is noticed on the next check. */
 export const LIMIT_TTL_MS = PENDING_TTL_MS;
@@ -136,24 +138,28 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   const marketPrice = await ctx.price(ref);
   if (marketPrice === null || !(marketPrice > 0)) throw new ActionError(`Kraken price unavailable for ${ref.symbol} right now.`);
 
-  const entryRef = orderType === 'limit' ? (limitPrice as number) : marketPrice;
+  // Paper market orders fill a little worse than the shown Kraken price when slippage is set.
+  const paperSlip = !live && orderType === 'market' ? Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0)) : 0;
+  const entryRef = orderType === 'limit' ? (limitPrice as number) : paperSlip > 0 ? worseFill(marketPrice, direction, paperSlip, 'entry') : marketPrice;
   const levelsOk = direction === 'long' ? stopLoss < entryRef : stopLoss > entryRef;
   if (!levelsOk) {
     throw new ActionError(direction === 'long' ? `Stop loss must be below the entry price (${entryRef}) for a long trade` : `Stop loss must be above the entry price (${entryRef}) for a short trade`);
   }
 
-  // Leverage: default = the most Kraken allows for this pair and side, capped by Settings and by
-  // the stop distance. A lower whole number is allowed; shorts need at least 2x.
-  const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
-  if (direction === 'short' && pairMax < 2) throw new ActionError(`Kraken spot margin is not available for ${ref.pair} on the short side. Short trades need a margin-enabled pair.`);
+  // Leverage: default = the most the pair allows for this side, capped by Settings and by the stop
+  // distance. A lower whole number is allowed. Paper mode is a perp-style engine: leverage and
+  // shorts work on every paper coin. Live mode keeps the venue's Kraken spot-margin rules.
+  const venueMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
+  const pairMax = live ? venueMax : Math.max(2, venueMax);
+  if (live && direction === 'short' && pairMax < 2) throw new ActionError(`Kraken spot margin is not available for ${ref.pair} on the short side. Short trades need a margin-enabled pair.`);
   const levCap = maxLeverageForStop(pairMax, settings.max_leverage, entryRef, stopLoss);
   let leverage = levCap;
   if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
     const wanted = Number(body.leverage);
     if (!Number.isFinite(wanted) || !Number.isInteger(wanted) || wanted < 1 || wanted > levCap) {
-      throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the Kraken maximum for ${ref.pair} and the stop distance)`);
+      throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the pair maximum for ${ref.pair} and the stop distance)`);
     }
-    if (direction === 'short' && wanted < 2) throw new ActionError('A short trade needs at least 2x leverage (Kraken spot margin)');
+    if (live && direction === 'short' && wanted < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
     leverage = wanted;
   }
 
@@ -200,8 +206,9 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   const allocations = allocateTakeProfits(tpPrices.length, settings.tp_weights);
   const tps: TakeProfit[] = tpPrices.map((price, i) => ({ price, allocation: allocations[i], hitAt: null, hitPrice: null }));
   const now = new Date().toISOString();
-  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'} (Kraken spot margin)` : '1x cash';
+  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? ' (Kraken spot margin)' : ''}` : '1x cash';
   const sideWord = direction === 'long' ? 'Buy' : 'Short';
+  const slipNote = paperSlip > 0 ? ` Paper fill includes ${paperSlip} bps slippage.` : '';
 
   // Paper limit order that the price has already reached: fill it now at the limit.
   let pending = orderType === 'limit';
@@ -231,7 +238,7 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   }
 
   const entryType: 'market' | 'limit' = orderType;
-  const noteBase = `${owner ? 'Manual' : 'Member'} ${pending ? 'limit' : 'market'} ${sideWord} ${ref.pair} (${levText}) with ${round(size.notional, 2)} ${live ? ref.quote : 'USD'} notional, ${round(size.margin, 2)} margin${size.liquidationPrice ? `, approximate liquidation ${round(size.liquidationPrice, 6)}` : ''}.`;
+  const noteBase = `${owner ? 'Manual' : 'Member'} ${pending ? 'limit' : 'market'} ${sideWord} ${ref.pair} (${levText}) with ${round(size.notional, 2)} ${live ? ref.quote : 'USD'} notional, ${round(size.margin, 2)} margin${size.liquidationPrice ? `, approximate liquidation ${round(size.liquidationPrice, 6)}` : ''}.${slipNote}`;
   const openFee = pending ? 0 : size.entryFee;
   const realized = pending ? 0 : round(-size.entryFee, 8);
   const status: 'open' | 'pending' = pending ? 'pending' : 'open';
@@ -317,6 +324,15 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   }
 
   const what = `${pending ? 'Limit order placed' : direction === 'long' ? 'Long opened' : 'Short opened'}: ${ref.pair} at ${entryRef}, ${levText}, ${round(size.notional, 2)} ${live ? ref.quote : 'USD'} notional, ${round(size.margin, 2)} margin${size.liquidationPrice ? `, approximate liquidation ${round(size.liquidationPrice, 6)}` : ''}.`;
+  // Tell the owner's connected tools about a new owner trade. Never blocks the trade.
+  if (owner && !pending) {
+    await notifyTools(
+      env,
+      'trade_opened',
+      { position_id: posId, mode, pair: ref.pair, direction, price: entryRef, notional: round(size.notional, 2), margin: round(size.margin, 2), leverage },
+      `${direction === 'long' ? 'Long' : 'Short'} ${ref.pair} opened at ${entryRef} (${live ? 'live' : 'paper'}, ${levText}, ${round(size.notional, 2)} ${live ? ref.quote : 'USD'} notional).`,
+    );
+  }
   return { id: posId, mode, message: pending ? `${what} It fills when the price reaches ${entryRef} and is cancelled after 24 hours.` : what };
 }
 
@@ -351,6 +367,14 @@ async function fillPending(env: Env, pos: PositionRow, fillPrice: number, nowIso
       .bind(fillPrice, qty, qty, notional, margin, risk, realized, fee, fillPrice, nowIso, nowIso, note, nowIso, pos.id, userId)
       .run();
     await appendLog(env, userId, pos.id, { ts: nowIso, type: 'filled', price: fillPrice, qty, pnl: realized, message: `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice}. ${round(notional, 2)} notional, ${lev > 1 ? `${lev}x leverage` : 'cash, 1x'}.${partialText}` });
+  }
+  if (owner) {
+    await notifyTools(
+      env,
+      'trade_filled',
+      { position_id: pos.id, pair: pos.pair, direction: pos.direction, price: fillPrice, qty, notional: round(notional, 2), leverage: lev, mode: pos.mode },
+      `Limit ${pos.direction} ${pos.pair} filled at ${fillPrice} (${pos.mode}, ${lev > 1 ? `${lev}x` : '1x'}, ${round(notional, 2)} notional).`,
+    );
   }
 }
 
@@ -410,7 +434,8 @@ export async function checkManualPending(env: Env, pos: PositionRow, ref: Market
     if (price !== null && price > 0) {
       const crossed = pos.direction === 'long' ? price <= limit : price >= limit;
       if (crossed) {
-        await fillPending(env, pos, limit, nowIso, userId, pos.qty, settings.fee_pct);
+        // A paper limit order that rests until the price reaches it fills as a maker (maker fee).
+        await fillPending(env, pos, limit, nowIso, userId, pos.qty, settings.maker_fee_pct);
         return;
       }
     }

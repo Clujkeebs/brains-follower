@@ -560,7 +560,8 @@ describe('limit orders', () => {
     const filled = ownerPos();
     expect(filled).toMatchObject({ status: 'open', entry_type: 'limit', entry_price: 90, planned_entry: null });
     expect(filled.filled_at).toBeTruthy();
-    const fee = filled.qty * 90 * 0.0026;
+    // A resting paper limit order fills as a maker (default maker fee 0.16%).
+    const fee = filled.qty * 90 * 0.0016;
     expect(filled.fees).toBeCloseTo(fee, 6);
     expect(filled.realized_pnl).toBeCloseTo(-fee, 8);
 
@@ -596,7 +597,8 @@ describe('limit orders', () => {
       expect(r.status, JSON.stringify(body)).toBe(400);
       expect(r.data.error).toMatch(re);
     };
-    await bad({ side: 'sell', leverage: 1, stop_loss: 103, take_profits: [90] }, /at least 2x/);
+    // Paper is perp style: leverage 0 is still refused; live shorts keep the Kraken 2x margin rule (tested below).
+    await bad({ side: 'sell', leverage: 0, stop_loss: 103, take_profits: [90] }, /between 1x and/);
     await bad({ leverage: 25 }, /between 1x and/);
     await bad({ leverage: 2.5 }, /whole number/);
     await bad({ amount: 5000 }, /more than your free/);

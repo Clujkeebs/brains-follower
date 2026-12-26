@@ -2,17 +2,20 @@
 
 A self-hosted signal desk that follows **any public Telegram channel** and trades it on a
 **Kraken spot account** — with an **AI trader** that makes the call and **desk rules**
-you set. It trades long and short, market and limit, at the most leverage Kraken allows. Paper
+you set. It trades long and short, market and limit, at leveraged perp-style sizing. Paper
 mode is the default. Live mode is opt-in. Open core, MIT licensed.
 
 - **Any channel**: add public Telegram channels in the dashboard (`@name`, handle or `t.me` link). No Telegram login, no API key, no private groups, no messages sent.
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
 - **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
-- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage Kraken allows for the pair (spot margin), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Pairs without margin stay at 1x cash, and short signals on them are skipped.
+- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage Kraken allows for the pair (spot margin), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper is perp style: margin × leverage = notional, and leverage and shorts work on every paper coin (a 1x paper short is allowed). Live trading keeps Kraken's spot-margin rules: pairs without margin stay at 1x cash, and short signals on them are skipped.
 - **Trade ticket**: open a market or limit order by hand on any Kraken pair, long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on Kraken too).
 - **Copy trading on your own account**: each member can add their own Kraken API key and turn on live mode. The shared AI call then sends the same trade to every live member's own Kraken account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
 - **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own Kraken key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
 - **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
+- **Tools (outbound)**: send desk events to Discord, Slack or any HTTPS webhook in Settings → Tools. Events: trade opened, limit order filled, trade closed, price alert, bot trade. Webhook calls carry the event name and a signing secret in headers. A tool that fails or times out (8 seconds) is marked on its card and does not fail a trade or an alert.
+- **Fee simulator (perps)**: a calculator in Settings → Trading. It uses margin × leverage = notional, charges maker or taker fees on the notional on both sides, and includes slippage, funding, breakeven price and approximate liquidation. Paper trading uses the same idea: resting limit orders pay the maker fee, and paper market fills (entries and manual closes) get the slippage you set.
+- **Custom bots**: rule bots on the owner desk and on member desks. A bot watches one coin (price at or below / at or above a level, or a 24h drop / rise in percent) and opens a leveraged long or short with your margin, leverage, stop %, target %, a cooldown and an optional one-shot pause. Bots run with the background sync and go through the normal trade ticket, so paper is the default and live needs live mode on with your own keys.
 - **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
 - **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. It can close trades, move stops, follow or ignore signals, open trades, place and cancel limit orders, change settings and set up alerts and automations. With real money on, changes are allowed only in chat when you ask (live trades and limits go to your own Kraken account with your own keys); the agent never changes desk rules on its own.
 - **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it. On live mode an automation that allows changes can trade with real money.
@@ -115,6 +118,71 @@ long and short max-leverage rules as Telegram signals (1x cash where Kraken has 
 Kraken does not list are shown and skipped. Never
 enter a wallet seed phrase or private key. Feeds must be HTTPS URLs that return JSON; the first
 poll loads history and does not trade it.
+
+## Tools (outbound connections)
+
+Dashboard → **Settings → Tools** (owner only). Connect up to 10 endpoints:
+
+- **Discord**: paste a channel webhook URL (`https://discord.com/api/webhooks/...`). Messages arrive as plain text.
+- **Slack**: paste an incoming webhook URL (`https://hooks.slack.com/services/...`). Messages arrive as plain text.
+- **Webhook**: any HTTPS endpoint (HTTP is allowed only for localhost). Your app gets a JSON POST:
+  `{"event":"trade_opened","at":"…","desk":"SignalDesk","text":"…","data":{…}}` with headers
+  `x-signaldeck-event` and `x-signaldeck-secret`. Leave the secret empty and the desk makes one; press
+  **Copy secret** in the tool card to see it.
+
+Events: `trade_opened` (manual, bot and automatic signal trades), `trade_filled` (owner limit
+orders), `trade_closed`, `price_alert`, `bot_trade`. Pick the events per tool. **Test** sends a test
+message and shows the result (HTTP error or timeout). Tool messages follow the owner desk only:
+member trades, member bots and member alerts never go to the owner's tools. Inbound calls
+(memecoin terminals and scripts) are set up in **Settings → Terminals**.
+
+Sends run in parallel with an 8 second timeout. A failed or timed-out send is saved on the tool
+card only and does not fail or roll back a trade, a bot or a price alert. Tools live in the D1
+`meta` row `tools:list` and are part of every backup.
+
+## Fee simulator
+
+Dashboard → **Settings → Trading → Fee simulator**. Perp style math:
+
+- `notional = margin × leverage`, `quantity = notional ÷ entry fill`
+- entry fee on the notional: taker fee for a market entry, maker fee for a limit entry
+- exit fee on the exit notional: always taker (a market close)
+- slippage: the fill is worse than the shown price on market orders (both sides); a limit entry pays none
+- funding: `notional × rate% × hours ÷ 8` per 8 hours; positive rate = longs pay, shorts receive
+- results: fees, slippage cost, funding, gross and net PnL, net PnL on margin, breakeven price and
+  the move needed, approximate liquidation price at the entry fill
+
+The simulator uses the values in the trading form (also unsaved ones), so you can try a fee or
+slippage value before you save. It never trades and nothing in it is saved.
+
+Paper trading uses two of these inputs: a resting paper limit order fills at its limit with the
+**maker fee**, and paper market entries (trade ticket, bots, automatic follows and member copies)
+plus manual closes fill worse by **paper slippage** bps. Stops and targets fill at their level.
+Live fills use Kraken's own fee and real fill price.
+
+## Custom bots
+
+Dashboard → **Settings → Bots** (owner and members). A bot is a rule that opens one leveraged
+trade through the normal trade ticket when it fires:
+
+| Field | What it does |
+| --- | --- |
+| Coin | Kraken pair to watch (for example `BTC`) |
+| Side | Long (buy) or short (sell) |
+| Trigger | Price at or below / at or above a level, or 24h change at or below −X% / at or above +X% |
+| Margin | Cash margin per trade; empty = all free cash |
+| Leverage | 1–20, or 0 = the most your desk allows for the pair and the stop distance |
+| Stop loss % / Take profit % | Distances from the price when the bot fires; they set the stop and the single target |
+| Cooldown | Minutes to wait after a triggered attempt before the bot can try again (5–10080) |
+| One shot | Pause the bot after one trade |
+
+Bots run in the background sync, after position checks and price alerts. **Run now** checks one bot
+at once and skips the cooldown. A trade that cannot open (no free cash, below the Kraken minimum,
+the price moved past the stop, live mode off) is logged in **Recent bot runs** and the bot waits for
+its cooldown. Limits: 10 bots on the owner desk, 3 per member. A paused member's bots do not run.
+The number of bots you can keep and the cooldown keep bot trading small. In live mode a bot order
+uses the same live path as a manual ticket: the owner's Kraken keys or the member's own keys,
+with the normal live checks.
 
 ## Usage analytics and backups
 
@@ -267,8 +335,12 @@ the AI: the prompt says to skip a trade that breaks any owner rule, but free tex
 enforced by code. A trade the owner opens by hand skips the desk rules and the AI
 call.
 
-Other settings: take-profit split, paper cash, fee per side, auto-follow on/off, poll
-interval, position size (% of free cash), risk cap, **max leverage** (1–20, default 20).
+Other settings: take-profit split, paper cash, taker fee per side (market orders, exits and
+live fills), maker fee (paper limit orders that rest until the price reaches them), paper
+slippage in bps (each paper market fill and manual close is this much worse than the shown
+price; default 0), auto-follow on/off, poll interval, position size (% of free cash), risk
+cap, **max leverage** (1–20, default 20). The fee simulator at the bottom of Settings →
+Trading shows what fees, slippage and funding do to one leveraged trade before you save.
 
 Each trade uses the most leverage Kraken allows for the pair and the side (for example 20x
 long and 15x short on some pairs), capped by **max leverage** and by the stop loss: leverage
@@ -296,6 +368,11 @@ taken. Paper mode runs the same AI calls with paper cash. Research review (`Ask 
 separate, display-only opinion.
 
 ## Live trading and copy trading (Kraken spot margin, opt-in)
+
+Paper trading, the fee simulator and bots use perp-style leverage math: margin × leverage =
+notional, fees on the notional on both sides, long and short at any leverage up to the cap.
+The live venue connected today is Kraken spot margin, so live orders still follow Kraken's
+pair rules (2x or more for a short, margin-enabled pairs only) and real Kraken fills and fees.
 
 Live mode is OFF by default. It needs:
 
@@ -383,6 +460,8 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | POST | `/api/backups` | Create a manual backup (`{"action":"create"}`) |
 | GET | `/api/backups/latest` | Download the newest backup JSON |
 | POST | `/api/terminal/webhook` | Public terminal call intake (per-terminal secret) |
+| POST | `/api/tools` | Owner: `{"action":"add","name":"…","kind":"discord"|"slack"|"webhook","url":"…","secret":"…","events":[…]}`, or `toggle` (`id`, `enabled`), `remove` (`id`), `test` (`id`) |
+| POST | `/api/bots` | Owner and members: `{"action":"create","coin":"BTC","side":"long"|"short","trigger":"price_below"|"price_above"|"drop_24h"|"rise_24h","trigger_price":0,"trigger_pct":0,"amount":100,"leverage":0,"stop_pct":2,"tp_pct":6,"cooldown_minutes":60,"one_shot":false}`, or `update`, `delete`, `toggle`, `run` (`id`) |
 | GET/POST | `/api/cron` | Scheduler ping (needs `CRON_KEY` or `CRON_KEY_2`). Runs the background sync, backup and due automations; a failing automation never fails the sync |
 
 Errors come back as `{"error":"message"}` with a 4xx/5xx status.
@@ -394,13 +473,14 @@ index.html              HTML shell (served by the Worker, never as a static file
 src/config/             Defaults: channels, AI models, settings limits
 src/config/automations.ts  Ready-made automations and schedule wording
 src/worker/core/        sync, exec (AI call), follow, positions, channels store, state,
-                        agent (tool loop), agent-tools (desk tools), automations, agent-runner
+                        agent (tool loop), agent-tools (desk tools), automations, agent-runner,
+                        terminals, tools (outbound connections), bots (custom rule bots), alerts
 src/worker/ai/          prompts, parsers, providers (kilo, pollinations, gemini, openai), models
 src/views/              Dashboard pages: Desk, Signals, Agent, Trades, System, Settings
 src/components/         Shared dashboard parts
 scripts/local.mjs       One-command local run: build, local password, server, scheduler
 src/styles/             Colours, layout and component styles
-src/lib/                Parser, sizing, PnL math, shared types
+src/lib/                Parser, sizing, PnL math, fee simulator (fees.ts), shared types
 tests/                  Vitest tests, including every HTTP route group (in-memory SQLite / D1 stand-ins, mocked fetch)
 docs/OPEN_CORE.md       Open-core model
 pro/                    Reserved commercial tier (not MIT) — plan only

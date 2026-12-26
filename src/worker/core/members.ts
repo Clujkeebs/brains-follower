@@ -12,6 +12,7 @@
 // Every query is scoped by user_id, which comes from the verified sign-in and never from the request.
 
 import { allocateTakeProfits, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
+import { worseFill } from '../../lib/fees';
 import type { AppState, Direction, PositionRow, Settings, SignalRow, TakeProfit, TradeEvent } from '../../lib/types';
 import type { D1PreparedStatement, Env } from '../env';
 import { cronKeyConfigured } from '../auth';
@@ -19,6 +20,7 @@ import { cleanSettings, getJsonMeta, getMeta, loadSettings, mapPosition, mapPost
 import type { ExchangeAdapter } from '../exchange/types';
 import { makePriceContext, type MarketRef, type PriceContext } from '../prices';
 import { loadAlerts } from './alerts';
+import { loadBotRuns, loadBots } from './bots';
 import { loadBoard } from './board';
 import { loadChannels } from './channels';
 import { pickCash } from './cash';
@@ -47,6 +49,8 @@ const MEMBER_FIELDS = [
   'tp_weights',
   'starting_equity',
   'fee_pct',
+  'maker_fee_pct',
+  'slippage_bps',
   'position_size_pct',
   'risk_cap_pct',
   'max_leverage',
@@ -96,9 +100,19 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
   const live = !!how.liveEx;
   const mode = live ? 'live' : 'paper';
   if (!(cash > 0)) return no('skipped_no_cash', live ? 'No free cash in your Kraken account. Close a trade or add cash first.' : 'No free practice cash. Close a trade first.');
+  // Paper market entries fill a little worse than the shown price when slippage is set. Keep the
+  // shown price if the stop or every target would end up on the wrong side of the fill.
+  const slipBps = live ? 0 : Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0));
+  let entry = price;
+  if (slipBps > 0) {
+    const slipped = worseFill(price, direction, slipBps, 'entry');
+    const stopOk = direction === 'long' ? stopLoss < slipped : stopLoss > slipped;
+    const tpOk = sig.take_profits.some((tp) => (direction === 'long' ? tp > slipped : tp < slipped));
+    if (stopOk && tpOk) entry = slipped;
+  }
   const size = sizePosition({
     cash,
-    entryPrice: price,
+    entryPrice: entry,
     stopLoss,
     direction,
     feePct: settings.fee_pct,
@@ -108,20 +122,21 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
   });
   if (!size.ok) return no('skipped_invalid', size.reason || 'The trade size could not be worked out');
   if ((ref.costmin > 0 && size.notional < ref.costmin) || (ref.ordermin > 0 && size.qty < ref.ordermin)) return no('skipped_invalid', `The trade would be smaller than Kraken allows for ${sig.pair}.`);
-  const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > price : tp < price));
+  const targets = sig.take_profits.filter((tp) => (direction === 'long' ? tp > entry : tp < entry));
   if (targets.length === 0) return no('skipped_invalid', 'The price is already past every target.');
-  if (how.ai && (settings.min_reward_risk ?? 0) > 0 && rrFor(direction, price, stopLoss, targets[0]) < (settings.min_reward_risk ?? 0))
+  if (how.ai && (settings.min_reward_risk ?? 0) > 0 && rrFor(direction, entry, stopLoss, targets[0]) < (settings.min_reward_risk ?? 0))
     return no('skipped_invalid', `Your rule: the reward is below ${settings.min_reward_risk} times the risk.`);
 
   const now = new Date().toISOString();
   const allocations = allocateTakeProfits(targets.length, settings.tp_weights);
   const tps = targets.map((tp, i) => ({ price: tp, allocation: allocations[i], hitAt: null, hitPrice: null }));
   const fee = round(-size.entryFee, 8);
-  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'} (spot margin)` : 'cash, 1x';
+  const levText = leverage > 1 ? `${leverage}x ${direction === 'short' ? 'short' : 'long'}${live ? ' (spot margin)' : ''}` : 'cash, 1x';
+  const slipNote = entry !== price ? ` Entry fill includes ${slipBps} bps slippage.` : '';
   const message = how.ai
-    ? `Copied signal: ${direction === 'long' ? 'bought' : 'shorted'} ${sig.pair} at ${price} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).`
-    : `${live ? 'You sent a live order:' : 'You approved this trade.'} ${direction === 'long' ? 'Long' : 'Short'} ${sig.pair} at ${price} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).`;
-  const log: LogEntry[] = [{ ts: now, type: 'opened', price, qty: size.qty, pnl: fee, message }];
+    ? `Copied signal: ${direction === 'long' ? 'bought' : 'shorted'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).${slipNote}`
+    : `${live ? 'You sent a live order:' : 'You approved this trade.'} ${direction === 'long' ? 'Long' : 'Short'} ${sig.pair} at ${entry} with $${round(size.notional, 2)} ${live ? 'on your Kraken account' : 'of practice money'} (${levText}).${slipNote}`;
+  const log: LogEntry[] = [{ ts: now, type: 'opened', price: entry, qty: size.qty, pnl: fee, message }];
   // The NOT EXISTS part stops a double click from opening the same trade twice.
   const statement = env.DB.prepare(
     `INSERT INTO member_positions (user_id, log, mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, filled_at, last_checked_at, ai_provider, ai_model, note, created_at, updated_at)
@@ -129,8 +144,8 @@ function planEntry(env: Env, userId: string, settings: Settings, sig: SignalRow,
      WHERE NOT EXISTS (SELECT 1 FROM member_positions WHERE user_id = ? AND signal_id = ? AND status IN ('open', 'pending'))`,
   ).bind(
     userId, JSON.stringify(log), mode, sig.id, sig.message_id, sig.channel, sig.pair, ref.symbol, ref.source, direction,
-    price, stopLoss, stopLoss, JSON.stringify(tps), leverage, size.leverageUsed, size.qty, size.qty, size.notional, size.margin,
-    round(size.qty * Math.abs(price - stopLoss), 8), fee, size.entryFee, price, now, now,
+    entry, stopLoss, stopLoss, JSON.stringify(tps), leverage, size.leverageUsed, size.qty, size.qty, size.notional, size.margin,
+    round(size.qty * Math.abs(entry - stopLoss), 8), fee, size.entryFee, entry, now, now,
     how.ai?.provider ?? null, how.ai?.model ?? null, how.ai?.note ?? null, now, now,
     userId, sig.id,
   );
@@ -289,6 +304,10 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
         continue;
       }
       const mLev = maxLeverageForStop(mPairMax, s.max_leverage, mprice, stopLoss);
+      if (direction === 'short' && mLev < 2) {
+        skip('skipped_invalid', 'Stop loss is too far for a live short at 2x or more leverage. No trade was taken.');
+        continue;
+      }
       const plan = planEntry(env, m.user_id, s, sig, mref, mprice, picked.amount, { direction, leverage: mLev, liveEx: ex, ai });
       if (plan.ok) liveJobs.push({ userId: m.user_id, statement: plan.statement, ref: mref, ex });
       else skip(plan.status, plan.note);
@@ -486,6 +505,7 @@ export async function memberFollow(env: Env, member: Member, signalId: number): 
   const pairMax = Math.max(1, Math.floor(Number(direction === 'long' ? ref.maxLeverageLong ?? 1 : ref.maxLeverageShort ?? 1) || 1));
   if (direction === 'short' && pairMax < 2) throw new ActionError('Kraken spot margin is not available for this pair on the short side.');
   const leverage = maxLeverageForStop(pairMax, member.settings.max_leverage, price, stopLoss);
+  if (live && direction === 'short' && leverage < 2) throw new ActionError('Stop loss is too far for a live short at 2x or more leverage.');
   const plan = planEntry(env, member.user_id, member.settings, sig, ref, price, cash, { direction, leverage, liveEx: ex });
   if (!plan.ok) throw new ActionError(plan.note);
   if (live && ex) {
@@ -511,8 +531,10 @@ export async function memberClose(env: Env, member: Member, id: number, percent:
   const pct = Math.min(100, Math.max(1, Number(percent) || 100));
   const ctx = makePriceContext(env);
   const ref = pos.symbol ? await ctx.bySymbol(pos.symbol) : null;
-  const price = ref ? await ctx.price({ ...ref, pair: pos.pair }) : null;
-  if (price === null) throw new ActionError('Kraken did not send a price. Try again in a moment.', 503);
+  const marketPrice = ref ? await ctx.price({ ...ref, pair: pos.pair }) : null;
+  if (marketPrice === null) throw new ActionError('Kraken did not send a price. Try again in a moment.', 503);
+  // Paper manual closes fill a little worse than the shown price when slippage is set.
+  const price = pos.mode === 'live' ? marketPrice : worseFill(marketPrice, pos.direction, member.settings.slippage_bps, 'exit');
   const livePrefix = pos.mode === 'live' ? 'Kraken order sent. ' : '';
   if (pos.mode === 'live') {
     const ex = await memberExchange(env, member.user_id);
@@ -754,6 +776,9 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
       last_watch_error: null,
     })),
     terminals: [],
+    tools: [],
+    bots: await loadBots(env, id),
+    botRuns: await loadBotRuns(env, id),
     analytics: { today: now.slice(0, 10), timezone: 'UTC', days: [], totals: {} as AppState['analytics']['totals'], note: '' },
     backups: { available: false, last_at: null, last_key: null, last_bytes: null, last_source: null, last_error: null, count: 0, keep: 0, note: '' },
     changes: changeRes.results.map(mapPostChange),

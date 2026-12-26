@@ -32,6 +32,8 @@ import { loadBoard } from './board';
 import { buildPeople } from './people';
 import { pollIntervalMs } from './sync';
 import { buildTerminalStatuses } from './terminals';
+import { buildToolStatuses } from './tools';
+import { loadBotRuns, loadBots } from './bots';
 import { userKeysStatus } from './keys';
 
 /** Run (or re-run) the AI review for one signal. The verdict is saved for display only. */
@@ -101,6 +103,18 @@ export function patchSettings(current: Settings, patch: Record<string, unknown>)
     const { min, max } = SETTING_LIMITS.fee_pct;
     if (!Number.isFinite(v) || v < min || v > max) throw new ActionError('Fee per side must be between 0% and 1%');
     next.fee_pct = round(v, 4);
+  }
+  if (patch.maker_fee_pct !== undefined) {
+    const v = Number(patch.maker_fee_pct);
+    const { min, max } = SETTING_LIMITS.maker_fee_pct;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError('Maker fee must be between 0% and 1%');
+    next.maker_fee_pct = round(v, 4);
+  }
+  if (patch.slippage_bps !== undefined) {
+    const v = Number(patch.slippage_bps);
+    const { min, max } = SETTING_LIMITS.slippage_bps;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError('Paper slippage must be between 0 and 100 bps');
+    next.slippage_bps = Math.round(v);
   }
   if (patch.follow_new !== undefined) next.follow_new = !!patch.follow_new;
   if (patch.poll_interval_sec !== undefined) {
@@ -370,6 +384,9 @@ export async function buildState(env: Env): Promise<AppState> {
 
   const freePaperCash = await paperCash(env, settings);
   const terminals = await buildTerminalStatuses(env);
+  const tools = await buildToolStatuses(env);
+  const bots = await loadBots(env, OWNER_ID);
+  const botRuns = await loadBotRuns(env, OWNER_ID);
   const analytics = await loadAnalytics(env);
   const backups = await buildBackupStatus(env);
 
@@ -400,6 +417,9 @@ export async function buildState(env: Env): Promise<AppState> {
     sync,
     channels,
     terminals,
+    tools,
+    bots,
+    botRuns,
     analytics,
     backups,
     changes,

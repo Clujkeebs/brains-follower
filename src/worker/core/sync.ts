@@ -23,6 +23,7 @@ import { fetchPreview, type PreviewPost } from '../telegram';
 import { checkAlerts } from './alerts';
 import { bumpAnalytics } from './analytics';
 import { maybeRunDailyBackup } from './backups';
+import { runBots } from './bots';
 import { loadChannels } from './channels';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
 import { followSignal } from './follow';
@@ -168,6 +169,12 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
         await checkAlerts(env);
       } catch (e) {
         errors.push(`Price alerts: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      try {
+        const bots = await runBots(env);
+        if (bots.errors.length > 0) errors.push(`Bots: ${bots.errors.join(' | ')}`);
+      } catch (e) {
+        errors.push(`Bots: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
   } finally {

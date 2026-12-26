@@ -17,6 +17,8 @@
 //   live_log        every live Kraken call (visible in Settings)
 //   user_ai         each person's own AI key (encrypted with AES-GCM; never sent back)
 //   user_exchange   each person's own Kraken API key (encrypted; trade-only, never sent back)
+//   bots            custom rule bots per desk (owner and members)
+//   bot_runs        log of bot trade attempts (triggered, skipped, failed)
 
 import type { D1Database, Env } from './env';
 import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
@@ -28,6 +30,8 @@ export const DEFAULT_SETTINGS: Settings = {
   tp_weights: [...DEFAULT_BOT_SETTINGS.tp_weights],
   starting_equity: DEFAULT_BOT_SETTINGS.starting_equity,
   fee_pct: DEFAULT_BOT_SETTINGS.fee_pct,
+  maker_fee_pct: DEFAULT_BOT_SETTINGS.maker_fee_pct,
+  slippage_bps: DEFAULT_BOT_SETTINGS.slippage_bps,
   poll_interval_sec: DEFAULT_BOT_SETTINGS.poll_interval_sec,
   position_size_pct: DEFAULT_BOT_SETTINGS.position_size_pct,
   risk_cap_pct: DEFAULT_BOT_SETTINGS.risk_cap_pct,
@@ -275,6 +279,43 @@ const SCHEMA = [
     key_hint TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
   )`,
+  // Custom rule bots. Every row is scoped by user_id (the owner uses @owner).
+  `CREATE TABLE IF NOT EXISTS bots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    side TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    trigger_price REAL,
+    trigger_pct REAL,
+    amount REAL,
+    leverage INTEGER NOT NULL DEFAULT 0,
+    stop_pct REAL NOT NULL,
+    tp_pct REAL NOT NULL,
+    cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+    one_shot INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_note TEXT,
+    last_attempt_at TEXT,
+    last_trade_at TEXT,
+    trades_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bots_user ON bots(user_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_bots_enabled ON bots(enabled)`,
+  `CREATE TABLE IF NOT EXISTS bot_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL,
+    trade_id INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bot_runs_user ON bot_runs(user_id, id)`,
 ];
 
 let schemaReady = false;
@@ -430,7 +471,9 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
         ? stored.tp_weights.map((x) => num(x, 0)).filter((x) => x > 0)
         : [...DEFAULT_SETTINGS.tp_weights],
     starting_equity: num(stored.starting_equity, DEFAULT_SETTINGS.starting_equity),
-    fee_pct: num(stored.fee_pct, DEFAULT_SETTINGS.fee_pct),
+    fee_pct: clampNumber(num(stored.fee_pct, DEFAULT_SETTINGS.fee_pct), 0, 1),
+    maker_fee_pct: clampNumber(num(stored.maker_fee_pct, DEFAULT_SETTINGS.maker_fee_pct), 0, 1),
+    slippage_bps: Math.round(clampNumber(num(stored.slippage_bps, DEFAULT_SETTINGS.slippage_bps), 0, 100)),
     poll_interval_sec: Math.round(clampNumber(num(stored.poll_interval_sec, pollDefault), 30, 3600)),
     position_size_pct: clampNumber(num(stored.position_size_pct, DEFAULT_SETTINGS.position_size_pct), 1, 100),
     risk_cap_pct: clampNumber(num(stored.risk_cap_pct, DEFAULT_SETTINGS.risk_cap_pct), 0.1, 100),

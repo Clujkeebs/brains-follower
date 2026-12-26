@@ -91,11 +91,14 @@ describe('sizePosition (cash only, no leverage)', () => {
     expect(r.riskAmount).toBe(50);
   });
 
-  it('refuses short trades at 1x: a short needs spot margin (2x or more)', () => {
-    const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 105, direction: 'short' });
-    expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/need margin/);
-    expect(r.qty).toBe(0);
+  it('sizes a 1x short like cash: margin = notional, no liquidation price', () => {
+    // Paper and bots are perp style: a 1x short is allowed. Live shorts keep the venue 2x rule.
+    const r = sizePosition({ cash: 50, entryPrice: 100, stopLoss: 105, direction: 'short', feePct: 0.26 });
+    expect(r.ok).toBe(true);
+    expect(r.leverageUsed).toBe(1);
+    expect(r.notional).toBeCloseTo(50 / 1.0026, 8);
+    expect(r.qty).toBeCloseTo(50 / 1.0026 / 100, 10);
+    expect(r.liquidationPrice).toBeUndefined();
   });
 
   it('uses leverage: margin = budget / (1 + fee * L), notional = margin * L', () => {

@@ -1,6 +1,7 @@
 // Position tracking (stop / target hits, AI fill rescue for old pending orders) and manual actions on positions and signals.
 
 import { allocateTakeProfits, evaluateCandle, feeFor, pnlForQty, round, type Candle, type PositionLike } from '../../lib/engine';
+import { worseFill } from '../../lib/fees';
 import type { PositionRow, Settings, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, addLiveLog, ensureSchema, getJsonMeta, loadSettings, mapPosition, mapSignal, setMeta } from '../db';
@@ -10,6 +11,7 @@ import { ActionError, PENDING_TTL_MS } from './common';
 import { followSignal } from './follow';
 import { processLiveExitQueue, queueLiveExit } from './live';
 import { rescuePendingEntry } from './rescue';
+import { notifyTools } from './tools';
 import { cancelPendingManual, checkManualPending } from './trade';
 
 /** With no dashboard open, an unchanged trade is saved at most this often. Each check still evaluates every candle. */
@@ -212,6 +214,15 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
       });
     }
   }
+  // Tell the owner's connected tools when a trade closes (stop, target or full close).
+  if (closed) {
+    await notifyTools(
+      env,
+      'trade_closed',
+      { position_id: pos.id, pair: pos.pair, direction: pos.direction, price: currentPrice, pnl: round(state.realizedPnl, 4), reason: closeReason, mode: pos.mode },
+      `${pos.pair} ${pos.direction} closed at ${currentPrice} (${String(closeReason || 'closed').replace(/_/g, ' ')}, ${pos.mode}). Total PnL ${round(state.realizedPnl, 4)} USD.`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +270,9 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
     if (!r.ok) throw new ActionError(`Kraken ${side === 'BUY' ? 'buy (short close)' : 'sell'} failed: ${r.error}`, 502);
   }
   const ref = await refForPosition(env, pos, ctx);
-  const price = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
+  const marketPrice = ref ? (await ctx.price(ref)) ?? pos.current_price ?? pos.entry_price : pos.current_price ?? pos.entry_price;
+  // Paper manual closes fill a little worse than the shown price when slippage is set.
+  const price = pos.mode === 'live' ? marketPrice : worseFill(marketPrice, pos.direction, settings.slippage_bps, 'exit');
   const { closeQty, pnl, fee, remaining, fully } = planClose(pos, pct, price, settings.fee_pct);
   await env.DB.prepare(
     `UPDATE positions SET qty = ?, realized_pnl = ?, fees = ?, current_price = ?, status = ?, closed_at = ?, close_reason = ?, updated_at = ? WHERE id = ?`,
@@ -283,6 +296,12 @@ export async function closePositionManual(env: Env, id: number, percent = 100, r
     pnl,
     message: `${fully ? 'Closed' : `Closed ${pct}%`} at ${price} (${reason.replace(/_/g, ' ')}). PnL ${round(pnl, 4)}.`,
   });
+  await notifyTools(
+    env,
+    'trade_closed',
+    { position_id: pos.id, pair: pos.pair, direction: pos.direction, price, pnl: round(pnl, 4), reason, partial: !fully, percent: pct, mode: pos.mode },
+    `${fully ? 'Closed' : `Closed ${pct}% of`} ${pos.pair} ${pos.direction} at ${price} (${reason.replace(/_/g, ' ')}, ${pos.mode}). PnL ${round(pnl, 4)} USD.`,
+  );
   return getPosition(env, id);
 }
 
