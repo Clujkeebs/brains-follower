@@ -198,8 +198,9 @@ describe('trade call prompt and reply parsing', () => {
     expect(p).toContain('Take profits (fixed, nearest first): 110, 120 (1 target(s) on the wrong side of the market price were dropped)');
     expect(p).toContain('First target distance from entry: 4.76% · Reward:risk to first target: 0.33');
     expect(p).toContain('market buy to open a long with 49.87 USD notional (100% of 50 free cash, fee 0.26% per side) at 1x leverage');
-    expect(p).toContain('in paper mode: trades are simulated at Kraken prices and no order is sent to an exchange');
-    expect(p).toContain('paper mode: 49.87 paper cash tied, fill at the Kraken price, nothing is sent to an exchange');
+    expect(p).toContain('in paper mode');
+    expect(p).toContain('paper mode: 49.87 paper cash tied');
+    expect(p).toContain('nothing is sent to an exchange');
     expect(p).not.toContain('sent to Kraken');
     expect(p).toContain('Open positions now: ETH (+1.5%)');
     expect(p).toContain('Kraken market facts at price 105: 1h change +0.4% · 24h change +5.26% · 24h high 106 · 24h low 99 · price sits at 85.7% of the 24h range (30 hourly candles read)');

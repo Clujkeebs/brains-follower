@@ -485,7 +485,7 @@ describe('custom bots', () => {
   });
 
   it('uses max leverage when leverage is 0, respects cooldown, and runs 24h change bots', async () => {
-    // Short with leverage 0 = the most allowed for the stop distance (BTC short pair max 15x, cap 20x, stop 3% -> 15x).
+    // Short with leverage 0 = the most allowed for the stop distance (mock BTC short pair max 15x, cap 20x, stop 3% -> 15x).
     const short = await createBot('owner', { coin: 'BTC', side: 'short', trigger: 'price_above', trigger_price: 95, amount: 50, stop_pct: 3, tp_pct: 5, cooldown_minutes: 30 });
     expect(short.status, short.text).toBe(200);
     const shortId = short.data.id as number;

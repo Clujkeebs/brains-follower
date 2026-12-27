@@ -169,7 +169,7 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
     const wanted = Number(body.leverage);
     if (!Number.isFinite(wanted) || !Number.isInteger(wanted) || wanted < 1 || wanted > levCap) {
-      throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the pair maximum for ${ref.pair} and the stop distance)`);
+      throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the leverage limit for ${ref.pair} in this mode and the stop distance)`);
     }
     if (live && !perpVenue && direction === 'short' && wanted < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
     leverage = wanted;

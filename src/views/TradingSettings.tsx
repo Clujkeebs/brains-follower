@@ -140,12 +140,23 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           <p className="consequence">
             With {fmtUsd(free)} free, the next trade opens up to <b className="num">{fmtUsd(spend)}</b> notional
             {lev > 1 ? (
-              <>
-                {' '}
-                at up to <b className="num">{lev}x</b> leverage (margin tied: <b className="num">{fmtUsd(spend / lev)}</b>)
-              </>
-            ) : (
+              live && perp ? (
+                <>
+                  {' '}
+                  at up to <b className="num">{lev}x</b> leverage (margin tied: <b className="num">{fmtUsd(spend / lev)}</b>)
+                </>
+              ) : (
+                <>
+                  {' '}
+                  at up to <b className="num">{Math.min(lev, 10)}x</b> leverage on Kraken (margin tied from{' '}
+                  <b className="num">{fmtUsd(spend / Math.min(lev, 10))}</b>
+                  {lev > 10 ? `; Kraken lists at most 10x, your cap is ${lev}x` : ''})
+                </>
+              )
+            ) : live && !perp ? (
               ' at 1x cash only'
+            ) : (
+              ' at 1x leverage'
             )}
             {cap < 100 && free !== null ? (
               <>
@@ -166,7 +177,7 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           <NumField label="Most new trades a day" min={0} max={100} value={d.max_trades_per_day} onChange={(v) => set({ max_trades_per_day: v })} help="Counted by UTC day. 0 means no limit." />
         </div>
         <p className="meta">
-          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper trades are perp style (margin × leverage = notional) and allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Paper signals the desk follows on its own keep Kraken&apos;s pair limits: the most leverage Kraken lists for the pair (1x where Kraken lists no margin), and short signals there are skipped. Kraken lists at most 10x on any pair. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
+          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper trades are perp style (margin × leverage = notional) and allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Signals the desk follows (automatically or with Approve &amp; follow) keep Kraken&apos;s pair limits: the most leverage Kraken lists for the pair (1x where Kraken lists no margin), and short signals there are skipped. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
         </p>
       </fieldset>
 

@@ -84,11 +84,11 @@ function factsLines(b: ExecBrief): string[] {
   const lev = Math.max(1, Math.floor(Number(b.leverage ?? 1) || 1));
   const margin = b.orderNotional / lev;
   const perp = b.venue === 'bybit';
-  const paper = b.mode !== 'live';
+  const paper = b.mode === 'paper';
   const V = perp ? 'Bybit' : 'Kraken';
   // Paper trades are simulated: no order goes to an exchange, and the facts say so.
   const venueRule = paper
-    ? `paper mode: ${fmt(margin)} paper cash tied, fill at the ${V} price, nothing is sent to an exchange`
+    ? `paper mode: ${fmt(margin)} paper cash tied, fill at the ${V} market price (paper slippage, if set, applies), nothing is sent to an exchange`
     : perp
       ? `Bybit perpetual: ${fmt(margin)} margin tied, max leverage for this pair, sent to Bybit`
       : `Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken`;

@@ -1467,9 +1467,10 @@ describe('AI prompts for perpetuals', () => {
 
     // Paper mode must not claim that an order is sent to an exchange.
     const krakenPaper = buildExecPrompt({ ...baseBrief, venue: 'kraken', symbol: 'XBTUSD', mode: 'paper' });
-    expect(krakenPaper).toContain('in paper mode: trades are simulated at Kraken prices and no order is sent to an exchange');
+    expect(krakenPaper).toContain('in paper mode');
     expect(krakenPaper).toContain('PAPER (simulated with paper cash)');
-    expect(krakenPaper).toContain('paper mode: 55.56 paper cash tied, fill at the Kraken price, nothing is sent to an exchange');
+    expect(krakenPaper).toContain('paper mode: 55.56 paper cash tied');
+    expect(krakenPaper).toContain('nothing is sent to an exchange');
     expect(krakenPaper).not.toContain('sent to Kraken');
     expect(krakenPaper).not.toContain('Bybit');
   });

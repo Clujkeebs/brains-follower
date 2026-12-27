@@ -8,7 +8,7 @@ mode is the default. Live mode is opt-in. Open core, MIT licensed.
 - **Any channel**: add public Telegram channels in the dashboard (`@name`, handle or `t.me` link). No Telegram login, no API key, no private groups, no messages sent.
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
 - **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
-- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage the venue allows for the pair and side (Kraken lists at most 10x on any pair; BTC/USD, ETH/USD and SOL/USD are 10x), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper fills at Kraken prices with perp-style sizing (margin × leverage = notional). Paper signals the desk follows on its own keep Kraken's pair limits: the most leverage Kraken lists for the pair, 1x where Kraken lists no margin, and short signals are skipped there. Paper trades you open by hand (ticket, bots, agent) allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Live trading follows the live venue: Kraken keeps its spot-margin rules (pairs without margin stay at 1x cash, and short signals on them are skipped); Bybit (`EXCHANGE=bybit`) uses USDT linear perpetuals, so long and short work from 1x to 20x and funding paid or received is booked to each live position.
+- **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage the venue allows for the pair and side (Kraken lists at most 10x on any pair; BTC/USD, ETH/USD and SOL/USD are 10x), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper fills at Kraken prices with perp-style sizing (margin × leverage = notional). Paper signals the desk follows (automatically or with Approve & follow) keep Kraken's pair limits: the most leverage Kraken lists for the pair, 1x where Kraken lists no margin, and short signals are skipped there. Paper trades you open by hand (ticket, bots, agent) allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Live trading follows the live venue: Kraken keeps its spot-margin rules (pairs without margin stay at 1x cash, and short signals on them are skipped); Bybit (`EXCHANGE=bybit`) uses USDT linear perpetuals, so long and short work from 1x to 20x and funding paid or received is booked to each live position.
 - **Trade ticket**: open a market or limit order by hand on any live-venue market (a Kraken pair or a Bybit USDT perpetual), long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on the venue too).
 - **Copy trading on your own account**: each member can add their own API key for the site's live venue (Kraken or Bybit) and turn on live mode. The shared AI call then sends the same trade to every live member's own account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
 - **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own exchange key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
@@ -384,11 +384,13 @@ price; default 0), auto-follow on/off, poll interval, position size (% of free c
 cap, **max leverage** (1–20, default 20). The fee simulator at the bottom of Settings →
 Trading shows what fees, slippage and funding do to one leveraged trade before you save.
 
-Each trade uses the most leverage the venue allows for the market and the side (Kraken lists at
-most 10x on any pair: BTC/USD, ETH/USD and SOL/USD are 10x; Bybit perpetuals go up to the symbol's
-cap, at most 20x here), capped by **max leverage** and by the stop loss: leverage
-never exceeds `0.9 × entry ÷ stop distance`, so a stop hit loses less than the margin. On a Kraken site, if a
-pair has no margin on Kraken, a long trade uses 1x cash and a short trade is skipped. On a Bybit site (`EXCHANGE=bybit`) every market is a USDT linear perpetual: long and short work from 1x, the order quantity is rounded down to the symbol's quantity step, and funding paid or received is booked to the live position.
+Each followed signal and live trade uses the most leverage the venue allows for the market and the
+side (Kraken lists at most 10x on any pair: BTC/USD, ETH/USD and SOL/USD are 10x; Bybit perpetuals
+go up to the symbol's cap, at most 20x here), capped by **max leverage** and by the stop loss:
+leverage never exceeds `0.9 × entry ÷ stop distance`, so a stop hit loses less than the margin.
+Hand-opened paper trades (ticket, bots, agent) use the Kraken pair's limit with a 2x floor and also
+allow 1x shorts. On a Kraken site, a followed signal or live trade on a pair with no margin uses 1x
+cash for a long, and a short is skipped. On a Bybit site (`EXCHANGE=bybit`) every market is a USDT linear perpetual: long and short work from 1x, the order quantity is rounded down to the symbol's quantity step, and funding paid or received is booked to the live position.
 
 ## How the AI trader works
 
@@ -413,7 +415,7 @@ separate, display-only opinion.
 ## Live trading and copy trading (Kraken spot margin or Bybit perpetuals, opt-in)
 
 Paper trading, the fee simulator and bots use perp-style leverage math: margin × leverage =
-notional and fees on the notional on both sides. Paper signals the desk follows on its own use
+notional and fees on the notional on both sides. Paper signals the desk follows (automatically or with Approve & follow) use
 Kraken's pair limits: leverage is the most Kraken lists for the pair (at most 10x), capped by
 **max leverage** and the stop loss; a pair without margin trades long at 1x, and short signals on
 it are skipped. Paper trades you open by hand (ticket, bots, agent) allow shorts on every paper

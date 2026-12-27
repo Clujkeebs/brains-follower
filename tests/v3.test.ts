@@ -219,7 +219,7 @@ describe('max leverage and shorts', () => {
     const row = raw.prepare('SELECT * FROM signals WHERE id = 1').get() as Record<string, unknown>;
     await followSignal(env, settings, mapSignal(row), makePriceContext(env));
     const pos = ownerPos();
-    // leverage_sell tops out at 15x; 0.9 * (100 / 5) = 18x, so the pair maximum 15x is used.
+    // The mock pair data lists 15x on the short side; 0.9 * (100 / 5) = 18x, so the pair maximum 15x is used.
     expect(pos).toMatchObject({ status: 'open', direction: 'short', leverage: 15, leverage_used: 15, stop_loss: 105 });
     expect(pos.margin).toBeCloseTo(1000 / (1 + 0.0026 * 15), 6);
     expect(pos.qty).toBeCloseTo(pos.notional / 100, 8);
