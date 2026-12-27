@@ -652,8 +652,11 @@ const HTML_HEADERS: Record<string, string> = {
   'x-frame-options': 'SAMEORIGIN',
   'strict-transport-security': 'max-age=31536000',
   'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  // The site host adds the Cloudflare Web Analytics beacon (a module script pinned by SRI) to
+  // served pages. Allow only that script host and its report endpoint so pages load with no
+  // browser console errors.
   'content-security-policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+    "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
 };
 
 function decoy(): Response {

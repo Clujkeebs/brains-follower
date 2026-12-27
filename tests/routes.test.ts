@@ -407,7 +407,10 @@ describe('errors and page gate', () => {
     const page = await call(`/s/${GATE}/`);
     expect(page.status).toBe(200);
     expect(await page.text()).toBe(HTML);
-    expect(page.headers.get('content-security-policy')).toContain("script-src 'self'");
+    const csp = page.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("script-src 'self' https://static.cloudflareinsights.com");
+    expect(csp).toContain("connect-src 'self' https://cloudflareinsights.com");
+    expect(csp).toContain("object-src 'none'");
     expect(page.headers.get('x-robots-tag')).toContain('noindex');
     const root = await call('/');
     expect(root.status).toBe(200);

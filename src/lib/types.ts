@@ -255,7 +255,7 @@ export interface Settings {
   position_size_pct: number;
   /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */
   risk_cap_pct: number;
-  /** Upper limit for leverage (1-20). Every trade uses the most Kraken allows for the coin, up to this. */
+  /** Upper limit for leverage (1-20). Every trade uses the most the venue allows for the coin (Kraken lists at most 10x; Bybit perpetuals go up to 20x), up to this. */
   max_leverage: number;
   /** Per-channel on/off overrides: handle -> true/false. The channel list itself lives in D1 (Settings → Channels). */
   channels: Record<string, boolean>;

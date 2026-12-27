@@ -312,7 +312,7 @@ export async function enableLive(env: Env, confirmTradeOnly: unknown): Promise<S
   };
   const levNote = isPerpVenue(env)
     ? `Trades use ${info.name} perpetual leverage from 1x to ${settings.max_leverage}x, long or short. Funding paid or received is booked to each live position.`
-    : `Trades use the most leverage Kraken allows for each coin, up to ${settings.max_leverage}x.`;
+    : `Trades use the most leverage Kraken lists for each coin (at most 10x on any pair), up to ${settings.max_leverage}x.`;
   await addLiveLog(
     env,
     'live_enabled',

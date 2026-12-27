@@ -31,7 +31,7 @@ export interface SizeResult {
   liquidationPrice?: number;
 }
 
-/** Highest leverage the desk accepts (Kraken spot margin tops out at 20x on BTC/USD). */
+/** Highest leverage the desk accepts. Kraken spot margin lists at most 10x on any pair (BTC/USD is 10x); only Bybit perpetuals can reach 20x. */
 export const MAX_LEVERAGE = 20;
 /** A stop must sit inside this share of the liquidation distance, leaving room for fees and slippage. */
 export const LIQUIDATION_BUFFER = 0.9;

@@ -6,8 +6,9 @@
 // saved from the dashboard.
 //
 // Rules baked into the defaults:
-//  - Max leverage: every trade uses the most Kraken allows for that coin, up to 20x
-//    (spot margin). A coin without margin uses 1x. Short trades need margin (2x or more).
+//  - Max leverage: every trade uses the most the venue allows for that coin, up to the 20x
+//    desk limit. Kraken spot margin lists at most 10x on any pair (BTC/USD is 10x). A coin
+//    without margin uses 1x. Short signals need margin (2x or more).
 //  - Position size 100% = the margin used per trade is the whole free cash.
 //  - Paper mode by default: live mode needs exchange keys, a trade-only confirm and a manual opt-in.
 
@@ -22,7 +23,7 @@ export const DEFAULT_BOT_SETTINGS = {
   position_size_pct: 100,
   /** Max % of free cash that may be lost at the stop (0.1-100). 100 = no extra cap. */
   risk_cap_pct: 100,
-  /** Upper limit for leverage (1-20). Each trade uses the most Kraken allows for the coin, up to this. */
+  /** Upper limit for leverage (1-20). Each trade uses the most the venue allows for the coin (Kraken lists at most 10x; Bybit perpetuals go up to 20x), up to this. */
   max_leverage: 20,
   /** Take-profit split weights, nearest first. The last target takes the rest. */
   tp_weights: [50, 30] as number[],

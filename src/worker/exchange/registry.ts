@@ -77,7 +77,7 @@ export function getExchangeInfo(env: Env): ExchangeInfo {
       missing,
       canTrade: true,
       note:
-        'Kraken spot via api.kraken.com, with spot margin. Each trade uses the most leverage Kraken allows for the coin (up to 20x, set in Settings → Trading) and pays margin from the free USD/USDT/USDC cash. Long and short trades and limit orders are supported. A margin order needs a margin-enabled Kraken account and a margin-enabled pair; pairs without margin use 1x and cannot short. Built from the public Kraken REST docs; margin and limit orders were not tested with real money in this build. Key permissions: Query Funds, Query Open/Closed Orders, Create & modify orders, Cancel/Close Orders. Never enable withdrawals.',
+        'Kraken spot via api.kraken.com, with spot margin. Each trade uses the most leverage Kraken lists for the coin (Kraken lists at most 10x on any pair, for example 10x on BTC/USD), capped by Settings → Trading (20x max; only Bybit perpetuals can reach 20x), and pays margin from the free USD/USDT/USDC cash. Long and short trades and limit orders are supported. A margin order needs a margin-enabled Kraken account and a margin-enabled pair; pairs without margin use 1x and cannot short. Built from the public Kraken REST docs; margin and limit orders were not tested with real money in this build. Key permissions: Query Funds, Query Open/Closed Orders, Create & modify orders, Cancel/Close Orders. Never enable withdrawals.',
       cash: null,
       cashError: null,
     };

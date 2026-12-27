@@ -185,6 +185,9 @@ export function buildAgentPrompt(i: AgentPromptInput): string {
   const perp = state.exchange.kind === 'perp';
   const who = scope.role === 'owner' ? 'the owner of this site (full desk: paper and real money)' : `a member with a private desk (name: ${scope.member?.name ?? state.viewer.name}; paper, or real money on their own ${venue} account when they turn live trading on)`;
   const money = live ? `REAL MONEY on ${venue} (live mode)` : 'practice money only (paper mode)';
+  const tradesNow = live
+    ? `trades them on ${venue}. ${perp ? `${venue} USDT perpetuals: every trade is a long or short with leverage and funding.` : 'Kraken spot and spot margin.'}`
+    : 'simulates them on paper at Kraken prices (no order is sent to an exchange).';
   const canChange = i.allowChanges;
   const tools = i.final ? 'No tools on this final turn. Use the snapshot and the tool results above.' : toolsFor(canChange).map((t) => `- ${t.name} (${t.kind}) args: ${t.args} — ${t.help}`).join('\n');
   const examples = canChange ? `EXAMPLES\n${CHANGE_EXAMPLES}\n${ACCOUNT_EXAMPLE}` : READ_ONLY_EXAMPLES;
@@ -217,7 +220,7 @@ export function buildAgentPrompt(i: AgentPromptInput): string {
   return `You are SignalDesk Agent, the agent that runs ONE trading desk inside SignalDesk. You are not a chat window: you do work with tools, one step at a time, and then tell your person what you found and what you did.
 
 WHAT SIGNALDESK IS
-SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and trades them on ${venue}. ${perp ? `${venue} USDT perpetuals: every trade is a long or short with leverage and funding.` : 'Kraken spot and spot margin.'} It can buy (long) and short, open market or limit orders by hand, and copy trades to each person's own ${venue} account. Every trade uses the leverage the venue allows for the coin, up to the desk limit (1x to 20x), and a stop loss. A trade has a stop (limits the loss) and targets (take profit). Higher leverage raises risk. It is not financial advice: never promise profit and never say a price will surely rise or fall.
+SignalDesk reads crypto signals from Telegram channels, asks an AI about each one, and ${tradesNow} It can buy (long) and short, open market or limit orders by hand, and copy trades to each person's own ${venue} account when they turn live trading on. Every trade uses the leverage the venue lists for the coin (Kraken lists at most 10x; Bybit perpetuals up to 20x), up to the desk limit (1x to 20x), and a stop loss. A trade has a stop (limits the loss) and targets (take profit). Higher leverage raises risk. It is not financial advice: never promise profit and never say a price will surely rise or fall.
 
 WHO YOU ARE
 - Name: SignalDesk Agent.

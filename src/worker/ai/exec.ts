@@ -34,7 +34,7 @@ export interface ExecBrief {
   mode: 'paper' | 'live';
   /** Trade direction from the signal. */
   direction?: 'long' | 'short';
-  /** Leverage the desk will use (the most Kraken allows for the pair, up to the desk limit). */
+  /** Leverage the desk will use (the most the venue allows for the pair, up to the desk limit). */
   leverage?: number;
   signalEntryType: string | null;
   signalEntry: number | null;
@@ -84,10 +84,14 @@ function factsLines(b: ExecBrief): string[] {
   const lev = Math.max(1, Math.floor(Number(b.leverage ?? 1) || 1));
   const margin = b.orderNotional / lev;
   const perp = b.venue === 'bybit';
+  const paper = b.mode !== 'live';
   const V = perp ? 'Bybit' : 'Kraken';
-  const venueRule = perp
-    ? `Bybit perpetual: ${fmt(margin)} margin tied, max leverage for this pair, sent to Bybit`
-    : `Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken`;
+  // Paper trades are simulated: no order goes to an exchange, and the facts say so.
+  const venueRule = paper
+    ? `paper mode: ${fmt(margin)} paper cash tied, fill at the ${V} price, nothing is sent to an exchange`
+    : perp
+      ? `Bybit perpetual: ${fmt(margin)} margin tied, max leverage for this pair, sent to Bybit`
+      : `Kraken spot margin: ${fmt(margin)} margin tied, max leverage for this pair, sent to Kraken`;
   const lines = [
     `Pair: ${b.pair} (${b.symbol}) · Direction: ${dir === 'short' ? 'SHORT (sell to open, profit when price falls)' : 'LONG (buy, profit when price rises)'} · Mode: ${b.mode === 'live' ? `LIVE (real ${V} order)` : 'PAPER (simulated with paper cash)'}`,
     `Signal entry type: ${b.signalEntryType ?? 'unknown'}${b.signalEntry !== null ? ` (signal limit price ${b.signalEntry})` : ''} → filled at MARKET at the current price ${b.market ? fmt(b.market.price, 8) : 'unknown'}`,
@@ -156,7 +160,9 @@ export function buildExecPrompt(b: ExecBrief): string {
   const intro =
     b.venue === 'bybit'
       ? 'You are the trader of an automated crypto signal desk on a Bybit USDT perpetual account (long or short, 1x to 20x leverage, funding paid or received). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.'
-      : 'You are the trader of an automated crypto signal desk on a Kraken spot account (cash or spot margin). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.';
+      : b.mode === 'paper'
+        ? 'You are the trader of an automated crypto signal desk in paper mode: trades are simulated at Kraken prices and no order is sent to an exchange. You make the call and the desk opens or skips the simulated trade. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.'
+        : 'You are the trader of an automated crypto signal desk on a Kraken spot account (cash or spot margin). You make the call and the desk executes it. Your one decision: execute this trade now at market, or skip it. Higher leverage raises risk: judge the setup as it is, never assume the trade will win.';
   return [
     intro,
     '',

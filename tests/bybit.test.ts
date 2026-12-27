@@ -1458,11 +1458,20 @@ describe('AI prompts for perpetuals', () => {
     expect(bybit).toContain('USDT perpetual, 1x to 20x');
     expect(bybit).not.toContain('Kraken');
 
-    const kraken = buildExecPrompt({ ...baseBrief, venue: 'kraken', symbol: 'XBTUSD', mode: 'paper' });
-    expect(kraken).toContain('Kraken spot account (cash or spot margin)');
-    expect(kraken).toContain('Kraken market facts at price 100');
-    expect(kraken).toContain('Kraken spot margin');
-    expect(kraken).not.toContain('Bybit');
+    const krakenLive = buildExecPrompt({ ...baseBrief, venue: 'kraken', symbol: 'XBTUSD', mode: 'live' });
+    expect(krakenLive).toContain('Kraken spot account (cash or spot margin)');
+    expect(krakenLive).toContain('LIVE (real Kraken order)');
+    expect(krakenLive).toContain('Kraken market facts at price 100');
+    expect(krakenLive).toContain('sent to Kraken');
+    expect(krakenLive).not.toContain('Bybit');
+
+    // Paper mode must not claim that an order is sent to an exchange.
+    const krakenPaper = buildExecPrompt({ ...baseBrief, venue: 'kraken', symbol: 'XBTUSD', mode: 'paper' });
+    expect(krakenPaper).toContain('in paper mode: trades are simulated at Kraken prices and no order is sent to an exchange');
+    expect(krakenPaper).toContain('PAPER (simulated with paper cash)');
+    expect(krakenPaper).toContain('paper mode: 55.56 paper cash tied, fill at the Kraken price, nothing is sent to an exchange');
+    expect(krakenPaper).not.toContain('sent to Kraken');
+    expect(krakenPaper).not.toContain('Bybit');
   });
 
   it('describes Bybit perpetuals to the fill rescue AI and keeps Kraken wording by default', () => {

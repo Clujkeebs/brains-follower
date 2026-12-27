@@ -16,6 +16,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
   const perp = live && (pos.price_source === 'bybit' || state.exchange.kind === 'perp');
   const filled = pos.status === 'open' && pos.entry_price !== null;
   const lev = Math.max(1, Math.floor(Number(pos.leverage_used ?? pos.leverage ?? 1) || 1));
+  const levLabel = lev > 1 ? `${lev}x` : !live || perp ? '1x' : 'Cash 1x';
   const short = pos.direction === 'short';
   const pnl = openPnl(pos, state.settings.fee_pct);
   const r = pos.risk_amount > 0 && filled ? pnl / pos.risk_amount : null;
@@ -44,7 +45,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
         <div>
           <h3>
             {pos.pair} <span className={short ? 'down' : 'up'}>{short ? 'Short' : 'Long'}</span>{' '}
-            <Badge tone={lev > 1 ? 'info' : 'quiet'}>{lev > 1 ? `${lev}x` : perp ? '1x' : 'Cash 1x'}</Badge>
+            <Badge tone={lev > 1 ? 'info' : 'quiet'}>{levLabel}</Badge>
           </h3>
           <p className="meta">
             {sourceName(pos.channel, state.terminals)} · {shortTime(pos.filled_at ?? pos.created_at)}
@@ -72,7 +73,7 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
           ['Now', fmtPrice(pos.current_price)],
           ['Size', pos.notional ? fmtUsd(pos.notional) : 'Not filled'],
           ['Margin', pos.margin ? fmtUsd(pos.margin) : '—'],
-          ['Leverage', lev > 1 ? `${lev}x` : perp ? '1x' : 'Cash 1x'],
+          ['Leverage', levLabel],
           ['Lost if stopped', fmtUsd(pos.risk_amount)],
         ]}
       />

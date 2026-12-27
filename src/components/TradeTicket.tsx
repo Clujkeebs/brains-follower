@@ -10,7 +10,8 @@ const LIVE_OR_PAPER = (live: boolean, member: boolean, venue: string) =>
 
 /**
  * Manual trade ticket: buy (long) or sell (short), market or limit, on paper or live.
- * The server picks the most leverage the live venue allows for the coin and the stop, up to the desk cap,
+ * The server picks the most leverage the venue allows for the coin and the stop (Kraken's pair
+ * limit in paper mode, at least 2x; the live venue's limit in live mode), up to the desk cap,
  * unless a lower whole number is given here. A stop loss is always required.
  */
 export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: boolean; refresh: () => Promise<void> }) {
@@ -97,7 +98,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
                 Sell (short)
               </button>
             </div>
-            <small>{long ? 'Profit when the price rises.' : perp ? (live ? `Profit when the price falls. Opens a ${venue} short perpetual.` : 'Profit when the price falls. Paper uses perp-style leverage and allows 1x shorts.') : 'Profit when the price falls. Needs Kraken spot margin.'}</small>
+            <small>{long ? 'Profit when the price rises.' : !live ? 'Profit when the price falls. Paper allows shorts on every market, with 1x shorts too.' : perp ? `Profit when the price falls. Opens a ${venue} short perpetual.` : 'Profit when the price falls. Needs Kraken spot margin.'}</small>
           </div>
           <div className="field">
             <span>Order type</span>
@@ -136,7 +137,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
           <label className="field">
             <span>Leverage</span>
             <input className="input num" type="number" inputMode="numeric" min={1} max={cap} step={1} value={leverage} placeholder={`max (up to ${cap}x)`} onChange={(e) => setLeverage(e.target.value)} />
-            <small>Empty = the most {live ? venue : 'the desk'} allows for this coin and stop, up to {cap}x.{perp ? ' 1 = no leverage (shorts still allowed).' : ' 1 = cash only.'}</small>
+            <small>Empty = the most {live ? venue : 'the desk'} allows for this coin and stop, up to {cap}x.{live && !perp ? ' 1 = cash only.' : ' 1 = no leverage (shorts still allowed).'}</small>
           </label>
         </div>
         <p className="meta">

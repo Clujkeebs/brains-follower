@@ -159,14 +159,14 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
         <div className="grid">
           <NumField label="Size of each trade" unit="% of free cash" min={1} max={100} value={d.position_size_pct} onChange={(v) => set({ position_size_pct: v })} help="100% puts everything in one trade." />
           <NumField label="Most to lose at the stop" unit="% of free cash" min={0.1} max={100} step={0.1} value={d.risk_cap_pct} onChange={(v) => set({ risk_cap_pct: v })} help="Shrinks the trade to stay under this. 100% means no limit." />
-          <NumField label="Most leverage per trade" unit="× max" min={1} max={20} value={d.max_leverage} onChange={(v) => set({ max_leverage: v })} help={`Every trade uses the most leverage ${venue} allows for the coin, up to this cap. Higher leverage raises risk and can lose the margin quickly.${perp ? ' 1 = no leverage (shorts still allowed).' : ' 1 = cash only, no shorts.'}`} />
+          <NumField label="Most leverage per trade" unit="× max" min={1} max={20} value={d.max_leverage} onChange={(v) => set({ max_leverage: v })} help={`Every trade uses the most leverage ${live ? venue : 'Kraken'} lists for the coin, up to this cap. Kraken lists at most 10x on any pair (BTC/USD is 10x); only Bybit perpetuals reach 20x. Higher leverage raises risk and can lose the margin quickly.${live && !perp ? ' 1 = cash only, no shorts.' : ' 1 = no leverage.'}`} />
           <NumField label="AI must be at least" unit="% sure" min={0} max={100} value={d.min_ai_confidence_pct} onChange={(v) => set({ min_ai_confidence_pct: v })} help="0 accepts any AI yes." />
           <NumField label="Smallest reward for the risk" unit="× the risk" min={0} max={100} step={0.1} value={d.min_reward_risk} onChange={(v) => set({ min_reward_risk: v })} help="Distance to the first target, compared with the stop. 0 is off." />
           <NumField label="Most trades open at once" min={0} max={50} value={d.max_open_positions} onChange={(v) => set({ max_open_positions: v })} help="0 means no limit." />
           <NumField label="Most new trades a day" min={0} max={100} value={d.max_trades_per_day} onChange={(v) => set({ max_trades_per_day: v })} help="Counted by UTC day. 0 means no limit." />
         </div>
         <p className="meta">
-          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper mode is perp style: leverage and shorts work on every paper coin. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
+          Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper trades are perp style (margin × leverage = notional) and allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Paper signals the desk follows on its own keep Kraken&apos;s pair limits: the most leverage Kraken lists for the pair (1x where Kraken lists no margin), and short signals there are skipped. Kraken lists at most 10x on any pair. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
         </p>
       </fieldset>
 
