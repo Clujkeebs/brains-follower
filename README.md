@@ -16,6 +16,7 @@ mode is the default. Live mode is opt-in. Open core, MIT licensed.
 - **Tools (outbound)**: send desk events to Discord, Slack or any HTTPS webhook in Settings → Tools. Events: trade opened, limit order filled, trade closed, price alert, bot trade. Webhook calls carry the event name and a signing secret in headers. A tool that fails or times out (8 seconds) is marked on its card and does not fail a trade or an alert.
 - **Fee simulator (perps)**: a calculator in Settings → Trading. It uses margin × leverage = notional, charges maker or taker fees on the notional on both sides, and includes slippage, funding, breakeven price and approximate liquidation. Paper trading uses the same idea: resting limit orders pay the maker fee, and paper market fills (entries and manual closes) get the slippage you set.
 - **Custom bots**: rule bots on the owner desk and on member desks. A bot watches one coin (price at or below / at or above a level, or a 24h drop / rise in percent) and opens a leveraged long or short with your margin, leverage, stop %, target %, a cooldown and an optional one-shot pause. Bots run with the background sync and go through the normal trade ticket, so paper is the default and live needs live mode on with your own keys.
+- **Shadow book**: every clean signal the desk skips (the AI said skip, no AI model answered, or one of your desk rules blocked it) is followed on paper from the price at the skip, with the stop, targets, leverage and size the desk would have used. The Trades page shows what the skips saved or cost, split by AI skips, desk rules and missing AI answers. Paper only.
 - **Private data tools**: 14-day privacy-friendly usage counters in D1, and manual plus daily database backups in private R2 storage.
 - **Desk agent with tools**: SignalDesk Agent knows who it works for and uses scoped desk tools to read every trade, results, signals, prices, alerts and automations. It can close trades, move stops, follow or ignore signals, open trades, place and cancel limit orders, change settings and set up alerts and automations. With real money on, changes are allowed only in chat when you ask (live trades and limits go to your own Kraken or Bybit account with your own keys); the agent never changes desk rules on its own.
 - **Automations**: scheduled agent work such as a morning briefing, hourly trade check, signal triage or evening wrap. They run with the background check, record every run and its steps, and may change the desk only when you allow it. On live mode an automation that allows changes can trade with real money.
@@ -185,6 +186,45 @@ The number of bots you can keep and the cooldown keep bot trading small. In live
 uses the same live path as a manual ticket: the owner's Kraken or Bybit keys (whichever the site uses) or the member's own keys,
 with the normal live checks.
 
+## Shadow book
+
+The shadow book answers one question: **what would the signals the desk skipped have done?** It is
+paper only and lives on the owner desk. Nothing in it can open, change or close a trade.
+
+A clean signal that the desk sized and then did not trade gets a **shadow trade** at the same
+market price, stop, targets, leverage and size the desk would have used. The skip reasons are:
+
+| Reason | When it is recorded |
+| --- | --- |
+| AI said skip | The AI trade call answered SKIP (or reversed its locked call to SKIP) |
+| No AI answer | No AI model gave a usable answer, so the desk took no trade |
+| AI confidence rule | The re-check was EXECUTE below your minimum AI confidence |
+| Max open trades | Your max open positions rule blocked the trade |
+| Daily trade limit | Your max new trades per day rule blocked the trade |
+| Reward:risk rule | The reward:risk to the first target was below your minimum |
+
+Signals that are not tracked: repeats of an open trade, signals with no market or price, orders
+below the venue minimum, signals whose stop or targets are already past the market, manual
+approvals, and everything when automatic trading is off. A shadow trade is recorded once per
+signal. If you later approve that signal by hand, the shadow trade stays as the record of the
+first call.
+
+How a shadow trade is scored:
+
+- It runs through the same 1-minute candle check as a paper position: stop loss first when a
+  candle touches both the stop and a target, targets close their share of the quantity, and the
+  paper taker fee (`Settings → Trading`) is charged on entry and on every exit.
+- If neither the stop nor all targets are reached within **7 days**, the shadow trade closes at
+  the last price with the exit fee.
+- Open shadow trades show what they would be worth if they closed now.
+- Up to 30 shadow trades stay open at once, and the newest 60 closed ones are kept.
+
+Where to see it: **Trades → Shadow book** shows the total result in dollars (a negative total
+means the skips avoided a loss), a split by AI skips, desk rules and missing AI answers, and each
+shadow trade with the desk's own skip note. The **Desk** shows one line about the shadow book
+when at least one shadow trade has closed. The desk agent's `performance` tool returns the same
+numbers as `shadow_book`. Shadow trades are part of every database backup (`shadow_trades`).
+
 ## Usage analytics and backups
 
 The dashboard's **System** page shows:
@@ -279,7 +319,8 @@ each person gets a private practice desk with a short list of first steps.
   the desk snapshot, then calls one tool at a time until the job is done, and replies with what it
   checked and what it changed. Each reply shows the steps it took and what came back.
   - Read tools: `get_desk`, `list_trades` (every trade on the desk, paged), `performance` (win
-    rate, profit factor, best and worst trade, results by coin and channel), `list_signals`,
+    rate, profit factor, best and worst trade, results by coin and channel; on the owner desk
+    also the shadow book of skipped signals), `list_signals`,
     `market_price`, `list_alerts`, `list_automations`.
   - Change tools: `close_trade`, `move_stop`, `follow_signal`, `ignore_signal`,
     `open_trade`, `place_limit_order`, `cancel_order`, `update_settings`,
@@ -521,15 +562,16 @@ Errors come back as `{"error":"message"}` with a 4xx/5xx status.
 index.html              HTML shell (served by the Worker, never as a static file)
 src/config/             Defaults: channels, AI models, settings limits
 src/config/automations.ts  Ready-made automations and schedule wording
-src/worker/core/        sync, exec (AI call), follow, positions, channels store, state,
-                        agent (tool loop), agent-tools (desk tools), automations, agent-runner,
+src/worker/core/        sync, exec (AI call), follow, positions, shadow (shadow book), channels store,
+                        state, agent (tool loop), agent-tools (desk tools), automations, agent-runner,
                         terminals, tools (outbound connections), bots (custom rule bots), alerts
 src/worker/ai/          prompts, parsers, providers (kilo, pollinations, gemini, openai), models
 src/views/              Dashboard pages: Desk, Signals, Agent, Trades, System, Settings
 src/components/         Shared dashboard parts
 scripts/local.mjs       One-command local run: build, local password, server, scheduler
 src/styles/             Colours, layout and component styles
-src/lib/                Parser, sizing, PnL math, fee simulator (fees.ts), shared types
+src/lib/                Parser, sizing, PnL math, fee simulator (fees.ts), shadow book math (shadow.ts),
+                        shared types
 tests/                  Vitest tests, including every HTTP route group (in-memory SQLite / D1 stand-ins, mocked fetch)
 docs/OPEN_CORE.md       Open-core model
 pro/                    Reserved commercial tier (not MIT) — plan only

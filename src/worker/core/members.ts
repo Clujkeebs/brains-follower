@@ -916,6 +916,8 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     liveLog: [],
     alerts: await loadAlerts(env, id),
     board: await loadBoard(env, id),
+    // The shadow book follows the owner desk's AI and rules only.
+    shadow: null,
     agent: await agentOn(env, id),
     asked_agent: (await env.DB.prepare(`SELECT user_id FROM agent_chats WHERE user_id = ?`).bind(id).first()) !== null,
     keys,

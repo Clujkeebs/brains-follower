@@ -8,6 +8,7 @@ import { EquityChart } from '../components/EquityChart';
 import { FirstSteps } from '../components/FirstSteps';
 import { PositionCard } from '../components/PositionCard';
 import { Relay } from '../components/Relay';
+import { shadowCall } from '../components/ShadowBook';
 import { SignalCard } from '../components/SignalCard';
 import { TradeTicket } from '../components/TradeTicket';
 import { Empty, Section, signTone } from '../components/ui';
@@ -34,6 +35,7 @@ export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppS
   const review = state.signals.filter((s) => s.follow_status === 'needs_review');
   const latest = state.signals.filter((s) => s.kind === 'signal' && s.follow_status !== 'needs_review').slice(0, 2);
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
+  const shadowLine = state.shadow && state.shadow.closed > 0 ? shadowCall(state.shadow) : null;
   const [balanceOpen, setBalanceOpen] = useState(false);
 
   return (
@@ -78,6 +80,15 @@ export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppS
       {state.viewer.role === 'member' && <FirstSteps state={state} go={go} />}
 
       <Relay state={state} now={now} />
+
+      {shadowLine && (
+        <button type="button" className="shadow-teaser" onClick={() => go('trades')}>
+          <span className="shadow-teaser-kicker">Shadow book</span>
+          <span className="shadow-teaser-call">
+            <b className={shadowLine.tone}>{shadowLine.text}</b> <span className="meta">See the trades the desk skipped</span>
+          </span>
+        </button>
+      )}
 
       {review.length > 0 && (
         <Section title={`Needs your review (${review.length})`}>

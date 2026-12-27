@@ -27,6 +27,8 @@ Everything in the core repository is MIT licensed (see root `LICENSE`):
 - Perp-style fee simulator and paper maker fee, slippage and funding math.
 - Custom rule bots on the owner desk and member desks (price and 24h change triggers,
   leverage, stop and target percent, cooldown, one shot).
+- Shadow book on the owner desk: clean signals the desk skipped (AI skip, no AI answer, or a
+  desk rule) are followed on paper so the owner sees what each skip saved or cost.
 - The full dashboard UI, API, D1 schema and tests.
 
 You can self-host it, fork it, rebrand it, embed it in a service, or run it for your own

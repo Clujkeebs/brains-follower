@@ -5,6 +5,7 @@ import { fmtPct, fmtR, fmtSignedUsd, fmtUsd } from '../lib/format';
 import { Board } from '../components/Board';
 import { EquityChart } from '../components/EquityChart';
 import { PositionCard } from '../components/PositionCard';
+import { ShadowBook } from '../components/ShadowBook';
 import { TradeRow } from '../components/TradeRow';
 import { Empty, Facts, Section } from '../components/ui';
 
@@ -41,6 +42,7 @@ export function TradesView({ state, busy, onAct }: { state: AppState; busy: bool
             <p className="meta">R compares a result with the amount risked: +2R means the trade made twice what it could have lost.</p>
           </>
         )}
+        <ShadowBook shadow={state.shadow} />
         {(state.viewer.role === 'member' || state.people?.available) && <Board state={state} busy={busy} onAct={onAct} />}
       </div>
       <div className="ledger-main">

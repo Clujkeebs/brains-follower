@@ -9,6 +9,7 @@
 //   live.ts       opt-in live Kraken execution (cash and spot margin), exit queues, live enable/disable
 //   keys.ts       bring-your-own keys: encrypted AI keys and Kraken keys per person
 //   positions.ts  pending fills, stop/target checks, manual actions
+//   shadow.ts     shadow book: paper tracking of clean signals the desk skipped (owner desk)
 //   channels.ts   runtime channel store: add, remove and switch public Telegram channels
 //   terminals.ts  memecoin terminal connections: webhook intake, feed polling, status
 //   analytics.ts  privacy-friendly daily usage counters in D1
@@ -65,6 +66,8 @@ export {
   ignoreSignal,
 } from './core/positions';
 export { buildState, updateSettings, resetPaperAccount, setPaperBalance, parsePracticeBalance, runAiReviewForSignal, regionFlagActive } from './core/state';
+export { openShadow, checkShadows, loadShadowBook } from './core/shadow';
+export type { ShadowInput, ShadowCheckResult } from './core/shadow';
 export { agentOn, signupStatus, loadMember, joinDesk, leaveDesk, countMemberAction, updatePeople, buildPeople, authConfigured, mapMember, MEMBER_ACTIONS_PER_DAY } from './core/people';
 export type { Member } from './core/people';
 export { buildMemberState, followForMembers, checkMemberPositions, updateMemberSettings, memberFollow, memberIgnore, memberApply, memberClose, memberEdit, memberCancelOrder, memberReset, setMemberBalance } from './core/members';

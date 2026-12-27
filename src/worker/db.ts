@@ -21,7 +21,7 @@
 //   bot_runs        log of bot trade attempts (triggered, skipped, failed)
 
 import type { D1Database, Env } from './env';
-import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, SignalRow, TradeEvent } from '../lib/types';
+import type { AiCall, AiReview, LiveLogEntry, Mode, PositionRow, PostChange, PostRow, Settings, ShadowReason, ShadowTrade, SignalRow, TradeEvent } from '../lib/types';
 import { DEFAULT_BOT_SETTINGS, normalizeMaxLeverage } from '../config/settings';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -317,6 +317,38 @@ const SCHEMA = [
     trade_id INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_bot_runs_user ON bot_runs(user_id, id)`,
+  // Shadow book (owner desk): clean signals the desk skipped, followed on paper so the owner
+  // can see what each skip saved or cost. Always paper; no exchange order ever reads this table.
+  `CREATE TABLE IF NOT EXISTS shadow_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id INTEGER UNIQUE,
+    channel TEXT,
+    pair TEXT NOT NULL,
+    symbol TEXT,
+    price_source TEXT,
+    direction TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    reason_note TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    entry_price REAL NOT NULL,
+    stop_loss REAL NOT NULL,
+    take_profits TEXT NOT NULL DEFAULT '[]',
+    leverage INTEGER NOT NULL DEFAULT 1,
+    qty REAL NOT NULL,
+    initial_qty REAL NOT NULL,
+    notional REAL NOT NULL DEFAULT 0,
+    margin REAL NOT NULL DEFAULT 0,
+    risk_amount REAL NOT NULL DEFAULT 0,
+    realized_pnl REAL NOT NULL DEFAULT 0,
+    fees REAL NOT NULL DEFAULT 0,
+    current_price REAL,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT,
+    close_reason TEXT,
+    last_checked_at TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_shadow_status ON shadow_trades(status)`,
 ];
 
 let schemaReady = false;
@@ -635,6 +667,38 @@ export function mapPosition(row: Record<string, unknown>): PositionRow {
     note: (row.note as string | null) ?? null,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
+  };
+}
+
+export function mapShadowTrade(row: Record<string, unknown>): ShadowTrade {
+  return {
+    id: Number(row.id),
+    signal_id: numOrNull(row.signal_id),
+    channel: (row.channel as string | null) ?? null,
+    pair: String(row.pair),
+    symbol: (row.symbol as string | null) ?? null,
+    price_source: (row.price_source as string | null) ?? null,
+    direction: row.direction === 'short' ? 'short' : 'long',
+    reason: String(row.reason) as ShadowReason,
+    reason_note: (row.reason_note as string | null) ?? null,
+    status: row.status === 'closed' ? 'closed' : 'open',
+    entry_price: Number(row.entry_price),
+    stop_loss: Number(row.stop_loss),
+    take_profits: safeJson(row.take_profits as string, []),
+    leverage: Math.max(1, Number(row.leverage) || 1),
+    qty: Number(row.qty),
+    initial_qty: Number(row.initial_qty),
+    notional: Number(row.notional ?? 0),
+    margin: Number(row.margin ?? 0),
+    risk_amount: Number(row.risk_amount ?? 0),
+    realized_pnl: Number(row.realized_pnl ?? 0),
+    fees: Number(row.fees ?? 0),
+    current_price: numOrNull(row.current_price),
+    opened_at: String(row.opened_at),
+    closed_at: (row.closed_at as string | null) ?? null,
+    close_reason: (row.close_reason as string | null) ?? null,
+    last_checked_at: (row.last_checked_at as string | null) ?? null,
+    mark_pnl: Number(row.realized_pnl ?? 0),
   };
 }
 

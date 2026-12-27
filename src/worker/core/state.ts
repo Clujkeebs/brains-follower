@@ -34,6 +34,7 @@ import { pollIntervalMs } from './sync';
 import { buildTerminalStatuses } from './terminals';
 import { buildToolStatuses } from './tools';
 import { loadBotRuns, loadBots } from './bots';
+import { loadShadowBook } from './shadow';
 import { userKeysStatus } from './keys';
 
 /** Run (or re-run) the AI review for one signal. The verdict is saved for display only. */
@@ -426,6 +427,7 @@ export async function buildState(env: Env): Promise<AppState> {
     liveLog: logRows,
     alerts: await loadAlerts(env, OWNER_ID),
     board: await loadBoard(env, OWNER_ID),
+    shadow: await loadShadowBook(env, settings),
     agent: true,
     asked_agent: true,
     keys: await userKeysStatus(env, OWNER_ID),

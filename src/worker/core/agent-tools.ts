@@ -42,7 +42,7 @@ export interface AgentToolSpec {
 export const AGENT_TOOL_SPECS: AgentToolSpec[] = [
   { name: 'get_desk', kind: 'read', args: '{}', help: 'Account, settings, open trades, alerts and counts for this desk.' },
   { name: 'list_trades', kind: 'read', args: '{"status":"all|open|pending|closed|cancelled","coin":"BTC","limit":25,"offset":0}', help: 'Every trade on this desk, newest first. The reply shows total and has_more; page with offset to read more.' },
-  { name: 'performance', kind: 'read', args: '{}', help: 'Results from all finished trades: win rate, profit factor, best and worst trade, results by coin and by channel.' },
+  { name: 'performance', kind: 'read', args: '{}', help: 'Results from all finished trades: win rate, profit factor, best and worst trade, results by coin and by channel. On the owner desk it also returns the shadow book: what clean signals the desk skipped would have done on paper.' },
   { name: 'list_signals', kind: 'read', args: '{"status":"all|waiting|followed|skipped","coin":"BTC","limit":12}', help: 'Recent channel signals with what happened to each one and why.' },
   { name: 'market_price', kind: 'read', args: '{"coin":"BTC"}', help: 'Price now (Kraken public prices, or Bybit perpetuals on a live Bybit site) with 1 hour and 24 hour change.' },
   { name: 'list_alerts', kind: 'read', args: '{}', help: 'Price alerts on this desk.' },
@@ -378,11 +378,28 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
     case 'performance': {
       const rows = await allTrades(env, scope);
       const data = performance(rows);
+      const shadow = state.shadow;
+      const groupBrief = (g: { count: number; closed: number; pnl: number }) => ({ tracked: g.count, closed: g.closed, result_usd: round(g.pnl, 2) });
+      const full = shadow
+        ? {
+            ...data,
+            shadow_book: {
+              skipped_signals: shadow.rows.length,
+              closed: shadow.closed,
+              open: shadow.open,
+              result_usd: round(shadow.pnl, 2),
+              saved_usd: shadow.pnl < 0 ? round(-shadow.pnl, 2) : 0,
+              cost_usd: shadow.pnl > 0 ? round(shadow.pnl, 2) : 0,
+              by_reason: { ai_skip: groupBrief(shadow.groups.ai), desk_rules: groupBrief(shadow.groups.rules), no_ai_answer: groupBrief(shadow.groups.no_ai) },
+              note: `Paper results of clean signals the desk skipped, at the desk's own size. Negative result_usd means the skips avoided a loss. Each shadow trade runs for up to ${shadow.max_age_days} days.`,
+            },
+          }
+        : data;
       return {
         ok: true,
         label: 'Read trade results',
         detail: `${data.finished_trades} finished trade${data.finished_trades === 1 ? '' : 's'}, result ${money(data.result_usd)}.`,
-        data,
+        data: full,
       };
     }
     case 'list_signals': {

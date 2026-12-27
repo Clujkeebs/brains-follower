@@ -16,6 +16,7 @@ import { cancelLiveStop, syncLiveStop } from './protect';
 import { reconcileOwnerLive } from './reconcile';
 import { rescuePendingEntry } from './rescue';
 import { notifyTools } from './tools';
+import { checkShadows } from './shadow';
 import { cancelPendingManual, checkManualPending } from './trade';
 
 /** With no dashboard open, an unchanged trade is saved at most this often. Each check still evaluates every candle. */
@@ -45,10 +46,6 @@ export async function checkPositions(env: Env, settings: Settings, opts: { backg
   }
   const ctx = makePriceContext(env);
   const rows = (await env.DB.prepare(`SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id`).all<Record<string, unknown>>()).results.map(mapPosition);
-  if (rows.length === 0) {
-    await processLiveExitQueue(env);
-    return 0;
-  }
   let checked = 0;
   const errors: string[] = [];
   for (const pos of rows) {
@@ -59,6 +56,14 @@ export async function checkPositions(env: Env, settings: Settings, opts: { backg
     } catch (e) {
       errors.push(`#${pos.id} ${pos.pair}: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+  // The shadow book is checked on every position check, also when no trade is open. It is
+  // paper only and writes only on a stop or target hit, a window end, or every 5 minutes.
+  try {
+    const shadows = await checkShadows(env, settings, ctx, now);
+    for (const e of shadows.errors) errors.push(`Shadow book: ${e}`);
+  } catch (e) {
+    errors.push(`Shadow book: ${e instanceof Error ? e.message : String(e)}`);
   }
   await processLiveExitQueue(env);
   // One meta row holds the last check time and error. Save it when the error changes or at

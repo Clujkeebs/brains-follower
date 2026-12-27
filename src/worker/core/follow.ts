@@ -28,7 +28,7 @@
 
 import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } from '../../lib/engine';
 import { worseFill } from '../../lib/fees';
-import type { Direction, PositionRow, Settings, SignalRow, TakeProfit } from '../../lib/types';
+import type { Direction, PositionRow, Settings, ShadowReason, SignalRow, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
 import { addEvent, mapPosition } from '../db';
 import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
@@ -39,7 +39,93 @@ import { aiCallShort, aiCallSummary, runEntryCall, saveAiCall } from './exec';
 import { executeLiveEntry } from './live';
 import { rescueLiveBuyFailure } from './rescue';
 import { notifyTools } from './tools';
-import type { KrakenQuote, PriceContext } from '../prices';
+import { openShadow } from './shadow';
+import type { KrakenQuote, MarketRef, PriceContext } from '../prices';
+
+interface ShadowSkip {
+  ref: MarketRef;
+  direction: Direction;
+  reason: ShadowReason;
+  /** The desk's own words for the skip (the signal's follow note). */
+  note: string;
+  /** Market price when the desk skipped the signal. */
+  price: number;
+  stopLoss: number;
+  takeProfits: number[];
+  pairMax: number;
+  cash: number;
+}
+
+/**
+ * Follow one skipped clean signal on paper in the shadow book (owner desk). Best effort and
+ * paper only: a shadow problem never changes the trade decision. Recomputes leverage and size
+ * at the skip price the same way the open path would (paper slippage, live perp lot steps), so
+ * the shadow reflects what the desk would really have opened.
+ */
+async function recordShadowSkip(env: Env, settings: Settings, sig: SignalRow, a: ShadowSkip): Promise<void> {
+  try {
+    const long = a.direction === 'long';
+    if (sig.pair === null || !(a.price > 0)) return;
+    // Paper market entries fill a little worse when slippage is set; keep the shown price if the
+    // stop or any target would end up on the wrong side of the slipped fill.
+    let px = a.price;
+    const slipBps = settings.mode === 'paper' ? Math.max(0, Math.min(500, Number(settings.slippage_bps) || 0)) : 0;
+    if (slipBps > 0) {
+      const slipped = worseFill(px, a.direction, slipBps, 'entry');
+      const stopOk = long ? a.stopLoss < slipped : a.stopLoss > slipped;
+      const tpsOk = a.takeProfits.every((tp) => (long ? tp > slipped : tp < slipped));
+      if (stopOk && tpsOk) px = slipped;
+    }
+    if (long ? !(a.stopLoss < px) : !(a.stopLoss > px)) return;
+    const tps = a.takeProfits.filter((tp) => (long ? tp > px : tp < px));
+    if (tps.length === 0) return;
+    const leverage = maxLeverageForStop(a.pairMax, settings.max_leverage, px, a.stopLoss);
+    // A live Kraken short needs 2x margin; if the stop rules that out, the live trade could not open.
+    if (settings.mode === 'live' && !isPerpVenue(env) && a.direction === 'short' && leverage < 2) return;
+    let size = sizePosition({
+      cash: a.cash,
+      entryPrice: px,
+      stopLoss: a.stopLoss,
+      direction: a.direction,
+      feePct: settings.fee_pct,
+      positionSizePct: settings.position_size_pct,
+      riskCapPct: settings.risk_cap_pct,
+      leverage,
+    });
+    if (!size.ok) return;
+    // Live perpetuals trade in whole lot steps, so the shadow quantity is rounded down as well.
+    if (settings.mode === 'live' && isPerpVenue(env) && a.ref.qtyStep) {
+      const stepQty = floorToStep(size.qty, a.ref.qtyStep);
+      if (!(stepQty > 0)) return;
+      const notional = round(stepQty * px, 8);
+      size = {
+        ...size,
+        qty: stepQty,
+        notional,
+        margin: round(notional / leverage, 8),
+        riskAmount: round(stepQty * Math.abs(px - a.stopLoss), 8),
+        entryFee: feeFor(notional, settings.fee_pct),
+      };
+    }
+    await openShadow(env, {
+      signalId: sig.id,
+      channel: sig.channel,
+      pair: sig.pair,
+      ref: a.ref,
+      direction: a.direction,
+      reason: a.reason,
+      note: a.note,
+      price: px,
+      stopLoss: a.stopLoss,
+      takeProfits: tps,
+      leverage,
+      size,
+      settings,
+    });
+  } catch (e) {
+    console.error('shadow book: skipped signal was not recorded', e instanceof Error ? e.message : e);
+  }
+}
 
 async function postTextFor(env: Env, sig: SignalRow): Promise<string> {
   const channel = sig.channel || 'brainssignals';
@@ -210,7 +296,9 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND status = 'open'`).bind(mode).first<{ n: number }>();
       const openCount = Number(row?.n ?? 0);
       if (openCount >= maxOpen) {
-        await setStatus('skipped_invalid', `Owner rule: ${openCount} open position(s) in ${mode} mode and the limit is ${maxOpen}. No trade was taken.`);
+        const note = `Owner rule: ${openCount} open position(s) in ${mode} mode and the limit is ${maxOpen}. No trade was taken.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_max_open', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
         return;
       }
     }
@@ -220,7 +308,9 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND created_at >= ?`).bind(mode, dayStart.toISOString()).first<{ n: number }>();
       const dayCount = Number(row?.n ?? 0);
       if (dayCount >= maxPerDay) {
-        await setStatus('skipped_invalid', `Owner rule: ${dayCount} new trade(s) in ${mode} mode today (UTC) and the limit is ${maxPerDay}. No trade was taken.`);
+        const note = `Owner rule: ${dayCount} new trade(s) in ${mode} mode today (UTC) and the limit is ${maxPerDay}. No trade was taken.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_max_day', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
         return;
       }
     }
@@ -228,7 +318,9 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       const firstTp = validTpPrices[0];
       const rr = rrOf(price, stopLoss, firstTp);
       if (!(rr >= minRr)) {
-        await setStatus('skipped_invalid', `Owner rule: reward:risk ${round(rr, 2)} to the first target is below the minimum ${minRr}. No trade was taken.`);
+        const note = `Owner rule: reward:risk ${round(rr, 2)} to the first target is below the minimum ${minRr}. No trade was taken.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_min_rr', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
         return;
       }
     }
@@ -265,14 +357,40 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
       ownerRules: customRules,
     });
     await saveAiCall(env, sig.id, call);
+    // The price the AI saw when it answered: the fresh re-check price when there is one.
+    const callPrice = call.recheck_price !== null && call.recheck_price > 0 ? call.recheck_price : price;
     if (call.final !== 'execute') {
-      await setStatus(call.lock === null ? 'ai_unavailable' : 'ai_skipped', aiCallSummary(call));
+      const note = aiCallSummary(call);
+      await setStatus(call.lock === null ? 'ai_unavailable' : 'ai_skipped', note);
+      await recordShadowSkip(env, settings, sig, {
+        ref,
+        direction,
+        reason: call.lock === null ? 'ai_unavailable' : 'ai_skip',
+        note,
+        price: callPrice,
+        stopLoss,
+        takeProfits: sig.take_profits,
+        pairMax,
+        cash,
+      });
       return;
     }
     if (minConfPct > 0) {
       const confPct = Math.round((call.recheck?.confidence ?? 0) * 100);
       if (confPct < minConfPct) {
-        await setStatus('ai_skipped', `Owner rule: AI re-check confidence ${confPct}% is below the minimum ${minConfPct}%. No trade was taken.`);
+        const note = `Owner rule: AI re-check confidence ${confPct}% is below the minimum ${minConfPct}%. No trade was taken.`;
+        await setStatus('ai_skipped', note);
+        await recordShadowSkip(env, settings, sig, {
+          ref,
+          direction,
+          reason: 'rule_min_confidence',
+          note,
+          price: callPrice,
+          stopLoss,
+          takeProfits: sig.take_profits,
+          pairMax,
+          cash,
+        });
         return;
       }
     }

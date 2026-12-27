@@ -483,6 +483,67 @@ export interface Leaderboard {
   rows: Array<{ nick: string; trades: number; wins: number; total_r: number; you: boolean }>;
 }
 
+/** Why the desk skipped a clean signal that the shadow book follows on paper. */
+export type ShadowReason = 'ai_skip' | 'ai_unavailable' | 'rule_max_open' | 'rule_max_day' | 'rule_min_rr' | 'rule_min_confidence';
+
+/** One clean signal the desk did not trade, followed on paper from the skip price. */
+export interface ShadowTrade {
+  id: number;
+  signal_id: number | null;
+  channel: string | null;
+  pair: string;
+  symbol: string | null;
+  price_source: string | null;
+  direction: Direction;
+  reason: ShadowReason;
+  /** The desk's own words for the skip (the signal's follow note). */
+  reason_note: string | null;
+  status: 'open' | 'closed';
+  entry_price: number;
+  stop_loss: number;
+  take_profits: TakeProfit[];
+  leverage: number;
+  qty: number;
+  initial_qty: number;
+  notional: number;
+  margin: number;
+  risk_amount: number;
+  realized_pnl: number;
+  fees: number;
+  current_price: number | null;
+  opened_at: string;
+  closed_at: string | null;
+  close_reason: string | null;
+  last_checked_at: string | null;
+  /** Closed: the final result. Open: the result if it closed now (after an estimated exit fee). */
+  mark_pnl: number;
+}
+
+/** Totals for one kind of skip (the AI, the desk rules, or no AI answer). */
+export interface ShadowGroup {
+  count: number;
+  closed: number;
+  pnl: number;
+  wins: number;
+  losses: number;
+}
+
+/** Paper results of the clean signals the desk skipped (owner desk only). */
+export interface ShadowSummary {
+  /** Newest first. */
+  rows: ShadowTrade[];
+  open: number;
+  closed: number;
+  /** Final result of closed shadow trades. Negative = the skips avoided a loss. */
+  pnl: number;
+  /** Paper result of open shadow trades if they closed now. */
+  open_pnl: number;
+  wins: number;
+  losses: number;
+  groups: { ai: ShadowGroup; rules: ShadowGroup; no_ai: ShadowGroup };
+  max_age_days: number;
+}
+
 /** One tool the agent used while it worked on a reply or an automation. */
 export interface AgentStep {
   /** Tool name, for example close_trade or list_trades. */
@@ -576,6 +637,8 @@ export interface AppState {
   liveLog: LiveLogEntry[];
   alerts: PriceAlert[];
   board: Leaderboard;
+  /** Shadow book of skipped signals. Null on member desks (owner desk only). */
+  shadow: ShadowSummary | null;
   /** False when the owner switched the agent off for members. */
   agent: boolean;
   /** True after the first question to the agent. */
