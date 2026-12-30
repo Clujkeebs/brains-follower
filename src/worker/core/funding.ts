@@ -44,6 +44,8 @@ interface TrackedPosition {
   openedMs: number;
   /** null = still open. */
   closedMs: number | null;
+  /** 'closed_on_exchange' = the venue closed it and the booked closed-PnL already includes funding. */
+  closeReason: string | null;
 }
 
 const cursorKey = (userId: string): string => (userId === OWNER_ID ? 'bybit_funding_cursor' : `bybit_funding_cursor:${userId}`);
@@ -60,6 +62,7 @@ function mapTracked(rows: Array<Record<string, unknown>>): TrackedPosition[] {
       symbol: String(r.symbol ?? '').toUpperCase(),
       openedMs,
       closedMs: closedMs !== null && Number.isFinite(closedMs) ? closedMs : null,
+      closeReason: (r.close_reason as string | null) ?? null,
     });
   }
   return out;
@@ -70,7 +73,7 @@ async function loadTrackedPositions(env: Env, userId: string, sinceIso: string):
   if (userId === OWNER_ID) {
     const rows = (
       await env.DB.prepare(
-        `SELECT id, pair, symbol, status, filled_at, created_at, closed_at FROM positions
+        `SELECT id, pair, symbol, status, filled_at, created_at, closed_at, close_reason FROM positions
          WHERE mode = 'live' AND price_source = 'bybit' AND (status = 'open' OR (closed_at IS NOT NULL AND closed_at >= ?))`,
       )
         .bind(sinceIso)
@@ -133,8 +136,17 @@ async function syncAccountFunding(env: Env, userId: string, ex: ExchangeAdapter)
     const symbol = String(fp.symbol ?? '').toUpperCase();
     const amount = Number(fp.amount);
     if (!symbol || !Number.isFinite(amount) || amount === 0) continue;
+    // A position the venue itself closed (liquidation, ADL, app close) had its whole result
+    // replaced by Bybit's closed-PnL, which already includes funding. Booking funding on top
+    // would double-count it, so those rows are skipped.
     const match = positions
-      .filter((p) => p.symbol === symbol && p.openedMs <= fp.time && (p.closedMs === null || p.closedMs >= fp.time))
+      .filter(
+        (p) =>
+          p.symbol === symbol &&
+          p.openedMs <= fp.time &&
+          (p.closedMs === null || p.closedMs >= fp.time) &&
+          p.closeReason !== 'closed_on_exchange',
+      )
       .sort((a, b) => b.openedMs - a.openedMs)[0];
     if (!match) continue;
     await bookFunding(env, userId, match, { ...fp, symbol, amount });

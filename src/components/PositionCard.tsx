@@ -23,6 +23,18 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
   const openPct = pos.initial_qty > 0 ? (pos.qty / pos.initial_qty) * 100 : 100;
   const channel = pos.channel || 'unknown';
   const fromTerminal = sourceIsTerminal(pos.channel, state.terminals);
+  const trailPct = Number(pos.trailing_stop_pct ?? 0) || 0;
+  const entry = pos.entry_price;
+  const stopAtEntry = filled && entry !== null && Math.abs(pos.stop_loss - entry) < 1e-12;
+  const stopInProfit = filled && entry !== null && (short ? pos.stop_loss < entry : pos.stop_loss > entry);
+  const openedBy =
+    pos.ai_provider === 'heuristic'
+      ? 'Rule fallback (AI offline)'
+      : pos.ai_provider || pos.ai_model
+        ? pos.ai_model
+          ? `AI call (${shortModel(pos.ai_model)})`
+          : 'AI call'
+        : 'You or a bot';
 
   const close = (percent: number) => {
     const what = percent >= 100 ? `Close all of ${pos.pair}` : `Close ${percent}% of ${pos.pair}`;
@@ -46,6 +58,22 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
           <h3>
             {pos.pair} <span className={short ? 'down' : 'up'}>{short ? 'Short' : 'Long'}</span>{' '}
             <Badge tone={lev > 1 ? 'info' : 'quiet'}>{levLabel}</Badge>
+            {trailPct > 0 && pos.status === 'open' && (
+              <>
+                {' '}
+                <Badge tone="info" title="Trailing stop: follows the price in your favor and never moves back">
+                  Trail {trailPct}%
+                </Badge>
+              </>
+            )}
+            {(stopAtEntry || stopInProfit) && pos.status === 'open' && (
+              <>
+                {' '}
+                <Badge tone="up" title={stopAtEntry ? 'The stop moved to the entry price: the trade cannot lose at the stop now' : 'The stop sits past the entry: the trade is locked in profit at the stop'}>
+                  {stopAtEntry ? 'Stop at entry' : 'Stop in profit'}
+                </Badge>
+              </>
+            )}
           </h3>
           <p className="meta">
             {sourceName(pos.channel, state.terminals)} · {shortTime(pos.filled_at ?? pos.created_at)}
@@ -162,7 +190,8 @@ export function PositionCard({ pos, state, busy, onAct }: { pos: PositionRow; st
           rows={[
             ['Quantity', `${fmtQty(pos.qty)} ${pos.pair}${openPct < 99.9 ? ` (${openPct.toFixed(0)}% still open)` : ''}`],
             ['Fees so far', fmtUsd(pos.fees)],
-            ['Opened by', pos.ai_model ? `AI (${shortModel(pos.ai_model)})` : 'You'],
+            ['Opened by', openedBy],
+            trailPct > 0 && ['Trailing stop', `${trailPct}% behind the best price`],
             ['Position', `#${pos.id}`],
           ]}
         />

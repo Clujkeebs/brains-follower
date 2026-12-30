@@ -21,6 +21,7 @@ export const OUTCOME: Record<string, { label: string; tone: Tone }> = {
   not_followed: { label: 'Not traded', tone: 'quiet' },
   ai_skipped: { label: 'AI skipped it', tone: 'down' },
   ai_unavailable: { label: 'AI did not answer', tone: 'warn' },
+  follow_error: { label: 'Follow error, will retry', tone: 'warn' },
   live_failed: { label: 'Kraken order failed', tone: 'down' },
   reset: { label: 'Cleared by reset', tone: 'quiet' },
   new: { label: 'New', tone: 'info' },
@@ -45,7 +46,7 @@ export function plainNote(note: string): string {
 }
 
 const PARTS_MISSING = ['Pair not found', 'Stop loss not found', 'No take profit found', 'No entry price and no CMP/market keyword'];
-const APPROVABLE = ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped', 'ai_unavailable'];
+const APPROVABLE = ['needs_review', 'not_followed', 'skipped_no_price', 'skipped_invalid', 'skipped_no_cash', 'ai_skipped', 'ai_unavailable', 'follow_error'];
 const IGNORABLE = ['needs_review', 'ai_skipped', 'ai_unavailable'];
 
 function Pass({ step, pass }: { step: string; pass: AiCallPass }) {

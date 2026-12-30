@@ -126,8 +126,13 @@ export interface LogEntry {
   message: string;
 }
 
-/** Run the unseen candles over one open trade. Changes nothing itself: the caller saves the result. */
-export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: number, feePct: number, now: number) {
+/**
+ * Run the unseen candles over one open trade. Changes nothing itself: the caller saves the result.
+ * `filledMs` is the fill time: a candle that started before the fill can still hit the stop or a
+ * target (conservative, as before), but it must never feed the trailing stop — its high or low
+ * may have happened before the trade existed, which would book profit the trade never made.
+ */
+export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: number, feePct: number, now: number, filledMs = 0) {
   const nowIso = new Date(now).toISOString();
   const state: PositionLike = {
     direction: pos.direction,
@@ -144,6 +149,15 @@ export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: n
   const exits: Array<{ qty: number; reason: string }> = [];
   let slHit = false;
   let tpHit = false;
+  // Trailing stop: the stop ratchets with favorable extremes and only moves in the profit
+  // direction. Each candle is first judged with the stop and targets that existed before it
+  // (stop-first, conservative). Then the trail moves from the candle's extreme; if the rest of
+  // the candle comes back through the new trail, the stop fills at the trail price itself —
+  // never at the candle open, which traded before the trail existed.
+  const trailPct = Math.max(0, Math.min(90, Number(pos.trailing_stop_pct ?? 0) || 0));
+  const dust = Math.max(1e-12, pos.initial_qty * 1e-9);
+  const long = pos.direction === 'long';
+  let trailed = false;
   for (const candle of candles) {
     if (candle.time + 60_000 <= sinceMs) continue;
     for (const ev of evaluateCandle(state, candle, feePct)) {
@@ -159,10 +173,41 @@ export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: n
         events.push({ ...base, type: 'tp_hit', message: `TP${n} hit at ${ev.price}. Closed ${ev.qty.toFixed(8)} ${pos.pair} (${state.takeProfits[n - 1]?.allocation ?? 0}%) for ${round(ev.pnl, 4)}.` });
       }
     }
+    if (trailPct > 0 && state.qty > dust && candle.time >= filledMs) {
+      const extreme = long ? candle.high : candle.low;
+      if (Number.isFinite(extreme) && extreme > 0) {
+        const candidate = round(long ? extreme * (1 - trailPct / 100) : extreme * (1 + trailPct / 100), 8);
+        if (long ? candidate > state.stopLoss : candidate < state.stopLoss) {
+          state.stopLoss = candidate;
+          trailed = true;
+          const touched = long ? candle.low <= candidate : candle.high >= candidate;
+          if (touched) {
+            const qty = state.qty;
+            const fill = candidate;
+            const pnl = pnlForQty(pos.direction, state.entryPrice, fill, qty);
+            const fee = feeFor(fill * qty, feePct);
+            state.qty = 0;
+            state.realizedPnl += pnl - fee;
+            state.fees += fee;
+            slHit = true;
+            exits.push({ qty, reason: 'stop_loss' });
+            events.push({
+              ts: new Date(Math.min(candle.time + 60_000, now)).toISOString(),
+              price: fill,
+              qty,
+              pnl: round(pnl - fee, 6),
+              type: 'sl_hit',
+              message: `Trailing stop (${trailPct}%) hit at ${fill}. Closed ${qty.toFixed(8)} ${pos.pair} for ${round(pnl - fee, 4)}.`,
+            });
+            break;
+          }
+        }
+      }
+    }
   }
   const last = candles[candles.length - 1];
   const currentPrice = last ? last.close : pos.current_price;
-  const closed = state.qty <= Math.max(1e-12, pos.initial_qty * 1e-9);
+  const closed = state.qty <= dust;
   let closeReason: string | null = null;
   if (closed) {
     state.qty = 0;
@@ -175,8 +220,17 @@ export function evaluatePosition(pos: PositionRow, candles: Candle[], sinceMs: n
       pnl: round(state.realizedPnl, 6),
       message: `Position closed (${closeReason.replace(/_/g, ' ')}). Total PnL ${round(state.realizedPnl, 4)}.`,
     });
+  } else if (trailed) {
+    events.push({
+      ts: nowIso,
+      type: 'trailed',
+      price: currentPrice ?? null,
+      qty: null,
+      pnl: null,
+      message: `Trailing stop (${trailPct}%) moved the stop to ${state.stopLoss}.`,
+    });
   }
-  return { state, events, exits, hit: slHit || tpHit, closed, closedAt: closed ? nowIso : null, closeReason, currentPrice };
+  return { state, events, exits, hit: slHit || tpHit, closed, closedAt: closed ? nowIso : null, closeReason, currentPrice, trailed };
 }
 
 async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings: Settings, now: number, background: boolean): Promise<void> {
@@ -195,11 +249,12 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
     if (price === null) throw new Error('price unavailable');
     candles = [{ time: now, open: price, high: price, low: price, close: price }];
   }
-  const r = evaluatePosition(pos, candles, sinceMs, settings.fee_pct, now);
+  const r = evaluatePosition(pos, candles, sinceMs, settings.fee_pct, now, filledMs);
   const { state, closed, closedAt, closeReason, currentPrice, hit } = r;
   for (const ev of r.events) await addEvent(env, pos.id, ev.type, ev);
   // Nothing happened: the next check starts from the same saved time and sees these candles again.
-  if (background && !hit && Number.isFinite(lastMs) && now - lastMs < QUIET_SAVE_MS) return;
+  // A moved trailing stop is a change: save it at once (and sync the live stop) even in the background.
+  if (background && !hit && !r.trailed && Number.isFinite(lastMs) && now - lastMs < QUIET_SAVE_MS) return;
   await env.DB.prepare(
     `UPDATE positions SET stop_loss = ?, take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ? WHERE id = ?`,
   )
@@ -249,6 +304,16 @@ async function checkOpen(env: Env, pos: PositionRow, ctx: PriceContext, settings
       { position_id: pos.id, pair: pos.pair, direction: pos.direction, price: currentPrice, pnl: round(state.realizedPnl, 4), reason: closeReason, mode: pos.mode },
       `${pos.pair} ${pos.direction} closed at ${currentPrice} (${String(closeReason || 'closed').replace(/_/g, ' ')}, ${pos.mode}). Total PnL ${round(state.realizedPnl, 4)} USD.`,
     );
+  }
+  // A trailing stop that moved on a live position also moves the exchange-side protective
+  // stop (best effort, like a manual edit: the desk tracks the new stop itself either way).
+  // The quantity is the remaining size, which can differ from the pre-check size after a target.
+  if (pos.mode === 'live' && r.trailed && !closed) {
+    try {
+      await syncLiveStop(env, OWNER_ID, { ...pos, stop_loss: state.stopLoss, qty: state.qty });
+    } catch {
+      /* best effort */
+    }
   }
 }
 

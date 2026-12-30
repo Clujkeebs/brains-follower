@@ -37,7 +37,7 @@ import { agentOn, mapMember, type Member } from './people';
 import { evaluatePosition, planClose, planEdit, type LogEntry } from './positions';
 import { cancelLiveStop, syncLiveStop } from './protect';
 import { reconcileMemberLive } from './reconcile';
-import { buildLedger, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
+import { loadCalibration, buildLedger, parsePracticeBalance, patchSettings, signalWithPost, SIGNAL_POST_COLUMNS } from './state';
 import { pollIntervalMs } from './sync';
 import { cancelPendingManual, checkManualPending } from './trade';
 
@@ -388,7 +388,7 @@ export async function followForMembers(env: Env, sig: SignalRow, post: { text: s
 // Checking open trades and pending limit orders
 // ---------------------------------------------------------------------------
 
-const UPDATE_AFTER_CHECK = `UPDATE member_positions SET take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ?, log = ?
+const UPDATE_AFTER_CHECK = `UPDATE member_positions SET stop_loss = ?, take_profits = ?, qty = ?, realized_pnl = ?, fees = ?, current_price = ?, last_checked_at = ?, updated_at = ?, status = ?, closed_at = ?, close_reason = ?, log = ?
   WHERE id = ? AND status = 'open' AND updated_at = ?`;
 
 /**
@@ -459,6 +459,8 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
   }
   const statements: D1PreparedStatement[] = [];
   const exitJobs: Array<{ userId: string; pos: PositionRow; ref: MarketRef; qty: number; reason: string }> = [];
+  // A trailing stop that moved on a live position also moves the member's exchange-side stop.
+  const trailJobs: Array<{ userId: string; pos: PositionRow; stopLoss: number; qty: number }> = [];
   await Promise.all(
     [...bySymbol].map(async ([groupKey, list]) => {
       const oldest = Math.min(...list.map((x) => since(x.pos)));
@@ -470,22 +472,32 @@ export async function checkMemberPositions(env: Env): Promise<{ checked: number;
       for (const { row, pos } of list) {
         checked++;
         const fee = Number(safeJson<Partial<Settings>>(row.member_settings as string, {}).fee_pct ?? 0.26);
-        const r = evaluatePosition(pos, candles, since(pos), fee, now);
+        const r = evaluatePosition(pos, candles, since(pos), fee, now, Date.parse(pos.filled_at ?? pos.created_at));
         const saved = pos.last_checked_at ? Date.parse(pos.last_checked_at) : 0;
-        if (!r.hit && now - saved < MEMBER_SAVE_MS) continue;
+        if (!r.hit && !r.trailed && now - saved < MEMBER_SAVE_MS) continue;
         statements.push(
           env.DB.prepare(UPDATE_AFTER_CHECK).bind(
-            JSON.stringify(r.state.takeProfits), r.state.qty, round(r.state.realizedPnl, 8), round(r.state.fees, 8), r.currentPrice, nowIso, nowIso,
+            r.state.stopLoss, JSON.stringify(r.state.takeProfits), r.state.qty, round(r.state.realizedPnl, 8), round(r.state.fees, 8), r.currentPrice, nowIso, nowIso,
             r.closed ? 'closed' : 'open', r.closedAt, r.closeReason, addLog(row.log, r.events), pos.id, pos.updated_at,
           ),
         );
         if (pos.mode === 'live' && r.exits.length > 0 && ref) {
           for (const x of r.exits) exitJobs.push({ userId: String(row.user_id), pos, ref: { ...ref, pair: pos.pair }, qty: x.qty, reason: x.reason });
         }
+        if (pos.mode === 'live' && r.trailed && !r.closed) {
+          trailJobs.push({ userId: String(row.user_id), pos, stopLoss: r.state.stopLoss, qty: r.state.qty });
+        }
       }
     }),
   );
   await runBatches(env, statements);
+  for (const job of trailJobs) {
+    try {
+      await syncLiveStop(env, job.userId, { ...job.pos, stop_loss: job.stopLoss, qty: job.qty });
+    } catch {
+      /* best effort: the member's desk still tracks the new stop */
+    }
+  }
   // Mirrored exits: an opposite-side market order on the member's own live account.
   for (const job of exitJobs) {
     try {
@@ -918,6 +930,7 @@ export async function buildMemberState(env: Env, member: Member): Promise<AppSta
     board: await loadBoard(env, id),
     // The shadow book follows the owner desk's AI and rules only.
     shadow: null,
+    calibration: await loadCalibration(env, member.user_id),
     agent: await agentOn(env, id),
     asked_agent: (await env.DB.prepare(`SELECT user_id FROM agent_chats WHERE user_id = ?`).bind(id).first()) !== null,
     keys,

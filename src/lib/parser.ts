@@ -249,6 +249,16 @@ export function parseSignal(raw: string): ParsedSignal {
     }
   }
 
+  // --- Direction from emoji only: many channels post "#BTC \ud83d\udfe2" with no long/short word.
+  // Conservative: only when no word gave a direction, and only when exactly one side appears.
+  if (direction === null && !bothDirections) {
+    const LONG_EMOJI = /[\u{1F7E2}\u{1F7E9}\u{1F4C8}\u{1F4B9}]/u;
+    const SHORT_EMOJI = /[\u{1F534}\u{1F7E5}\u{1F4C9}\u{1F53B}]/u;
+    const hasLong = LONG_EMOJI.test(text);
+    const hasShort = SHORT_EMOJI.test(text);
+    if (hasLong !== hasShort) direction = hasLong ? 'long' : 'short';
+  }
+
   // --- Entry type resolution.
   if (entryMarket) {
     entryType = 'market';
@@ -370,6 +380,7 @@ export function parseSignal(raw: string): ParsedSignal {
   let confidence = 1;
   if (entryType === 'market') confidence -= 0.02;
   if (leverage === null) confidence -= 0.05;
+  if (direction !== null && !/\b(long|short|buy|sell)\b/i.test(normalizeText(raw))) confidence -= 0.03;
   if (stopLoss === null) confidence -= 0.2;
   if (validTps.length === 0) confidence -= 0.2;
   if (entryType === null) confidence -= 0.15;

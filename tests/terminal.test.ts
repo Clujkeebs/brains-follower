@@ -601,15 +601,17 @@ describe('terminal feeds', () => {
 });
 
 describe('runSync with terminals', () => {
-  it('requires at least one source, but accepts an enabled terminal instead of a Telegram channel', async () => {
+  it('accepts an enabled terminal instead of a Telegram channel, and treats no sources as a clean fresh state', async () => {
     stub(() => jsonRes({ error: 'offline' }, 400));
     raw.exec(`DELETE FROM meta;`);
-    // Only no sources: report the new no-source error.
+    // No sources yet is a valid fresh desk, not a sync error: the cron stays 200 and the
+    // failure counter stays clean. The dashboard's first-steps guidance tells the owner.
     let res = await runSync(env);
     expect(res.polled).toBe(true);
-    expect(res.errors.some((e) => e.includes('No Telegram channels or memecoin terminals are switched on'))).toBe(true);
-    const failedPoll = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = 'last_poll_result'`).get() as { value: string }).value) as { ok: boolean; error: string };
-    expect(failedPoll.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('No Telegram channels'))).toBe(false);
+    const freshPoll = JSON.parse((raw.prepare(`SELECT value FROM meta WHERE key = 'last_poll_result'`).get() as { value: string }).value) as { ok: boolean; error: string };
+    expect(freshPoll.ok).toBe(true);
+    expect(freshPoll.error).toBe('');
 
     // Reset sync markers and add one feed terminal. No Telegram channel is on.
     raw.exec(`DELETE FROM meta;`);

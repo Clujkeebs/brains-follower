@@ -657,7 +657,7 @@ describe('agent automations', () => {
   });
 
   it('offers four ready-made automations that the server accepts', () => {
-    expect(AUTOMATION_PRESETS.map((p) => p.name)).toEqual(['Morning briefing', 'Trade check', 'Signal triage', 'Evening wrap']);
+    expect(AUTOMATION_PRESETS.map((p) => p.name)).toEqual(['Morning briefing', 'Trade check', 'Signal triage', 'Evening wrap', 'Weekly review', 'Stop guard']);
     for (const p of AUTOMATION_PRESETS) expect(() => checkAutomationDraft({ ...p })).not.toThrow();
     expect(checkAutomationDraft({ ...AUTOMATION_PRESETS[2] })).toMatchObject({ every_minutes: 30, allow_changes: true });
     expect(checkAutomationDraft({ ...AUTOMATION_PRESETS[3] })).toMatchObject({ daily_at: '21:00', weekdays_only: true, allow_changes: false });

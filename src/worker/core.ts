@@ -32,7 +32,7 @@ export { runSync, runBackgroundSync, ingestSimulatedPosts, pollIntervalMs } from
 export type { SyncOptions, SyncResult } from './core/sync';
 export { watchDeletedPosts } from './core/watch';
 export type { WatchResult } from './core/watch';
-export { followSignal } from './core/follow';
+export { followSignal, retryFollowErrors } from './core/follow';
 export { runEntryCall, saveAiCall, aiCallShort, aiCallSummary } from './core/exec';
 export type { EntryCallInput } from './core/exec';
 export {

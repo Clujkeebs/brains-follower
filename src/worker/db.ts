@@ -36,6 +36,7 @@ export const DEFAULT_SETTINGS: Settings = {
   position_size_pct: DEFAULT_BOT_SETTINGS.position_size_pct,
   risk_cap_pct: DEFAULT_BOT_SETTINGS.risk_cap_pct,
   max_leverage: DEFAULT_BOT_SETTINGS.max_leverage,
+  heuristic_fallback: DEFAULT_BOT_SETTINGS.heuristic_fallback,
   channels: {},
   live_confirmed_trade_only: false,
   live_confirmed_at: null,
@@ -84,7 +85,8 @@ const SIGNALS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS signals (
   management TEXT,
   parsed_at TEXT NOT NULL,
   ai_review TEXT,
-  ai_call TEXT
+  ai_call TEXT,
+  follow_attempts INTEGER
 )`;
 
 const POSITION_COLUMNS = `
@@ -123,6 +125,7 @@ const POSITION_COLUMNS = `
   ai_provider TEXT,
   ai_model TEXT,
   note TEXT,
+  trailing_stop_pct REAL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 `;
@@ -415,6 +418,13 @@ async function migrate(db: D1Database): Promise<void> {
   }
   const signalColsNow = await columnNames(db, 'signals');
   await addColumnIfMissing(db, 'signals', 'ai_call', 'ai_call TEXT', signalColsNow);
+  await addColumnIfMissing(db, 'signals', 'follow_attempts', 'follow_attempts INTEGER', signalColsNow);
+
+  // Trailing stop (Feature Pack 1): 0 / NULL = off, otherwise the trail distance in percent.
+  const trailCols = await columnNames(db, 'positions');
+  await addColumnIfMissing(db, 'positions', 'trailing_stop_pct', 'trailing_stop_pct REAL', trailCols);
+  const memberTrailCols = await columnNames(db, 'member_positions');
+  await addColumnIfMissing(db, 'member_positions', 'trailing_stop_pct', 'trailing_stop_pct REAL', memberTrailCols);
 
   const revCols = await columnNames(db, 'post_revisions');
   if (!revCols.has('uid')) {
@@ -551,7 +561,15 @@ export function cleanSettings(env: Env, stored: Partial<Settings>): Settings {
     min_reward_risk: clampNumber(num(stored.min_reward_risk, DEFAULT_SETTINGS.min_reward_risk ?? 0), 0, 100),
     max_open_positions: Math.round(clampNumber(num(stored.max_open_positions, DEFAULT_SETTINGS.max_open_positions ?? 0), 0, 50)),
     max_trades_per_day: Math.round(clampNumber(num(stored.max_trades_per_day, DEFAULT_SETTINGS.max_trades_per_day ?? 0), 0, 100)),
+    max_daily_loss_pct: clampNumber(num(stored.max_daily_loss_pct, DEFAULT_SETTINGS.max_daily_loss_pct ?? 0), 0, 100),
+    channel_cooldown_min: Math.round(clampNumber(num(stored.channel_cooldown_min, DEFAULT_SETTINGS.channel_cooldown_min ?? 0), 0, 1440)),
+    blocked_coins: typeof stored.blocked_coins === 'string' ? stored.blocked_coins.slice(0, 200) : '',
+    allowed_coins: typeof stored.allowed_coins === 'string' ? stored.allowed_coins.slice(0, 200) : '',
+    trading_hours_start_utc: Math.round(clampNumber(num(stored.trading_hours_start_utc, DEFAULT_SETTINGS.trading_hours_start_utc ?? 0), 0, 24)),
+    trading_hours_end_utc: Math.round(clampNumber(num(stored.trading_hours_end_utc, DEFAULT_SETTINGS.trading_hours_end_utc ?? 24), 0, 24)),
+    max_signal_age_min: Math.round(clampNumber(num(stored.max_signal_age_min, DEFAULT_SETTINGS.max_signal_age_min ?? 0), 0, 1440)),
     custom_rules: typeof stored.custom_rules === 'string' ? stored.custom_rules.slice(0, 1000) : '',
+    heuristic_fallback: stored.heuristic_fallback === undefined ? DEFAULT_SETTINGS.heuristic_fallback : !!stored.heuristic_fallback,
     channels,
     live_confirmed_trade_only: !!stored.live_confirmed_trade_only,
     live_confirmed_at: stored.live_confirmed_at ?? null,
@@ -635,6 +653,7 @@ export function mapPosition(row: Record<string, unknown>): PositionRow {
     signal_id: row.signal_id === null || row.signal_id === undefined ? null : Number(row.signal_id),
     message_id: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
     channel: (row.channel as string | null) ?? null,
+    trailing_stop_pct: numOrNull(row.trailing_stop_pct),
     pair: String(row.pair),
     symbol: (row.symbol as string | null) ?? null,
     price_source: (row.price_source as string | null) ?? null,

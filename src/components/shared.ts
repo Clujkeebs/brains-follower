@@ -9,6 +9,7 @@ export const PROVIDER_LABEL: Record<string, string> = {
   kilo: 'Kilo (free)',
   pollinations: 'Pollinations (free)',
   'openai-compatible': 'OpenAI-compatible',
+  heuristic: 'Rule fallback',
 };
 
 export function providerLabel(provider: string | null | undefined): string {

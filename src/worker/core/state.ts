@@ -1,7 +1,7 @@
 // Settings updates, paper reset, AI re-review and the dashboard state builder.
 
 import { buildEquityCurve, computeStats, feeFor, pnlForQty, round } from '../../lib/engine';
-import type { AiReview, AppState, ChannelStatus, PositionRow, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
+import type { CalibrationBucket, AiReview, AppState, ChannelStatus, PositionRow, PostRow, Settings, SignalRow, SyncStatus } from '../../lib/types';
 import type { Env } from '../env';
 import { SETTING_LIMITS } from '../../config/settings';
 import { sanitizeHandle } from '../../config/channels';
@@ -118,6 +118,39 @@ export function patchSettings(current: Settings, patch: Record<string, unknown>)
     next.slippage_bps = Math.round(v);
   }
   if (patch.follow_new !== undefined) next.follow_new = !!patch.follow_new;
+  if (patch.heuristic_fallback !== undefined) next.heuristic_fallback = !!patch.heuristic_fallback;
+  if (patch.max_daily_loss_pct !== undefined) {
+    const v = Number(patch.max_daily_loss_pct);
+    const { min, max } = SETTING_LIMITS.max_daily_loss_pct;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Max daily loss must be between ${min} and ${max} percent (0 = off)`);
+    next.max_daily_loss_pct = round(v, 2);
+  }
+  if (patch.channel_cooldown_min !== undefined) {
+    const v = Number(patch.channel_cooldown_min);
+    const { min, max } = SETTING_LIMITS.channel_cooldown_min;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Channel cooldown must be between ${min} and ${max} minutes (0 = off)`);
+    next.channel_cooldown_min = Math.round(v);
+  }
+  if (patch.blocked_coins !== undefined) next.blocked_coins = String(patch.blocked_coins).slice(0, 200);
+  if (patch.allowed_coins !== undefined) next.allowed_coins = String(patch.allowed_coins).slice(0, 200);
+  if (patch.trading_hours_start_utc !== undefined) {
+    const v = Number(patch.trading_hours_start_utc);
+    const { min, max } = SETTING_LIMITS.trading_hours_start_utc;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Trading hours start must be between ${min} and ${max} (UTC hours)`);
+    next.trading_hours_start_utc = Math.round(v);
+  }
+  if (patch.trading_hours_end_utc !== undefined) {
+    const v = Number(patch.trading_hours_end_utc);
+    const { min, max } = SETTING_LIMITS.trading_hours_end_utc;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Trading hours end must be between ${min} and ${max} (UTC hours)`);
+    next.trading_hours_end_utc = Math.round(v);
+  }
+  if (patch.max_signal_age_min !== undefined) {
+    const v = Number(patch.max_signal_age_min);
+    const { min, max } = SETTING_LIMITS.max_signal_age_min;
+    if (!Number.isFinite(v) || v < min || v > max) throw new ActionError(`Signal age limit must be between ${min} and ${max} minutes (0 = off)`);
+    next.max_signal_age_min = Math.round(v);
+  }
   if (patch.poll_interval_sec !== undefined) {
     const v = Number(patch.poll_interval_sec);
     const { min, max } = SETTING_LIMITS.poll_interval_sec;
@@ -279,6 +312,66 @@ export function buildLedger(all: PositionRow[], settings: Settings) {
   return { openPositions, trades, stats, equityCurve };
 }
 
+
+interface AiCallConfidence {
+  final?: string;
+  recheck?: { confidence?: number; provider?: string } | null;
+  lock?: { confidence?: number; provider?: string } | null;
+}
+
+/**
+ * AI confidence calibration of closed trades: for each confidence bucket, the win rate the
+ * calls actually produced. A well-calibrated desk wins about as often as the AI claimed.
+ * Owner desk by default; pass a member user id for that member's own trades (the AI call on
+ * a signal is shared, the trades are private per desk).
+ */
+export async function loadCalibration(env: Env, userId?: string): Promise<CalibrationBucket[] | null> {
+  const table = userId ? 'member_positions' : 'positions';
+  const sql = `SELECT s.ai_call AS ai_call, p.realized_pnl AS pnl, p.risk_amount AS risk FROM ${table} p
+    JOIN signals s ON s.id = p.signal_id
+    WHERE p.status = 'closed' AND s.ai_call IS NOT NULL ${userId ? 'AND p.user_id = ?' : ''}`;
+  const stmt = env.DB.prepare(sql);
+  const rows = await (userId ? stmt.bind(userId) : stmt).all<Record<string, unknown>>();
+  const buckets = new Map<number, { calls: number; wins: number; rs: number[]; total: number }>();
+  for (const r of rows.results ?? []) {
+    let call: AiCallConfidence | null = null;
+    try {
+      call = JSON.parse(String(r.ai_call)) as AiCallConfidence;
+    } catch {
+      continue;
+    }
+    // The rule fallback is not an AI confidence: its trades are counted under "Opened by" in
+    // the Performance section instead, so this table stays about the AI's own calls.
+    if (call?.recheck?.provider === 'heuristic' || call?.lock?.provider === 'heuristic') continue;
+    // Only calls the AI actually approved: a signal the AI skipped and the owner opened anyway
+    // ("Open it anyway") shares its signal_id, but its result is not the AI's call.
+    if (call?.final !== 'execute') continue;
+    const raw = Number(call?.recheck?.confidence ?? call?.lock?.confidence);
+    if (!Number.isFinite(raw) || raw <= 0) continue;
+    const pct = raw <= 1 ? raw * 100 : raw;
+    const edge = Math.max(0, Math.min(90, Math.floor(pct / 10) * 10));
+    const g = buckets.get(edge) ?? { calls: 0, wins: 0, rs: [], total: 0 };
+    const pnl = Number(r.pnl ?? 0);
+    const risk = Number(r.risk ?? 0);
+    g.calls += 1;
+    if (pnl > 0) g.wins += 1;
+    g.total += pnl;
+    if (risk > 0) g.rs.push(pnl / risk);
+    buckets.set(edge, g);
+  }
+  if (buckets.size === 0) return null;
+  return [...buckets.entries()]
+    .map(([edge, g]) => ({
+      bucket: edge >= 90 ? '90-100%' : `${edge}-${edge + 9}%`,
+      calls: g.calls,
+      wins: g.wins,
+      winRatePct: round((g.wins / g.calls) * 100, 1),
+      avgR: g.rs.length > 0 ? round(g.rs.reduce((a, b) => a + b, 0) / g.rs.length, 2) : null,
+      totalUsd: round(g.total, 2),
+    }))
+    .sort((a, b) => b.calls - a.calls);
+}
+
 export async function buildState(env: Env): Promise<AppState> {
   await ensureSchema(env.DB);
   const now = new Date().toISOString();
@@ -427,6 +520,7 @@ export async function buildState(env: Env): Promise<AppState> {
     liveLog: logRows,
     alerts: await loadAlerts(env, OWNER_ID),
     board: await loadBoard(env, OWNER_ID),
+    calibration: await loadCalibration(env),
     shadow: await loadShadowBook(env, settings),
     agent: true,
     asked_agent: true,

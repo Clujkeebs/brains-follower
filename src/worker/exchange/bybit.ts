@@ -510,38 +510,51 @@ export class BybitAdapter implements ExchangeAdapter {
   }
 
   /**
-   * Fills of one order (execution list). Fee is returned as a cost in the quote currency:
-   * positive = paid, negative = rebate. Bybit's docs show execFee positive for a charged taker
-   * fee; if an account returns taker fees negative, the convention is read from the taker fills
-   * (a taker fill always pays a fee) and every fee is flipped, so callers always get a cost.
+   * Fills of one order (execution list). Fee is returned in the quote currency with the
+   * documented sign: positive = paid, negative = rebate (maker rebates arrive negative).
+   * Some environments report the opposite sign for every fee; that convention is detected
+   * only from taker fills (a taker fill always pays), never from maker-only fills, so a
+   * maker rebate is never flipped into a cost.
    */
   async getOrderFills(orderId: string, symbol?: string): Promise<ExchangeResult<OrderFill[]>> {
-    const params: Record<string, string | number> = { category: 'linear', orderId, limit: 100 };
-    if (symbol) params.symbol = symbol;
-    const r = await this.request<{ list?: RawExecution[] }>('GET', '/v5/execution/list', params);
-    if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
-    const fills = (Array.isArray(r.data?.list) ? r.data?.list ?? [] : [])
-      .filter((x) => !x.execType || x.execType !== 'Funding')
-      .map((x) => ({
-        execId: String(x.execId ?? ''),
-        orderId: String(x.orderId ?? orderId),
-        symbol: String(x.symbol ?? symbol ?? '').toUpperCase(),
-        side: x.side === 'Sell' ? ('SELL' as const) : ('BUY' as const),
-        price: Number(x.execPrice),
-        qty: Number(x.execQty),
-        fee: Number(x.execFee ?? 0) || 0,
-        feeCurrency: String(x.feeCurrency || 'USDT').toUpperCase(),
-        execTime: Number(x.execTime) || 0,
-        isMaker: x.isMaker === true,
-      }))
-      .filter((f) => f.qty > 0 && Number.isFinite(f.price) && f.price > 0);
-    const nonZero = fills.filter((f) => f.fee !== 0);
-    const taker = nonZero.filter((f) => !f.isMaker);
-    // Bybit's docs show execFee positive for a charged fee. A maker fill can be a negative
-    // rebate under that convention, so the sign is read from taker fills when there are any;
-    // for a maker-only order, every negative fee means the account reports fees negative.
-    const negative = taker.length > 0 ? taker.every((f) => f.fee < 0) : nonZero.length > 0 && nonZero.every((f) => f.fee < 0);
-    return { ok: true, data: negative ? fills.map((f) => ({ ...f, fee: -f.fee })) : fills };
+    const out: OrderFill[] = [];
+    const seenCursors = new Set<string>();
+    let cursor = '';
+    // Follow nextPageCursor (up to 5 pages = 500 fills) so an order with many executions
+    // reconciles completely instead of only its first 100 fills.
+    for (let page = 0; page < 5; page++) {
+      const params: Record<string, string | number> = { category: 'linear', orderId, limit: 100 };
+      if (symbol) params.symbol = symbol;
+      if (cursor) params.cursor = cursor;
+      const r = await this.request<{ list?: RawExecution[]; nextPageCursor?: string }>('GET', '/v5/execution/list', params);
+      if (!r.ok) return { ok: false, error: r.error, rejected: r.rejected === true };
+      const fills = (Array.isArray(r.data?.list) ? r.data?.list ?? [] : [])
+        .filter((x) => !x.execType || x.execType !== 'Funding')
+        .map((x) => ({
+          execId: String(x.execId ?? ''),
+          orderId: String(x.orderId ?? orderId),
+          symbol: String(x.symbol ?? symbol ?? '').toUpperCase(),
+          side: x.side === 'Sell' ? ('SELL' as const) : ('BUY' as const),
+          price: Number(x.execPrice),
+          qty: Number(x.execQty),
+          fee: Number(x.execFee ?? 0) || 0,
+          feeCurrency: String(x.feeCurrency || 'USDT').toUpperCase(),
+          execTime: Number(x.execTime) || 0,
+          isMaker: x.isMaker === true,
+        }))
+        .filter((f) => f.qty > 0 && Number.isFinite(f.price) && f.price > 0);
+      out.push(...fills);
+      const next = String(r.data?.nextPageCursor ?? '');
+      if (!next || next === cursor || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+    // The documented convention is execFee positive = paid. An account that reports the
+    // opposite sign proves it on taker fills (which always pay); only then is every fee
+    // flipped. Maker-only negative fees are rebates under the documented convention.
+    const taker = out.filter((f) => !f.isMaker && f.fee !== 0);
+    const flip = taker.length > 0 && taker.every((f) => f.fee < 0);
+    return { ok: true, data: flip ? out.map((f) => ({ ...f, fee: -f.fee })) : out };
   }
 
   /** Closed-PnL records for one symbol (up to 7 days per query). */
@@ -595,9 +608,15 @@ export class BybitAdapter implements ExchangeAdapter {
     const out: FundingPayment[] = [];
     const seenCursors = new Set<string>();
     let cursor = '';
-    // Bybit returns at most 50 rows per page and spans at most 7 days per query. Follow every
-    // page (up to a safe cap of 20 = 1000 settlements) so a busy account or a long downtime
-    // never drops older funding records. A failed later page fails the whole read: the caller
+    // Bybit's transaction log spans at most 7 days per query (endTime - startTime <= 7 days).
+    // The start is clamped to that window (like getClosedPnl): a caller whose cursor is older
+    // than 7 days still gets a valid read of the most recent week instead of a rejected query
+    // that would freeze the cursor and break funding booking forever.
+    const end = Number.isFinite(endMs) ? endMs : Date.now();
+    const maxSpan = 7 * 24 * 60 * 60 * 1000;
+    const start = Math.max(Number.isFinite(startMs) ? startMs : end - maxSpan, end - maxSpan);
+    // Follow every page (up to a safe cap of 20 = 1000 settlements) so a busy account never
+    // drops older funding records. A failed later page fails the whole read: the caller
     // keeps its cursor and retries the same window, so no record is skipped.
     for (let page = 0; page < 20; page++) {
       const r = await this.request<{ list?: Array<{ id?: string; symbol?: string; funding?: string | number; transactionTime?: string | number; currency?: string }>; nextPageCursor?: string }>(
@@ -607,8 +626,8 @@ export class BybitAdapter implements ExchangeAdapter {
           accountType: 'UNIFIED',
           category: 'linear',
           type: 'SETTLEMENT',
-          startTime: Math.floor(startMs),
-          endTime: Math.floor(endMs),
+          startTime: Math.floor(start),
+          endTime: Math.floor(end),
           limit: 50,
           ...(cursor ? { cursor } : {}),
         },

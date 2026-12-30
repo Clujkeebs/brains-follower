@@ -54,9 +54,10 @@ async function logReconcile(
 }
 
 /**
- * Total filled quantity, volume-weighted average price and fee cost across fills.
+ * Total filled quantity, volume-weighted average price and net fee across fills.
  * Fees count only when charged in USDT (linear USDT perpetuals); a fee in another currency is
- * left out of the fee total. The adapter already returns every fee as a cost (positive = paid).
+ * left out of the fee total. The adapter returns the documented sign: positive = paid,
+ * negative = rebate received (a net rebate reduces the fee total).
  */
 export function summarizeFills(fills: OrderFill[]): { qty: number; avgPrice: number; fee: number } | null {
   let qty = 0;

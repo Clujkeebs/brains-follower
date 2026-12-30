@@ -31,7 +31,9 @@ export async function updateAlerts(env: Env, userId: string, body: Record<string
     await env.DB.prepare(`DELETE FROM price_alerts WHERE id = ? AND user_id = ?`).bind(Number(body.id) || 0, userId).run();
     return;
   }
-  if (body.action !== 'add') throw new ActionError('Send {"action":"add"|"remove", ...}');
+  // A body with a pair and a price and no action reads as "add" (the shape documented in the README).
+  const looksLikeAdd = typeof body.pair === 'string' && body.pair.trim() !== '' && Number(body.price) > 0;
+  if (body.action !== 'add' && !looksLikeAdd) throw new ActionError('Send {"action":"add"|"remove", ...}');
   const pair = typeof body.pair === 'string' ? body.pair.trim().toUpperCase().replace(/^\$/, '') : '';
   const price = Number(body.price);
   if (!/^[A-Z0-9]{1,15}$/.test(pair)) throw new ActionError('Type a coin, for example BTC');
@@ -68,15 +70,23 @@ export async function checkAlerts(env: Env): Promise<number> {
   await Promise.all(
     [...new Set(rows.map((r) => String(r.symbol)))].map(async (symbol) => {
       const ref = await ctx.bySymbol(symbol);
-      // Candles also catch a price that was touched between two checks.
-      const candles = ref ? await ctx.klines({ ...ref, pair: symbol }, 15).catch(() => []) : [];
+      // Candles also catch a price that was touched between two checks. The full 720-minute
+      // window covers sparse schedulers (a 1-hour poll interval or scheduler downtime): a
+      // spike-and-retreat between two checks still fires the alert.
+      const candles = ref ? await ctx.klines({ ...ref, pair: symbol }, 720).catch(() => []) : [];
       const last = candles[candles.length - 1]?.close;
       if (last === undefined) return;
       for (const r of rows.filter((x) => x.symbol === symbol)) {
-        // A candle that began before the alert may hold older prices, so only its close counts.
-        const since = candles.filter((k) => k.time >= Date.parse(String(r.created_at)));
+        // Candles that started after the alert count their full range. The candle that contains
+        // the creation moment counts only its close: its high or low may have happened before
+        // the alert existed and must not fire it (a spike after creation still shows in the close).
+        const created = Date.parse(String(r.created_at));
+        const since = candles.filter((k) => k.time >= created);
+        const overlapClose = candles.filter((k) => k.time < created && k.time + 60_000 > created).map((k) => k.close);
         const above = r.direction === 'above';
-        const reached = above ? Math.max(last, ...since.map((k) => k.high)) : Math.min(last, ...since.map((k) => k.low));
+        const reached = above
+          ? Math.max(last, ...since.map((k) => k.high), ...overlapClose)
+          : Math.min(last, ...since.map((k) => k.low), ...overlapClose);
         if (above ? reached >= Number(r.price) : reached <= Number(r.price)) {
           hits.push(env.DB.prepare(`UPDATE price_alerts SET hit_at = ?, hit_price = ? WHERE id = ? AND hit_at IS NULL`).bind(now, reached, r.id));
           if (r.user_id === OWNER_ID) ownerHits.push({ pair: String(r.pair), direction: above ? 'above' : 'below', target: Number(r.price), price: Number(reached) });

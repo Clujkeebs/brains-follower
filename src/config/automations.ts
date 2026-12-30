@@ -57,6 +57,28 @@ export const AUTOMATION_PRESETS: AutomationPreset[] = [
     weekdays_only: true,
     allow_changes: false,
   },
+  {
+    key: 'weekly-review',
+    name: 'Weekly review',
+    text: 'A deeper look back every week',
+    instruction:
+      'Give me a weekly review of my desk. Compare this week with the week before: results, win rate, best and worst trade, how the AI calls did at each confidence level, and which channels made and lost money. Say plainly what to change. Do not change anything.',
+    every_minutes: 10080,
+    daily_at: '',
+    weekdays_only: false,
+    allow_changes: false,
+  },
+  {
+    key: 'stop-guard',
+    name: 'Stop guard',
+    text: 'Secures winning trades: breakeven stops',
+    instruction:
+      'Check my open trades. For each trade that is in profit by at least 1R (the profit is at least as large as the distance between its entry and its stop loss), move the stop loss to the entry price (breakeven) with move_stop, unless the stop is already at or past the entry. Do not close trades and change nothing else. Then tell me in a few sentences what you secured and what you left alone.',
+    every_minutes: 60,
+    daily_at: '',
+    weekdays_only: false,
+    allow_changes: true,
+  },
 ];
 
 /** How often a preset or custom automation runs, worded for people. */

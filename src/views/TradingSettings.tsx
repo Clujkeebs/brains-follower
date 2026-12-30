@@ -18,8 +18,16 @@ export interface Draft {
   min_reward_risk: string;
   max_open_positions: string;
   max_trades_per_day: string;
+  max_daily_loss_pct: string;
+  channel_cooldown_min: string;
+  blocked_coins: string;
+  allowed_coins: string;
+  trading_hours_start_utc: string;
+  trading_hours_end_utc: string;
+  max_signal_age_min: string;
   tp_weights: string;
   custom_rules: string;
+  heuristic_fallback: boolean;
   fee_pct: string;
   maker_fee_pct: string;
   slippage_bps: string;
@@ -36,8 +44,16 @@ export function toDraft(s: Settings): Draft {
     min_reward_risk: String(s.min_reward_risk ?? 0),
     max_open_positions: String(s.max_open_positions ?? 0),
     max_trades_per_day: String(s.max_trades_per_day ?? 0),
+    max_daily_loss_pct: String(s.max_daily_loss_pct ?? 0),
+    channel_cooldown_min: String(s.channel_cooldown_min ?? 0),
+    blocked_coins: s.blocked_coins ?? '',
+    allowed_coins: s.allowed_coins ?? '',
+    trading_hours_start_utc: String(s.trading_hours_start_utc ?? 0),
+    trading_hours_end_utc: String(s.trading_hours_end_utc ?? 24),
+    max_signal_age_min: String(s.max_signal_age_min ?? 0),
     tp_weights: s.tp_weights.join(', '),
     custom_rules: s.custom_rules ?? '',
+    heuristic_fallback: s.heuristic_fallback === true,
     fee_pct: String(s.fee_pct),
     maker_fee_pct: String(s.maker_fee_pct),
     slippage_bps: String(s.slippage_bps),
@@ -64,8 +80,16 @@ export function fromDraft(d: Draft): Record<string, unknown> {
     min_reward_risk: num(d.min_reward_risk),
     max_open_positions: num(d.max_open_positions),
     max_trades_per_day: num(d.max_trades_per_day),
+    max_daily_loss_pct: num(d.max_daily_loss_pct),
+    channel_cooldown_min: num(d.channel_cooldown_min),
+    blocked_coins: d.blocked_coins,
+    allowed_coins: d.allowed_coins,
+    trading_hours_start_utc: num(d.trading_hours_start_utc),
+    trading_hours_end_utc: num(d.trading_hours_end_utc),
+    max_signal_age_min: num(d.max_signal_age_min),
     tp_weights: parseWeights(d.tp_weights),
     custom_rules: d.custom_rules,
+    heuristic_fallback: d.heuristic_fallback,
     fee_pct: num(d.fee_pct),
     maker_fee_pct: num(d.maker_fee_pct),
     slippage_bps: num(d.slippage_bps),
@@ -175,6 +199,21 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           <NumField label="Smallest reward for the risk" unit="× the risk" min={0} max={100} step={0.1} value={d.min_reward_risk} onChange={(v) => set({ min_reward_risk: v })} help="Distance to the first target, compared with the stop. 0 is off." />
           <NumField label="Most trades open at once" min={0} max={50} value={d.max_open_positions} onChange={(v) => set({ max_open_positions: v })} help="0 means no limit." />
           <NumField label="Most new trades a day" min={0} max={100} value={d.max_trades_per_day} onChange={(v) => set({ max_trades_per_day: v })} help="Counted by UTC day. 0 means no limit." />
+          <NumField label="Stop after a daily loss of" unit="% of the account" min={0} max={100} step={0.5} value={d.max_daily_loss_pct} onChange={(v) => set({ max_daily_loss_pct: v })} help="No new automatic trades once today's closed losses (UTC) pass this share of the account. Resets at 00:00 UTC. 0 is off." />
+          <NumField label="Channel cooldown" unit="minutes" min={0} max={1440} value={d.channel_cooldown_min} onChange={(v) => set({ channel_cooldown_min: v })} help="Two automatic trades from the same channel need this many minutes between them. Stops a channel that spams signals. 0 is off." />
+          <label className="field">
+            <span>Never auto-trade these coins</span>
+            <input className="input" value={d.blocked_coins} autoCapitalize="characters" placeholder="PEPE, FLOKI" onChange={(e) => set({ blocked_coins: e.target.value })} />
+            <small>Comma separated. Code-enforced: signals for these coins never open, even if the AI says yes.</small>
+          </label>
+          <label className="field">
+            <span>Only auto-trade these coins</span>
+            <input className="input" value={d.allowed_coins} autoCapitalize="characters" placeholder="BTC, ETH, SOL (empty = all)" onChange={(e) => set({ allowed_coins: e.target.value })} />
+            <small>Comma separated allowlist. Empty = every coin. Code-enforced before the AI call.</small>
+          </label>
+          <NumField label="Auto-trade from (UTC hour)" unit=":00" min={0} max={24} value={d.trading_hours_start_utc} onChange={(v) => set({ trading_hours_start_utc: v })} help="Start of the auto-trading window. 0 to 24 = always." />
+          <NumField label="Auto-trade until (UTC hour)" unit=":00" min={0} max={24} value={d.trading_hours_end_utc} onChange={(v) => set({ trading_hours_end_utc: v })} help="End of the window (exclusive). A window like 22 to 6 wraps over midnight." />
+          <NumField label="Ignore signals older than" unit="minutes" min={0} max={1440} value={d.max_signal_age_min} onChange={(v) => set({ max_signal_age_min: v })} help="A queued or delayed signal older than this is never auto-traded: the price has had time to move away from the plan. 0 = off. 45 is a common choice." />
         </div>
         <p className="meta">
           Trades you open by hand (trade ticket, bots or agent) use the amount and leverage you give them there. Paper trades are perp style (margin × leverage = notional) and allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Signals the desk follows (automatically or with Approve &amp; follow) keep Kraken&apos;s pair limits: the most leverage Kraken lists for the pair (1x where Kraken lists no margin), and short signals there are skipped. {perp ? `Live trades are ${venue} perpetuals: long and short from 1x.` : 'Live shorts need Kraken spot margin.'} The stop must sit before the approximate liquidation price.
@@ -187,6 +226,13 @@ export function TradingSettings({ state, busy, onAct, draft, setDraft }: { state
           <span className="sr-only">Rules in your own words</span>
           <textarea className="input" rows={4} maxLength={1000} value={d.custom_rules} onChange={(e) => set({ custom_rules: e.target.value })} placeholder="Only trade BTC and ETH. Skip if the price has already moved most of the way to the first target." />
           <small>The AI reads this before every decision. It can misjudge, so use the limits above for anything strict.</small>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={d.heuristic_fallback} onChange={(e) => set({ heuristic_fallback: e.target.checked })} />
+          <span>
+            <b>Rule fallback when the AI is offline</b>
+            <small>When no AI model answers, the written desk rules make the call instead (reward:risk, stop distance, momentum, late entry, hype language). Trades from the fallback are marked "rule fallback" on the signal. Off by default: normally no AI answer means no trade.</small>
+          </span>
         </label>
       </fieldset>}
 

@@ -53,7 +53,8 @@ export function TradeRow({ t, state }: { t: PositionRow; state: AppState }) {
             ['Risked', fmtUsd(t.risk_amount)],
             ['Fees', fmtUsd(t.fees)],
             ['Source', sourceName(t.channel, state.terminals)],
-            ['Opened by', t.ai_model ? `AI (${shortModel(t.ai_model)})` : 'You'],
+            ['Opened by', t.ai_provider === 'heuristic' ? 'Rule fallback (AI offline)' : t.ai_provider || t.ai_model ? (t.ai_model ? `AI call (${shortModel(t.ai_model)})` : 'AI call') : 'You or a bot'],
+            (t.trailing_stop_pct ?? 0) > 0 && ['Trailing stop', `Trail ${t.trailing_stop_pct}%`],
           ]}
         />
         {events.length > 0 && (

@@ -19,7 +19,7 @@ import { MAX_ALERTS, OWNER_ID, loadAlerts, updateAlerts } from './alerts';
 import { ActionError } from './common';
 import { createAutomation, deleteAutomation, getAutomation, listAutomations, scheduleText, updateAutomation } from './automations';
 import { approveSignal, closePositionManual, editPositionManual, ignoreSignal } from './positions';
-import { setPaperBalance, updateSettings } from './state';
+import { loadCalibration, setPaperBalance, updateSettings } from './state';
 import { agentOn, loadMember, type Member } from './people';
 import { memberCancelOrder, memberClose, memberEdit, memberFollow, memberIgnore, setMemberBalance, updateMemberSettings } from './members';
 import { cancelPendingManual, openManualTrade } from './trade';
@@ -214,7 +214,8 @@ function performance(rows: PositionRow[]) {
     worst_trade: sorted.length ? brief(sorted[sorted.length - 1]) : null,
     by_coin: by((p) => p.pair, 12).map((g) => ({ coin: g.name, trades: g.trades, wins: g.wins, result_usd: g.result_usd })),
     by_channel: by((p) => p.channel ?? 'unknown', 8).map((g) => ({ channel: g.name, trades: g.trades, wins: g.wins, result_usd: g.result_usd })),
-    note: 'result_usd is after fees. profit_factor is total wins divided by total losses; null when there are no losses.',
+    by_caller: by((p) => (p.ai_provider === 'heuristic' ? 'rule fallback' : p.ai_provider ? 'AI call' : 'manual or bot'), 3).map((g) => ({ caller: g.name, trades: g.trades, wins: g.wins, result_usd: g.result_usd })),
+    note: 'result_usd is after fees. profit_factor is total wins divided by total losses; null when there are no losses. ai_calibration compares the AI confidence with the real win rate of those calls.',
   };
 }
 
@@ -378,6 +379,8 @@ async function runTool(env: Env, scope: AgentScope, state: AppState, name: strin
     case 'performance': {
       const rows = await allTrades(env, scope);
       const data = performance(rows);
+      // Confidence calibration: how often each confidence bucket actually won.
+      const calibration = await loadCalibration(env, scope.role === 'member' ? scope.userId : undefined);
       const shadow = state.shadow;
       const groupBrief = (g: { count: number; closed: number; pnl: number }) => ({ tracked: g.count, closed: g.closed, result_usd: round(g.pnl, 2) });
       const full = shadow

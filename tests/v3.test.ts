@@ -597,8 +597,7 @@ describe('limit orders', () => {
       expect(r.status, JSON.stringify(body)).toBe(400);
       expect(r.data.error).toMatch(re);
     };
-    // Paper is perp style: leverage 0 is still refused; live shorts keep the Kraken 2x margin rule (tested below).
-    await bad({ side: 'sell', leverage: 0, stop_loss: 103, take_profits: [90] }, /between 1x and/);
+    // Paper is perp style; live shorts keep the Kraken 2x margin rule (tested below).
     await bad({ leverage: 25 }, /between 1x and/);
     await bad({ leverage: 2.5 }, /whole number/);
     await bad({ amount: 5000 }, /more than your free/);
@@ -607,6 +606,46 @@ describe('limit orders', () => {
     await bad({ coin: 'NOPE' }, /No Kraken market/);
     // The bad tickets changed nothing: only the first trade is on the desk.
     expect(count('SELECT COUNT(*) AS n FROM positions')).toBe(1);
+  });
+
+  it('treats leverage 0 (and empty) as "the most the pair allows", as the README documents', async () => {
+    const res = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', order_type: 'market', stop_loss: 95, take_profits: [120], amount: 100, leverage: 0 });
+    expect(res.status, res.text).toBe(200);
+    // Paper is perp style with a 2x floor where Kraken lists no margin; the stop distance
+    // (5%) caps leverage at 18x... clamped by maxLeverageForStop and the 20x cap.
+    const pos = ownerPos();
+    expect(pos.leverage_used).toBe(pos.leverage);
+    expect(pos.leverage_used).toBeGreaterThanOrEqual(1);
+    expect(res.data.message).toMatch(/long at \d+x|Long opened/);
+    const res2 = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', order_type: 'market', stop_loss: 95, take_profits: [120], amount: 100 });
+    expect(res2.status, res2.text).toBe(200);
+  });
+
+  it('accepts stop_loss/take_profits (snake_case) on /api/positions/:id/edit, like the rest of the API', async () => {
+    const open = await call('owner', '/api/trade', { coin: 'BTC', side: 'buy', order_type: 'market', stop_loss: 95, take_profits: [120], amount: 100, leverage: 5 });
+    expect(open.status, open.text).toBe(200);
+    const id = open.data.id;
+    const edit = await call('owner', `/api/positions/${id}/edit`, { stop_loss: 97, take_profits: [115, 125] });
+    expect(edit.status, edit.text).toBe(200);
+    const pos = ownerPos();
+    expect(pos.stop_loss).toBe(97);
+    expect(JSON.parse(pos.take_profits as unknown as string)).toEqual([
+      { price: 115, allocation: 50, hitAt: null, hitPrice: null },
+      { price: 125, allocation: 50, hitAt: null, hitPrice: null },
+    ]);
+  });
+
+  it('accepts /api/alerts with just pair and price (the README shape) and with an explicit action', async () => {
+    const a = await call('owner', '/api/alerts', { pair: 'BTC', price: 120 });
+    expect(a.status, a.text).toBe(200);
+    const rows = raw.prepare(`SELECT pair, price, direction FROM price_alerts`).all() as Array<{ pair: string; price: number; direction: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ pair: 'BTC', price: 120, direction: 'above' });
+    const b = await call('owner', '/api/alerts', { action: 'add', pair: 'BTC', price: 80 });
+    expect(b.status, b.text).toBe(200);
+    const c = await call('owner', '/api/alerts', { action: 'remove', id: rows[0].pair ? (raw.prepare(`SELECT id FROM price_alerts WHERE price = 120`).get() as { id: number }).id : 0 });
+    expect(c.status, c.text).toBe(200);
+    expect((raw.prepare(`SELECT COUNT(*) AS n FROM price_alerts`).get() as { n: number }).n).toBe(1);
   });
 
   it('places a live limit order with the member’s own key, polls it to a fill, and cancels on Kraken', async () => {

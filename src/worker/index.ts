@@ -614,7 +614,10 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
       if (action === 'close') {
         await closePositionManual(env, id, Number(body.percent ?? 100), typeof body.reason === 'string' ? body.reason : 'manual');
       } else if (action === 'edit') {
-        await editPositionManual(env, id, { stopLoss: body.stopLoss, takeProfits: body.takeProfits });
+        // Accept both stop_loss/stopLoss and take_profits/takeProfits (the rest of the API is snake_case).
+        const stopLoss = body.stopLoss !== undefined ? body.stopLoss : body.stop_loss;
+        const takeProfits = body.takeProfits !== undefined ? body.takeProfits : body.take_profits;
+        await editPositionManual(env, id, { stopLoss, takeProfits });
       } else {
         await cancelPositionManual(env, id);
       }

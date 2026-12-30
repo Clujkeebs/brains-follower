@@ -30,7 +30,7 @@ import { allocateTakeProfits, feeFor, maxLeverageForStop, round, sizePosition } 
 import { worseFill } from '../../lib/fees';
 import type { Direction, PositionRow, Settings, ShadowReason, SignalRow, TakeProfit } from '../../lib/types';
 import type { Env } from '../env';
-import { addEvent, mapPosition } from '../db';
+import { addEvent, mapPosition, mapSignal } from '../db';
 import { getExchange, isPerpVenue, venueLabel } from '../exchange/registry';
 import { floorToStep } from '../exchange/bybit';
 import type { QuoteCurrency } from '../exchange/types';
@@ -290,6 +290,25 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   const minRr = Math.max(0, Number(settings.min_reward_risk ?? 0) || 0);
   const maxOpen = Math.max(0, Math.round(Number(settings.max_open_positions ?? 0) || 0));
   const maxPerDay = Math.max(0, Math.round(Number(settings.max_trades_per_day ?? 0) || 0));
+  const maxDailyLoss = Math.max(0, Math.min(100, Number(settings.max_daily_loss_pct ?? 0) || 0));
+  const cooldownMin = Math.max(0, Math.round(Number(settings.channel_cooldown_min ?? 0) || 0));
+  // Coin lists match by base ticker: "PEPE", "pepe/usd" and "PEPEUSDT" all mean PEPE, the
+  // base coin the parser stores in signals.pair.
+  const normCoin = (raw: string): string => {
+    const s = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return s.replace(/(USDT|USDC|USD|PERP)$/, '') || s;
+  };
+  const coinList = (raw: string | undefined): Set<string> => new Set(String(raw ?? '').split(/[\s,]+/).map(normCoin).filter(Boolean));
+  const blockedCoins = coinList(settings.blocked_coins);
+  const allowedCoins = coinList(settings.allowed_coins);
+  const signalCoin = sig.pair ? normCoin(sig.pair) : '';
+  const hoursStart = Math.max(0, Math.min(24, Math.round(Number(settings.trading_hours_start_utc ?? 0) || 0)));
+  const hoursEnd = Math.max(0, Math.min(24, Math.round(Number(settings.trading_hours_end_utc ?? 24))));
+  const inTradingHours = (): boolean => {
+    if (hoursStart === hoursEnd || hoursStart === 0 && hoursEnd === 24) return true; // 0-24 = always
+    const h = new Date().getUTCHours();
+    return hoursStart < hoursEnd ? h >= hoursStart && h < hoursEnd : h >= hoursStart || h < hoursEnd; // wrap over midnight
+  };
   const customRules = (settings.custom_rules ?? '').trim().slice(0, 1000) || null;
   if (!manual) {
     if (maxOpen > 0) {
@@ -305,12 +324,85 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
     if (maxPerDay > 0) {
       const dayStart = new Date();
       dayStart.setUTCHours(0, 0, 0, 0);
-      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND created_at >= ?`).bind(mode, dayStart.toISOString()).first<{ n: number }>();
+      // Count real trades only: a pending or cancelled limit order is not a new trade yet.
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM positions WHERE mode = ? AND created_at >= ? AND status IN ('open', 'closed')`).bind(mode, dayStart.toISOString()).first<{ n: number }>();
       const dayCount = Number(row?.n ?? 0);
       if (dayCount >= maxPerDay) {
         const note = `Owner rule: ${dayCount} new trade(s) in ${mode} mode today (UTC) and the limit is ${maxPerDay}. No trade was taken.`;
         await setStatus('skipped_invalid', note);
         await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_max_day', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+        return;
+      }
+    }
+    if (blockedCoins.size > 0 && signalCoin && blockedCoins.has(signalCoin)) {
+      const note = `Owner rule: ${sig.pair} is on the blocked coin list. No trade was taken.`;
+      await setStatus('skipped_invalid', note);
+      await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_coin_blocked', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+      return;
+    }
+    if (allowedCoins.size > 0 && signalCoin && !allowedCoins.has(signalCoin)) {
+      const note = `Owner rule: ${sig.pair} is not on the allowed coin list. No trade was taken.`;
+      await setStatus('skipped_invalid', note);
+      await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_coin_not_allowed', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+      return;
+    }
+    const maxAgeMin = Math.max(0, Math.round(Number(settings.max_signal_age_min ?? 0) || 0));
+    if (maxAgeMin > 0) {
+      // The follow path carries the post only sometimes; read the timestamp from the stored post.
+      const postedAtRaw =
+        sig.post?.posted_at ??
+        (await env.DB.prepare(`SELECT posted_at FROM posts WHERE uid = ?`).bind(`${sig.channel || 'brainssignals'}:${sig.message_id}`).first<{ posted_at: string }>())?.posted_at ??
+        null;
+      const postedAt = postedAtRaw !== null ? Date.parse(postedAtRaw) : NaN;
+      if (Number.isFinite(postedAt) && Date.now() - postedAt > maxAgeMin * 60_000) {
+        const ageMin = Math.round((Date.now() - postedAt) / 60_000);
+        const note = `Owner rule: this signal was posted ${ageMin} minute${ageMin === 1 ? '' : 's'} ago and the limit is ${maxAgeMin}. The price has had time to move; no trade was taken.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_signal_old', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+        return;
+      }
+    }
+    if (!inTradingHours()) {
+      const note = `Owner rule: it is outside the trading hours (${hoursStart}:00-${hoursEnd}:00 UTC). No trade was taken.`;
+      await setStatus('skipped_invalid', note);
+      await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_trading_hours', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+      return;
+    }
+    if (maxDailyLoss > 0) {
+      // Daily loss guard: the day's realized losses (UTC) as a share of the equity at 00:00 UTC.
+      // Paper: starting balance + results closed before today. Live: free cash + margin tied in
+      // open trades, minus today's realized result. Using the balance at the start of the day
+      // (not the original starting balance) keeps the limit meaningful as the account grows.
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const dayStartIso = dayStart.toISOString();
+      const row = await env.DB.prepare(`SELECT COALESCE(SUM(realized_pnl), 0) AS pnl FROM positions WHERE mode = ? AND status = 'closed' AND closed_at >= ?`).bind(mode, dayStartIso).first<{ pnl: number }>();
+      const dayPnl = Number(row?.pnl ?? 0);
+      let reference: number;
+      if (mode === 'paper') {
+        const prior = await env.DB.prepare(`SELECT COALESCE(SUM(realized_pnl), 0) AS pnl FROM positions WHERE mode = 'paper' AND status = 'closed' AND closed_at < ?`).bind(dayStartIso).first<{ pnl: number }>();
+        reference = (Number(settings.starting_equity) || 1) + Number(prior?.pnl ?? 0);
+      } else {
+        const openMargin = await env.DB.prepare(`SELECT COALESCE(SUM(margin), 0) AS m FROM positions WHERE mode = 'live' AND status = 'open'`).first<{ m: number }>();
+        reference = cash + Number(openMargin?.m ?? 0) - dayPnl;
+      }
+      reference = Math.max(1, reference);
+      if (dayPnl <= -(maxDailyLoss / 100) * reference) {
+        const note = `Owner rule: the desk is ${round(dayPnl, 2)} USD today (UTC), past the ${maxDailyLoss}% daily loss limit. No new trades today. The limit resets at 00:00 UTC.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_daily_loss', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
+        return;
+      }
+    }
+    if (cooldownMin > 0 && sig.channel) {
+      // Channel cooldown: two automatic trades from one channel need this many minutes between them.
+      const since = new Date(Date.now() - cooldownMin * 60_000).toISOString();
+      // Same mode only: a paper trade must never block a live one (or the reverse).
+      const recent = await env.DB.prepare(`SELECT id FROM positions WHERE mode = ? AND channel = ? AND created_at >= ? AND status IN ('open', 'closed') LIMIT 1`).bind(mode, sig.channel, since).first();
+      if (recent) {
+        const note = `Owner rule: another trade from @${sig.channel} opened less than ${cooldownMin} minute${cooldownMin === 1 ? '' : 's'} ago. No trade was taken.`;
+        await setStatus('skipped_invalid', note);
+        await recordShadowSkip(env, settings, sig, { ref, direction, reason: 'rule_channel_cooldown', note, price, stopLoss, takeProfits: validTpPrices, pairMax, cash });
         return;
       }
     }
@@ -567,4 +659,72 @@ export async function followSignal(env: Env, settings: Settings, sig: SignalRow,
   } else {
     await notifyTools(env, 'trade_opened', openedData, openedText);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Retry sweep: signals whose follow threw (transient database/network error)
+// ---------------------------------------------------------------------------
+
+/**
+ * Retry signals stuck in 'follow_error' (set when a follow threw mid-poll). Their posts are
+ * already stored, so a normal poll sees them as unchanged and would never look again. Runs a
+ * few per sync, least-tried first so one hard failure cannot block the queue. After
+ * `maxAttempts` failures the signal moves to 'needs_review' with the error, so the owner sees
+ * it and the sweep moves on; Approve & follow still works by hand at any time.
+ */
+export async function retryFollowErrors(
+  env: Env,
+  settings: Settings,
+  ctx: PriceContext,
+  limit = 3,
+  maxAttempts = 6,
+  /** Runs after a successful retry, so member desks get the same signal the owner desk just followed. */
+  afterFollow?: (sig: SignalRow, post: { text: string; postedAt: string }) => Promise<void>,
+): Promise<number> {
+  if (!settings.follow_new) return 0;
+  const rows = (
+    await env.DB.prepare(
+      `SELECT s.uid, COALESCE(s.follow_attempts, 0) AS attempts FROM signals s
+       WHERE s.follow_status = 'follow_error' AND s.kind = 'signal' AND COALESCE(s.follow_attempts, 0) < ?
+       ORDER BY COALESCE(s.follow_attempts, 0) ASC, s.id ASC LIMIT ?`,
+    )
+      .bind(maxAttempts, limit)
+      .all<{ uid: string; attempts: number }>()
+  ).results;
+  let retried = 0;
+  for (const row of rows ?? []) {
+    const attempts = Number(row.attempts ?? 0);
+    try {
+      const raw = await env.DB.prepare(
+        `SELECT s.*, p.edited_at, p.text AS post_text, p.posted_at, p.url, p.revision, p.first_seen_at, p.last_seen_at, p.images AS post_images
+         FROM signals s JOIN posts p ON p.uid = s.uid WHERE s.uid = ?`,
+      )
+        .bind(row.uid)
+        .first<Record<string, unknown>>();
+      if (!raw) continue;
+      // Reset to 'new' so followSignal's own paths set the real final status.
+      await env.DB.prepare(`UPDATE signals SET follow_status = 'new', follow_note = 'Retrying after an error.' WHERE uid = ?`).bind(row.uid).run();
+      const sig = mapSignal(raw);
+      sig.follow_status = 'new';
+      await followSignal(env, settings, sig, ctx);
+      await env.DB.prepare(`UPDATE signals SET follow_attempts = 0 WHERE uid = ?`).bind(row.uid).run().catch(() => undefined);
+      if (afterFollow) await afterFollow(sig, { text: String(raw.post_text ?? ''), postedAt: String(raw.posted_at ?? '') }).catch(() => undefined);
+      retried++;
+    } catch (e) {
+      const msg = (e instanceof Error ? e.message : String(e)).slice(0, 240);
+      const failed = attempts + 1;
+      if (failed >= maxAttempts) {
+        await env.DB.prepare(`UPDATE signals SET follow_status = 'needs_review', follow_attempts = ?, follow_note = ? WHERE uid = ?`)
+          .bind(failed, `Follow failed ${failed} times: ${msg}. Approve it by hand, or check the desk and sync again.`, row.uid)
+          .run()
+          .catch(() => undefined);
+      } else {
+        await env.DB.prepare(`UPDATE signals SET follow_status = 'follow_error', follow_attempts = ?, follow_note = ? WHERE uid = ?`)
+          .bind(failed, `Follow failed again: ${msg}. It will be retried on the next sync.`, row.uid)
+          .run()
+          .catch(() => undefined);
+      }
+    }
+  }
+  return retried;
 }

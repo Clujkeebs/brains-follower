@@ -852,3 +852,174 @@ select.input {
 .shadow-row .trade-body {
   padding: 0 0 14px;
 }
+
+/* ---------- Performance (Trades) ---------- */
+.perf-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 14px 18px;
+}
+.perf-tiles > div {
+  display: grid;
+  gap: 2px;
+  align-content: start;
+}
+.perf-tiles dt {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.perf-tiles dd {
+  font-size: 18px;
+  font-weight: 650;
+}
+.perf-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+}
+.perf-days-wrap,
+.perf-table,
+.perf-callers {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+.perf-days-wrap h3,
+.perf-table h3,
+.perf-callers h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+.perf-days {
+  display: grid;
+  grid-template-columns: repeat(14, 1fr);
+  gap: 4px;
+  height: 76px;
+}
+.perf-day {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  row-gap: 2px;
+  height: 100%;
+  border-bottom: 1px solid var(--line);
+}
+.perf-bar {
+  display: block;
+  width: 100%;
+  border-radius: 3px;
+}
+.perf-bar.up {
+  align-self: end;
+  background: var(--up);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.perf-bar.down {
+  align-self: start;
+  background: var(--down);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.perf-days-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.perf-grid {
+  display: grid;
+  gap: 18px 24px;
+}
+@media (min-width: 560px) {
+  .perf-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.perf-callers ul {
+  display: grid;
+}
+.perf-callers li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 12px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.perf-callers li:last-child {
+  border-bottom: 0;
+}
+
+/* ---------- Risk controls (Desk) ---------- */
+.risk-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.risk-grid {
+  display: grid;
+  gap: 0 24px;
+}
+@media (min-width: 620px) {
+  .risk-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (min-width: 1100px) {
+  .risk-grid {
+    grid-template-columns: 1fr 1fr 1fr;
+  }
+}
+.risk-grid li {
+  display: grid;
+  grid-template-columns: 9px minmax(0, auto) 1fr;
+  align-items: baseline;
+  column-gap: 9px;
+  min-width: 0;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.risk-grid li .dot {
+  align-self: center;
+}
+.risk-label {
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.risk-value {
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+.risk-grid li.is-on .risk-value {
+  color: var(--ink);
+}
+
+/* ---------- Small choice chips (trade ticket) ---------- */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  min-height: 30px;
+  padding: 3px 11px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--sunk);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.chip:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+.chip[aria-pressed='true'] {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}

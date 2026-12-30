@@ -5,11 +5,13 @@ A self-hosted signal desk that follows **any public Telegram channel** and trade
 you set. It trades long and short, market and limit, at leveraged perp-style sizing. Paper
 mode is the default. Live mode is opt-in. Open core, MIT licensed.
 
+- **Emoji signals**: posts like `#BTC 🟢` with no long/short word are read from the emoji (🟢🟩📈💹 = long, 🔴🟥📉🔻 = short; mixed or missing stays unknown). An explicit word always wins.
 - **Any channel**: add public Telegram channels in the dashboard (`@name`, handle or `t.me` link). No Telegram login, no API key, no private groups, no messages sent.
 - **Any AI model**: built-in free models work with no key; add any OpenAI-compatible model in the dashboard, hosted or local (Ollama, LM Studio, vLLM, …).
-- **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, and free-text rules for the AI.
+- **Desk rules**: min AI confidence, min reward:risk, max open positions, max trades per day, daily loss stop, channel cooldown, coin block and allow lists, trading hours, signal age limit, and free-text rules for the AI. The Desk shows a read-only **Risk controls** panel with every rule in force.
 - **Long and short at max leverage**: every automatic, copied and manual trade uses the most leverage the venue allows for the pair and side (Kraken lists at most 10x on any pair; BTC/USD, ETH/USD and SOL/USD are 10x), up to the **max leverage** limit in Settings → Trading (default 20x, hard cap 20x) and never more than the stop loss allows before liquidation. Paper fills at Kraken prices with perp-style sizing (margin × leverage = notional). Paper signals the desk follows (automatically or with Approve & follow) keep Kraken's pair limits: the most leverage Kraken lists for the pair, 1x where Kraken lists no margin, and short signals are skipped there. Paper trades you open by hand (ticket, bots, agent) allow shorts on every paper coin, with at least 2x where Kraken lists no margin. Live trading follows the live venue: Kraken keeps its spot-margin rules (pairs without margin stay at 1x cash, and short signals on them are skipped); Bybit (`EXCHANGE=bybit`) uses USDT linear perpetuals, so long and short work from 1x to 20x and funding paid or received is booked to each live position.
-- **Trade ticket**: open a market or limit order by hand on any live-venue market (a Kraken pair or a Bybit USDT perpetual), long or short, with your own stop and targets. Limit orders wait for the price and expire after 24 hours (live orders are cancelled on the venue too).
+- **Trade ticket**: open a market or limit order by hand on any live-venue market (a Kraken pair or a Bybit USDT perpetual), long or short, with your own stop and targets, and an optional **trailing stop** (a % distance: each 1-minute candle's favorable extreme can ratchet the stop, it never moves back, and a same-candle retrace fills at the trail price; on live Bybit the exchange-side stop moves with it). Limit orders wait for the price and expire after 24 hours (live orders are cancelled on the venue too).
+- **Performance analytics**: the Trades page shows profit factor, expectancy per trade (USD and R), average win and loss, max drawdown, a 14-day result strip, and results by source, coin and caller (AI call, rule fallback, manual or bot).
 - **Copy trading on your own account**: each member can add their own API key for the site's live venue (Kraken or Bybit) and turn on live mode. The shared AI call then sends the same trade to every live member's own account with that member's own cash, at max leverage and with the same stop and targets. Exits, stops and targets are mirrored the same way. Other members stay on paper.
 - **Bring your own keys**: a member must add their own AI key (any OpenAI-compatible provider) to use the agent and automations, and their own exchange key to trade live. Keys are checked, encrypted (AES-256-GCM) before storage and never shown again.
 - **Memecoin terminals**: connect Axiom, GMGN, Photon, BullX, Trojan or your own script by webhook or JSON feed. Calls join the same Signals feed, AI call and desk rules.
@@ -219,6 +221,12 @@ How a shadow trade is scored:
 - Open shadow trades show what they would be worth if they closed now.
 - Up to 30 shadow trades stay open at once, and the newest 60 closed ones are kept.
 
+**Trades** also shows a **Performance** section (profit factor, expectancy, average win and
+loss, max drawdown, the last 14 UTC days, and results by source, coin and caller) and the
+**AI calibration** table: how often the AI's calls at each confidence level actually won, so
+a desk that trusts "80% sure" can check it really wins about 8 of 10. The agent's
+`performance` tool returns the same numbers.
+
 Where to see it: **Trades → Shadow book** shows the total result in dollars (a negative total
 means the skips avoided a loss), a split by AI skips, desk rules and missing AI answers, and each
 shadow trade with the desk's own skip note. The **Desk** shows one line about the shadow book
@@ -319,8 +327,9 @@ each person gets a private practice desk with a short list of first steps.
   the desk snapshot, then calls one tool at a time until the job is done, and replies with what it
   checked and what it changed. Each reply shows the steps it took and what came back.
   - Read tools: `get_desk`, `list_trades` (every trade on the desk, paged), `performance` (win
-    rate, profit factor, best and worst trade, results by coin and channel; on the owner desk
-    also the shadow book of skipped signals), `list_signals`,
+    rate, profit factor, best and worst trade, results by coin, channel and caller (AI call,
+    rule fallback, manual/bot), confidence calibration (how often each confidence level
+    actually won), and on the owner desk the shadow book of skipped signals), `list_signals`,
     `market_price`, `list_alerts`, `list_automations`.
   - Change tools: `close_trade`, `move_stop`, `follow_signal`, `ignore_signal`,
     `open_trade`, `place_limit_order`, `cancel_order`, `update_settings`,
@@ -370,6 +379,12 @@ limit yourself. All limits are off at 0 / empty.
 | Min reward:risk to first target | 0 | Checked at market before the AI call and again at the execution price; below it = skip (`skipped_invalid`) |
 | Max open positions | 0 | Limit in the current mode (paper or live); cash and size still apply |
 | Max new trades per day (UTC) | 0 | Counts positions opened today (UTC) in the current mode |
+| Stop after a daily loss of | 0 | No new automatic trades once today's closed losses (UTC) pass this % of the equity at 00:00 UTC (paper: starting balance plus earlier results; live: free cash plus margin tied in open trades). Resets at 00:00 UTC |
+| Channel cooldown | 0 | Minutes between two automatic trades from the same channel in the current mode (a paper trade never blocks a live one) |
+| Never auto-trade these coins | empty | Code-enforced coin blocklist (comma separated, by base coin: BTC, BTC/USD and BTCUSDT all mean BTC). Signals for these coins never open, even if the AI says yes |
+| Only auto-trade these coins | empty | Code-enforced coin allowlist, by base coin. Empty = every coin |
+| Auto-trade window (UTC) | 0–24 | Automatic trades only inside these UTC hours. A window like 22 to 6 wraps over midnight. Manual trades are never blocked |
+| Ignore signals older than | 0 | Automatic trades only for signals younger than this many minutes — a queued or delayed signal whose price has had time to move away is skipped. 0 = off; 45 is a common choice |
 | Custom rules for the AI | empty | Text (≤1000 chars) sent to the AI in both the lock-in and re-check prompts |
 
 Numeric rules are enforced by code on automatic follows. Custom rules are instructions to
@@ -400,7 +415,9 @@ For every clean LONG or SHORT signal (when auto-follow is on):
    (`margin = budget ÷ (1 + fee × leverage)`, `notional = margin × leverage`, `qty = notional ÷ entry`),
    and applies the desk rules.
 2. **Pass 1 (lock in)**: the AI sees the post, fixed stop/targets, sizing, open positions,
-   earlier research review, Kraken 1h/24h market facts and your custom rules. It returns
+   earlier research review, Kraken 1h/24h market facts, your custom rules, and its own
+   **track record** (the last 30 closed trades: win rate, average R, per-channel results,
+   recent outcomes) so it weighs how its calls have been doing. It returns
    `execute` or `skip` with a confidence.
 3. **Pass 2 (re-check)**: at a fresh Kraken price, with recomputed facts, the AI re-checks
    its own call.
@@ -411,6 +428,22 @@ For every clean LONG or SHORT signal (when auto-follow is on):
 The AI never changes the stop loss, take profits or size. If no model answers, no trade is
 taken. Paper mode runs the same AI calls with paper cash. Research review (`Ask AI`) is a
 separate, display-only opinion.
+
+**Rule fallback when the AI is offline** (Settings → Trading): when every model is cooling
+down or no key is set, the desk can still make the call with a written rule check instead of
+skipping every signal. It is off by default (normally no AI answer = no trade). When on, a
+signal that no model answered goes through the same two passes with deterministic rules:
+reward:risk at least 1 (or your minimum, when higher), a stop distance between 0.3% and 20%,
+no steep momentum against the trade (1h and 24h), a first target within 2.5× the 24h range
+and not already nearly reached, and no guaranteed-profit language in the post. Trades from
+the fallback are marked **rule fallback** on the signal and in the position note, count as
+55% confidence for the minimum-confidence rule, and are re-checked at the fresh price the
+same way AI calls are — a moved market can still flip the call to skip.
+
+**Errors and retries**: a signal whose follow throws (a transient database or network error)
+gets `follow_error` and is retried on later syncs, a few per sync and least-tried first.
+After 6 failures it moves to `needs_review` with the last error, so one hard failure never
+blocks the queue and Approve & follow still works by hand.
 
 ## Live trading and copy trading (Kraken spot margin or Bybit perpetuals, opt-in)
 
@@ -477,7 +510,8 @@ the desk still book `fee_pct` as a fee estimate. If Bybit closes a position itse
 close in the Bybit app, a liquidation or ADL), the desk sees no position on Bybit and closes
 its own position with the matching Bybit closed-PnL record (fees and funding included). After a
 partial desk exit, Bybit's record for the remaining size is added to what the desk already
-booked. If Bybit's record is for a different size than the desk trade, the trade is flagged for
+booked. Funding settlements are never booked on top of a venue-closed position: its whole
+result was replaced by Bybit's closed-PnL, which already includes funding. If Bybit's record is for a different size than the desk trade, the trade is flagged for
 a manual check instead of booking a guessed result. Paper limit fills use the maker fee.
 
 If the worker or sync is down, exits and funding are delayed — keep the scheduler running.
@@ -536,7 +570,7 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | GET/POST | `/api/people` | Owner: list members, open or close sign-up, set the limit, pause someone |
 | GET/POST | `/api/agent` | Read the chat, send a task `{"message":"…"}` (runs the agent tools) or clear it `{"action":"clear"}` |
 | GET/POST | `/api/automations` | List automations and recent runs, or send `{"action":"create"|"update"|"delete"|"run", …}`. Members and owner |
-| POST | `/api/alerts` | Add (`pair`, `price`) or remove (`id`) a price alert |
+| POST | `/api/alerts` | Add a price alert: `{"pair":"BTC","price":50000}` or `{"action":"add","pair":"BTC","price":50000}`; remove one: `{"action":"remove","id":…}` |
 | POST | `/api/board` | Member: join the leaderboard with `nick`, or `{"action":"leave"}` |
 | POST | `/api/sync` | Poll channels and check positions now |
 | POST | `/api/settings` | Save settings and desk rules |
@@ -545,9 +579,9 @@ session cookie or the `x-owner-token` header. Signed-in members can use only the
 | POST | `/api/signals/:id/follow` | Manual Approve & follow |
 | POST | `/api/signals/:id/ignore` | Ignore a signal |
 | POST | `/api/signals/:id/ai-review` | Re-run the research review |
-| POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position |
+| POST | `/api/positions/:id/close`, `/edit`, `/cancel` | Manage a position. `close` takes `percent` (default 100); `edit` takes `stop_loss` and `take_profits` (camelCase works too) |
 | POST | `/api/live/enable`, `/api/live/disable` | Live mode. Owner: needs `OWNER_TOKEN` and `{"confirmTradeOnly":true}`. Member: needs saved own keys for the site's live venue (turn on live, or off back to paper) |
-| POST | `/api/trade` | Manual trade ticket: `{"coin":"BTC","side":"long"|"short"|"buy"|"sell","order_type":"market"|"limit","amount":100,"limit_price":0,"stop_loss":0,"take_profits":[],"leverage":0}`. `amount` is the USD cash budget (margin plus fee, for a long or a short), `percent` uses a share of free cash instead; `leverage` empty = max allowed for the pair. Owner (env keys) or member (own keys) |
+| POST | `/api/trade` | Manual trade ticket: `{"coin":"BTC","side":"long"|"short"|"buy"|"sell","order_type":"market"|"limit","amount":100,"limit_price":0,"stop_loss":0,"take_profits":[],"leverage":0}`. `amount` is the USD cash budget (margin plus fee, for a long or a short), `percent` uses a share of free cash instead; `leverage` empty or `0` = max allowed for the pair; `trailing_stop_pct` (0-50, optional) adds a trailing stop. Owner (env keys) or member (own keys) |
 | POST | `/api/keys` | Member only: `{"action":"ai_save","provider":"openai","baseUrl":"https://api.openai.com/v1","model":"gpt-4.1-mini","key":"…"}`, or `"ai_remove"`, or `{"action":"exchange_save","apiKey":"…","apiSecret":"…"}` (checked against the site's live venue: Kraken or Bybit), or `"exchange_remove"` |
 | POST | `/api/paper/reset` | Reset the paper account (`{"confirm":"RESET"}`) |
 | POST | `/api/paper/balance` | Set the practice balance (`{"amount":2500}`, optional `reset`). With `reset` on (the default), practice trades are cleared and the account starts again at that amount. Members and owner |

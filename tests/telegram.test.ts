@@ -143,3 +143,28 @@ describe('fetchMessageEmbed', () => {
     }
   });
 });
+
+describe('media-only replies never ingest the replied-to signal (duplicate-trade guard)', () => {
+  it('a media-only reply stores an image-only post, not the replied-to signal text', () => {
+    const html = `<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="brainssignals/15000">
+    <a class="tgme_widget_message_reply" href="https://t.me/brainssignals/14885#14885">
+      <div class="tgme_widget_message_text js-message_reply_text" dir="auto">#BTC long cmp Sl 43687 Tp 48379</div>
+    </a>
+    <a class="tgme_widget_message_photo_wrap" href="https://cdn4.telesco.pe/file/charts.jpg" style="width: 100%; background-image: url('https://cdn4.telesco.pe/file/charts.jpg');"></a>
+    <div class="tgme_widget_message_footer"><time datetime="2026-12-24T10:00:00+00:00">10:00</time></div>
+  </div>
+</div>`;
+    const posts = parsePreviewHtml(html, 'brainssignals');
+    // Whatever is stored, the replied-to signal text must never become this post's text.
+    for (const p of posts) {
+      expect(p.text).not.toContain('#BTC long');
+      expect(p.text).not.toContain('43687');
+    }
+    const media = posts.find((p) => p.messageId === 15000);
+    if (media) {
+      expect(media.replyToMessageId).toBe(14885);
+      expect(media.text).toBe('');
+    }
+  });
+});

@@ -4,6 +4,7 @@ import { tradesCsv } from '../lib/csv';
 import { fmtPct, fmtR, fmtSignedUsd, fmtUsd } from '../lib/format';
 import { Board } from '../components/Board';
 import { EquityChart } from '../components/EquityChart';
+import { Performance } from '../components/Performance';
 import { PositionCard } from '../components/PositionCard';
 import { ShadowBook } from '../components/ShadowBook';
 import { TradeRow } from '../components/TradeRow';
@@ -41,6 +42,38 @@ export function TradesView({ state, busy, onAct }: { state: AppState; busy: bool
             />
             <p className="meta">R compares a result with the amount risked: +2R means the trade made twice what it could have lost.</p>
           </>
+        )}
+        <Performance state={state} />
+        {state.calibration && state.calibration.length > 0 && (
+          <Section title="AI calibration">
+            <p className="meta">How often the AI's calls at each confidence level actually won. An honest AI wins about as often as it claimed.</p>
+            <div className="table-scroll">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Confidence</th>
+                  <th>Calls</th>
+                  <th>Wins</th>
+                  <th>Win rate</th>
+                  <th>Avg R</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.calibration.map((b) => (
+                  <tr key={b.bucket}>
+                    <td>{b.bucket}</td>
+                    <td>{b.calls}</td>
+                    <td>{b.wins}</td>
+                    <td>{fmtPct(b.winRatePct, 0)}</td>
+                    <td>{b.avgR === null ? '—' : fmtR(b.avgR)}</td>
+                    <td className={b.totalUsd >= 0 ? 'up' : 'down'}>{fmtSignedUsd(b.totalUsd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          </Section>
         )}
         <ShadowBook shadow={state.shadow} />
         {(state.viewer.role === 'member' || state.people?.available) && <Board state={state} busy={busy} onAct={onAct} />}

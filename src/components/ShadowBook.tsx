@@ -10,6 +10,12 @@ const SHADOW_REASON: Record<ShadowReason, { label: string; tone: Tone }> = {
   rule_max_day: { label: 'Daily trade limit', tone: 'info' },
   rule_min_rr: { label: 'Reward:risk rule', tone: 'info' },
   rule_min_confidence: { label: 'AI confidence rule', tone: 'info' },
+  rule_daily_loss: { label: 'Daily loss limit', tone: 'info' },
+  rule_channel_cooldown: { label: 'Channel cooldown', tone: 'info' },
+  rule_coin_blocked: { label: 'Coin blocked', tone: 'info' },
+  rule_coin_not_allowed: { label: 'Coin not on the allowlist', tone: 'info' },
+  rule_trading_hours: { label: 'Outside trading hours', tone: 'info' },
+  rule_signal_old: { label: 'Signal too old', tone: 'info' },
 };
 
 const SHADOW_CLOSE: Record<string, string> = {

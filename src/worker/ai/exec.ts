@@ -58,8 +58,27 @@ export interface ExecBrief {
   /** Earlier research review by the AI (not the call). Null when no review ran. */
   review: ExecReview | null;
   market: ExecMarket | null;
+  /** How the desk's recent trades turned out, so the AI can weigh its own track record. Null when no closed trades. */
+  trackRecord?: ExecTrackRecord | null;
   /** Free-text owner rules from Settings → Desk rules (max 1000 chars). Null when none are set. */
   ownerRules?: string | null;
+}
+
+/** Recent closed-trade results the AI sees before making a call. */
+export interface ExecTrackRecord {
+  calls: number;
+  wins: number;
+  losses: number;
+  /** Share of wins in percent (0-100). */
+  winRatePct: number;
+  /** Total result in USD after fees. */
+  totalUsd: number;
+  /** Average R multiple of the closed trades (result ÷ initial risk). */
+  avgR: number | null;
+  /** The most recent closed trades, newest first. */
+  recent: Array<{ pair: string; channel: string | null; resultUsd: number; r: number | null }>;
+  /** Win rate per channel, largest absolute result first, so the AI can judge the source. */
+  byChannel: Array<{ channel: string; calls: number; winRatePct: number; totalUsd: number }>;
 }
 
 export interface TradeCallDecision {
@@ -108,6 +127,13 @@ function factsLines(b: ExecBrief): string[] {
         .slice(0, 6)
         .map((p) => `${p.pair}${p.pnlPct !== null ? ` (${signed(p.pnlPct)})` : ''}`)
         .join(', ')}`,
+    );
+  }
+  if (b.trackRecord && b.trackRecord.calls > 0) {
+    const t = b.trackRecord;
+    const chanText = t.byChannel.length > 0 ? ` Per channel: ${t.byChannel.slice(0, 4).map((c) => `@${c.channel} ${Math.round(c.winRatePct)}% of ${c.calls} (${signed(c.totalUsd, ' USD')})`).join(', ')}.` : '';
+    lines.push(
+      `Your track record on this desk (${t.calls} closed trades, results after fees): ${t.wins} wins, ${t.losses} losses (${Math.round(t.winRatePct)}% win rate), total ${signed(t.totalUsd, ' USD')}${t.avgR !== null ? `, average ${fmt(t.avgR)}R` : ''}. Recent: ${t.recent.slice(0, 5).map((r) => `${r.pair}${r.r !== null ? ` ${fmt(r.r)}R` : ''} (${signed(r.resultUsd, ' USD')})`).join(', ')}.${chanText} Weigh this honestly: keep taking good setups, and be more careful with the kinds of trades that have been losing.`,
     );
   }
   if (b.market) {

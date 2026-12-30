@@ -43,8 +43,23 @@ export const DEFAULT_BOT_SETTINGS = {
   max_open_positions: 0,
   /** Max new positions opened per UTC day. 0 = no limit. */
   max_trades_per_day: 0,
+  /** Stop opening new trades after the day's realized losses reach this percent of the reference equity. 0 = off. */
+  max_daily_loss_pct: 0,
+  /** Minutes that must pass between two automatic trades from the same channel. 0 = off. */
+  channel_cooldown_min: 0,
+  /** Comma-separated coin list that is never auto-traded. Empty = nothing blocked. */
+  blocked_coins: '',
+  /** Comma-separated coin allowlist: only these coins are auto-traded. Empty = all allowed. */
+  allowed_coins: '',
+  /** Auto-trading window in UTC hours (inclusive start, exclusive end). 0 to 24 = always. */
+  trading_hours_start_utc: 0,
+  trading_hours_end_utc: 24,
+  /** Automatic trades only for signals younger than this many minutes. 0 = off (any age). */
+  max_signal_age_min: 0,
   /** Free-text owner rules sent to the AI trader on every call. Empty = none. */
   custom_rules: '',
+  /** When no AI model answers, make the trade call with the written desk rules (provider "heuristic"). Off by default. */
+  heuristic_fallback: false,
 } as const;
 
 export const SETTING_LIMITS = {
@@ -58,6 +73,11 @@ export const SETTING_LIMITS = {
   max_leverage: { min: 1, max: 20 },
   tp_weights: { minCount: 1, maxCount: 4, maxEach: 99, maxSum: 99 },
   min_ai_confidence_pct: { min: 0, max: 100 },
+  max_daily_loss_pct: { min: 0, max: 100 },
+  channel_cooldown_min: { min: 0, max: 1440 },
+  trading_hours_start_utc: { min: 0, max: 24 },
+  trading_hours_end_utc: { min: 0, max: 24 },
+  max_signal_age_min: { min: 0, max: 1440 },
   min_reward_risk: { min: 0, max: 100 },
   max_open_positions: { min: 0, max: 50 },
   max_trades_per_day: { min: 0, max: 100 },

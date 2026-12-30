@@ -166,13 +166,14 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
   if (live && !perpVenue && direction === 'short' && pairMax < 2) throw new ActionError(`Kraken spot margin is not available for ${ref.pair} on the short side. Short trades need a margin-enabled pair.`);
   const levCap = maxLeverageForStop(pairMax, settings.max_leverage, entryRef, stopLoss);
   let leverage = levCap;
-  if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
-    const wanted = Number(body.leverage);
-    if (!Number.isFinite(wanted) || !Number.isInteger(wanted) || wanted < 1 || wanted > levCap) {
+  // 0, '', null and undefined all mean "the most the pair allows" (as documented in the README).
+  const wantedLev = Number(body.leverage);
+  if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '' && wantedLev !== 0) {
+    if (!Number.isFinite(wantedLev) || !Number.isInteger(wantedLev) || wantedLev < 1 || wantedLev > levCap) {
       throw new ActionError(`Leverage for this trade must be a whole number between 1x and ${levCap}x (the leverage limit for ${ref.pair} in this mode and the stop distance)`);
     }
-    if (live && !perpVenue && direction === 'short' && wanted < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
-    leverage = wanted;
+    if (live && !perpVenue && direction === 'short' && wantedLev < 2) throw new ActionError('A live short trade needs at least 2x leverage (Kraken spot margin)');
+    leverage = wantedLev;
   }
 
   // Take profits: default one target at 2x risk. Nearest first.
@@ -232,6 +233,13 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
 
   const allocations = allocateTakeProfits(tpPrices.length, settings.tp_weights);
   const tps: TakeProfit[] = tpPrices.map((price, i) => ({ price, allocation: allocations[i], hitAt: null, hitPrice: null }));
+  // Optional trailing stop: 0/empty = off; otherwise the trail distance in percent (max 50).
+  let trailingPct: number | null = null;
+  if (body.trailing_stop_pct !== undefined && body.trailing_stop_pct !== null && body.trailing_stop_pct !== '') {
+    const t = Number(body.trailing_stop_pct);
+    if (!Number.isFinite(t) || t < 0 || t > 50) throw new ActionError('Trailing stop must be between 0 (off) and 50 percent');
+    if (t > 0) trailingPct = t;
+  }
   const now = new Date().toISOString();
   const levText =
     leverage > 1
@@ -285,13 +293,13 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
 
   if (owner) {
     const res = await env.DB.prepare(
-      `INSERT INTO positions (mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, planned_entry, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, exchange_order_id, filled_at, last_checked_at, note, created_at, updated_at)
-       VALUES (?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO positions (mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, planned_entry, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, exchange_order_id, filled_at, last_checked_at, note, trailing_stop_pct, created_at, updated_at)
+       VALUES (?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         mode, ref.pair, ref.symbol, ref.source, direction, status, entryType, entryPrice, plannedEntry, stopLoss, stopLoss, JSON.stringify(tps),
         leverage, leverage, size.qty, size.qty, size.notional, marginTied, round(size.qty * Math.abs(entryRef - stopLoss), 8),
-        realized, openFee, entryRef, exchangeOrderId, filledAt, now, pending ? 'PENDING' : null, now, now,
+        realized, openFee, entryRef, exchangeOrderId, filledAt, now, pending ? 'PENDING' : null, trailingPct, now, now,
       )
       .run();
     posId = Number(res.meta?.last_row_id ?? 0);
@@ -316,13 +324,13 @@ export async function openManualTrade(env: Env, userId: string, body: Record<str
         : `You opened ${direction === 'long' ? 'a long' : 'a short'} on ${ref.pair} at ${entryRef} with ${round(size.notional, 2)} ${live ? ref.quote : 'USD'} notional (${levText}).`,
     };
     const res = await env.DB.prepare(
-      `INSERT INTO member_positions (user_id, log, mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, planned_entry, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, exchange_order_id, filled_at, last_checked_at, note, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO member_positions (user_id, log, mode, signal_id, message_id, channel, pair, symbol, price_source, direction, status, entry_type, entry_price, planned_entry, stop_loss, initial_stop_loss, take_profits, leverage, leverage_used, qty, initial_qty, notional, margin, risk_amount, realized_pnl, fees, current_price, exchange_order_id, filled_at, last_checked_at, note, trailing_stop_pct, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         userId, JSON.stringify([logEntry]), mode, ref.pair, ref.symbol, ref.source, direction, status, entryType, entryPrice, plannedEntry, stopLoss, stopLoss, JSON.stringify(tps),
         leverage, leverage, size.qty, size.qty, size.notional, marginTied, round(size.qty * Math.abs(entryRef - stopLoss), 8),
-        realized, openFee, entryRef, exchangeOrderId, filledAt, now, pending ? 'PENDING' : null, now, now,
+        realized, openFee, entryRef, exchangeOrderId, filledAt, now, pending ? 'PENDING' : null, trailingPct, now, now,
       )
       .run();
     posId = Number(res.meta?.last_row_id ?? 0);

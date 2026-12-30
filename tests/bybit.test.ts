@@ -271,8 +271,12 @@ beforeEach(async () => {
       }
       if (url.pathname === '/v5/execution/list') {
         const oid = String(params.orderId ?? '');
-        const list = (bybitExecutions[oid] ?? []).filter((x) => !params.symbol || x.symbol === params.symbol);
-        return json({ retCode: 0, retMsg: 'OK', result: { category: 'linear', list, nextPageCursor: '' } });
+        // Pages of 2 rows with nextPageCursor, so the adapter must follow every page.
+        const all = (bybitExecutions[oid] ?? []).filter((x) => !params.symbol || x.symbol === params.symbol);
+        const at = Number(params.cursor ?? 0) || 0;
+        const page = all.slice(at, at + 2);
+        const next = at + 2 < all.length ? String(at + 2) : '';
+        return json({ retCode: 0, retMsg: 'OK', result: { category: 'linear', list: page, nextPageCursor: next } });
       }
       if (url.pathname === '/v5/position/closed-pnl') {
         const sym = String(params.symbol ?? '');
@@ -606,6 +610,65 @@ describe('Bybit v5 adapter', () => {
       endTime: '1700000006000',
       limit: '50',
     });
+  });
+
+  it('clamps the funding window to Bybit\'s 7-day limit, so an old cursor never freezes funding booking', async () => {
+    const t = Date.now() - 1000;
+    const now = t + 500;
+    bybitFunding[OWNER_KEY] = [{ id: 'F1', symbol: 'BTCUSDT', funding: '0.75', transactionTime: t, currency: 'USDT' }];
+    // A cursor from 30 days ago: without the clamp Bybit rejects the query (window > 7 days)
+    // and the caller would retry the same broken window forever.
+    const r = await adapter().getFundingPayments(now - 30 * 24 * 3600 * 1000, now);
+    expect(r.ok).toBe(true);
+    expect(r.data).toEqual([{ id: 'F1', symbol: 'BTCUSDT', amount: 0.75, currency: 'USDT', time: t }]);
+    const p = callsTo('/v5/account/transaction-log')[0].params;
+    expect(Number(p.endTime)).toBe(t + 500);
+    expect(Number(p.startTime)).toBeGreaterThanOrEqual(now - 7 * 24 * 3600 * 1000 - 2000);
+    expect(Number(p.startTime)).toBeLessThanOrEqual(now - 7 * 24 * 3600 * 1000 + 2000);
+  });
+
+  it('follows every execution-list page for a heavily filled order', async () => {
+    // 5 executions across 3 pages of 2.
+    bybitExecutions['BIG-1'] = [1, 2, 3, 4, 5].map((i) => ({
+      execId: `E${i}`,
+      orderId: 'BIG-1',
+      symbol: 'BTCUSDT',
+      side: 'Buy',
+      execPrice: String(100 + i),
+      execQty: '0.1',
+      execFee: '0.01',
+      feeCurrency: 'USDT',
+      execTime: i,
+      isMaker: false,
+      execType: 'Trade',
+    }));
+    const fills = await adapter().getOrderFills!('BIG-1', 'BTCUSDT');
+    expect(fills.ok).toBe(true);
+    expect(fills.data).toHaveLength(5);
+    expect(fills.data!.map((f) => f.execId)).toEqual(['E1', 'E2', 'E3', 'E4', 'E5']);
+    expect(callsTo('/v5/execution/list')).toHaveLength(3);
+  });
+
+  it('keeps a maker rebate negative (received) and never flips a maker-only order into costs', async () => {
+    // A maker-only order with rebates: every fee negative under the documented convention
+    // (positive = paid). The old heuristic flipped these into positive costs.
+    bybitExecutions['MK-1'] = [
+      { execId: 'R1', orderId: 'MK-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100', execQty: '0.1', execFee: '-0.001', feeCurrency: 'USDT', execTime: 1, isMaker: true, execType: 'Trade' },
+      { execId: 'R2', orderId: 'MK-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100.5', execQty: '0.1', execFee: '-0.001', feeCurrency: 'USDT', execTime: 2, isMaker: true, execType: 'Trade' },
+    ];
+    const fills = await adapter().getOrderFills!('MK-1', 'BTCUSDT');
+    expect(fills.ok).toBe(true);
+    expect(fills.data!.map((f) => f.fee)).toEqual([-0.001, -0.001]);
+  });
+
+  it('still flips fees when taker fills prove the account reports the opposite sign', async () => {
+    bybitExecutions['TK-1'] = [
+      { execId: 'T1', orderId: 'TK-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100', execQty: '0.1', execFee: '-0.0026', feeCurrency: 'USDT', execTime: 1, isMaker: false, execType: 'Trade' },
+      { execId: 'T2', orderId: 'TK-1', symbol: 'BTCUSDT', side: 'Buy', execPrice: '100', execQty: '0.1', execFee: '-0.0001', feeCurrency: 'USDT', execTime: 2, isMaker: true, execType: 'Trade' },
+    ];
+    const fills = await adapter().getOrderFills!('TK-1', 'BTCUSDT');
+    expect(fills.ok).toBe(true);
+    expect(fills.data!.map((f) => f.fee)).toEqual([0.0026, 0.0001]);
   });
 
   it('parses Bybit instruments: USDT linear perpetuals only', () => {

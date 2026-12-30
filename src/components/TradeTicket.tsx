@@ -28,6 +28,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
   const [tps, setTps] = useState('');
   const [amount, setAmount] = useState('');
   const [leverage, setLeverage] = useState('');
+  const [trailing, setTrailing] = useState('');
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -63,6 +64,11 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
       if (!Number.isInteger(l) || l < 1 || l > cap) return setResult({ ok: false, text: `Leverage must be a whole number between 1x and ${cap}x.` });
       body.leverage = l;
     }
+    if (trailing.trim() !== '') {
+      const t = Number(trailing);
+      if (!Number.isFinite(t) || t < 0 || t > 50) return setResult({ ok: false, text: 'Trailing stop must be 0 (off) or up to 50 percent.' });
+      if (t > 0) body.trailing_stop_pct = t;
+    }
     setWorking(true);
     try {
       const res = await api<{ ok: boolean; message?: string }>('/api/trade', { method: 'POST', body });
@@ -72,6 +78,7 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
       setTps('');
       setAmount('');
       setLeverage('');
+      setTrailing('');
       await refresh();
     } catch (err) {
       setResult({ ok: false, text: (err as ApiError).message || 'The order did not go through.' });
@@ -139,6 +146,23 @@ export function TradeTicket({ state, busy, refresh }: { state: AppState; busy: b
             <input className="input num" type="number" inputMode="numeric" min={1} max={cap} step={1} value={leverage} placeholder={`max (up to ${cap}x)`} onChange={(e) => setLeverage(e.target.value)} />
             <small>Empty = the most {live ? venue : 'the desk'} allows for this coin and stop, up to {cap}x.{live && !perp ? ' 1 = cash only.' : ' 1 = no leverage (shorts still allowed).'}</small>
           </label>
+          <div className="field">
+            <label htmlFor="ticket-trailing">Trailing stop</label>
+            <input id="ticket-trailing" className="input num" type="number" inputMode="decimal" min={0} max={50} step={0.1} value={trailing} placeholder="off" onChange={(e) => setTrailing(e.target.value)} />
+            <div className="chips" role="group" aria-label="Trailing stop presets">
+              {[
+                ['Off', ''],
+                ['1%', '1'],
+                ['2%', '2'],
+                ['5%', '5'],
+              ].map(([label, value]) => (
+                <button key={label} type="button" className="chip" aria-pressed={trailing === value} onClick={() => setTrailing(value)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <small>Optional, 0 or empty = off. When set, the stop follows the price in your favor at this distance (%) and never moves back. Checked every minute like the stop.</small>
+          </div>
         </div>
         <p className="meta">
           {LIVE_OR_PAPER(live, member, venue)} Free cash: {fmtUsd(free)}. Trades use the most leverage {live ? venue : 'the desk'} allows for the coin, up to {cap}x.

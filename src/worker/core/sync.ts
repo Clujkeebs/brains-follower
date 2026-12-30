@@ -26,7 +26,7 @@ import { maybeRunDailyBackup } from './backups';
 import { runBots } from './bots';
 import { loadChannels } from './channels';
 import { SYNC_BUSY_ERROR, SYNC_LOCK_MS } from './common';
-import { followSignal } from './follow';
+import { followSignal, retryFollowErrors } from './follow';
 import { checkMemberPositions, followForMembers } from './members';
 import { checkPositions } from './positions';
 import { activeTerminalList, pollTerminalFeeds } from './terminals';
@@ -81,11 +81,20 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
   // A forced sync still waits 8s so repeated clicks cannot hammer Telegram.
   const due = opts.force ? !lastAt || now - lastAt >= 8_000 : !lastAt || now - lastAt >= interval;
 
-  // Write the lock only when a poll is due. Page refreshes and scheduler pings between polls
-  // then do no D1 writes, so they do not spend the site's D1 row budget.
+  // Take the lock only when a poll is due, with a compare-and-set so two overlapping syncs
+  // can never both hold it (the old check-then-write could when the staleness window passed).
+  // Page refreshes and scheduler pings between polls still do no writes.
   let locked = false;
   if (due) {
-    await setMeta(env, 'sync_lock', String(now));
+    await env.DB.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('sync_lock', '0')`).run().catch(() => undefined);
+    const took = await env.DB.prepare(
+      `UPDATE meta SET value = ? WHERE key = 'sync_lock' AND (value = '0' OR CAST(value AS INTEGER) < ?)`,
+    )
+      .bind(String(now), now - SYNC_LOCK_MS)
+      .run();
+    if (Number(took.meta?.changes ?? 1) === 0) {
+      return { polled: false, newPosts: 0, deletedPosts: 0, positionsChecked: 0, errors: [SYNC_BUSY_ERROR] };
+    }
     locked = true;
   }
   const errors: string[] = [];
@@ -132,17 +141,30 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
       const feedErrors = terminalPoll.errors.map((e) => `feed ${e}`);
       const noSource = channels.length === 0 && enabledTerminals.length === 0;
       const sourceErrors = [...channelErrors, ...feedErrors];
-      const ok = !noSource && sourceErrors.length === 0;
-      const error = noSource
-        ? 'No Telegram channels or memecoin terminals are switched on. Add one in Settings.'
-        : sourceErrors.join(' | ');
+      // A desk with no channel and no terminal yet is a valid fresh state, not a sync error:
+      // the cron endpoint stays 200 and the failure counter stays clean. The dashboard's
+      // empty state (First steps) tells the owner to add a source.
+      const ok = sourceErrors.length === 0;
+      const error = sourceErrors.join(' | ');
       for (const ce of channelErrors) errors.push(`Telegram poll: ${ce}`);
       for (const te of terminalPoll.errors) errors.push(`Terminal feed: ${te}`);
-      if (noSource) errors.push(`Sync: ${error}`);
       // Remember the attempt (success or failure) in one meta row, with every channel result.
       // That keeps a poll to a small fixed number of D1 row writes.
       await setMeta(env, 'last_poll_result', JSON.stringify({ at: now, ok, error: ok ? '' : error, newPosts, channels: perChannel }));
       await bumpAnalytics(env, { sync_runs: 1, sync_failures: ok ? 0 : 1, signals_new: newPosts }, now);
+    }
+    // Retry signals whose follow threw in an earlier poll (their posts are stored, so a normal
+    // poll never looks at them again). Best effort: a failure here never fails the sync.
+    if (due) {
+      try {
+        const retryCtx = makePriceContext(env);
+        await retryFollowErrors(env, settings, retryCtx, 3, 6, async (sig, post) => {
+          // Member desks get the same retried signal the owner desk just followed.
+          await followForMembers(env, sig, post, retryCtx).catch((e) => console.error('member follow failed', e instanceof Error ? e.message : e));
+        });
+      } catch {
+        /* best effort */
+      }
     }
     // Position checks call public price APIs; skip if just checked. With no open or pending
     // positions checkPositions returns before writing anything.
@@ -178,7 +200,12 @@ export async function runSync(env: Env, opts: SyncOptions = {}): Promise<SyncRes
       }
     }
   } finally {
-    if (locked) await setMeta(env, 'sync_lock', '0');
+    if (locked) {
+      // Release only the lock this run wrote (compare-and-release). A run that took over a
+      // stale lock must not have its lock cleared by the older run's exit, which would
+      // otherwise admit a third concurrent sync.
+      await env.DB.prepare(`UPDATE meta SET value = '0' WHERE key = 'sync_lock' AND value = ?`).bind(String(now)).run().catch(() => undefined);
+    }
   }
   return { polled, newPosts, deletedPosts, positionsChecked, errors };
 }
@@ -239,10 +266,15 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
   let bootAt = await getMeta(env, `bootstrapped_at:${channel}`);
   if (!bootAt) {
     const legacyBoot = await getMeta(env, 'bootstrapped_at');
-    const configured = await loadChannels(env, settings);
-    if (legacyBoot && (configured.length === 0 || configured[0].handle.toLowerCase() === channel.toLowerCase())) {
-      bootAt = legacyBoot;
-      await setMeta(env, `bootstrapped_at:${channel}`, bootAt);
+    if (legacyBoot) {
+      // Only a channel whose posts already exist in this legacy single-channel database
+      // inherits the global flag. A newly added channel must always load its history as
+      // backfill, never treat the first preview page as fresh signals to auto-follow.
+      const hasPosts = await env.DB.prepare(`SELECT uid FROM posts WHERE channel = ? LIMIT 1`).bind(channel).first();
+      if (hasPosts) {
+        bootAt = legacyBoot;
+        await setMeta(env, `bootstrapped_at:${channel}`, bootAt);
+      }
     }
   }
   const bootstrapped = bootAt !== null;
@@ -305,6 +337,10 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
         await insertParsedSignal(env, channel, post.messageId, post.text, status, note);
         if (status !== prevFollow) {
           await env.DB.prepare(`UPDATE signals SET follow_status = ?, follow_note = ? WHERE uid = ?`).bind(status, note, uid).run();
+        } else if (note !== null) {
+          // Same status but the edit changed the reasons: keep the dashboard note current
+          // instead of showing why the pre-edit parse needed review.
+          await env.DB.prepare(`UPDATE signals SET follow_note = ? WHERE uid = ? AND follow_note IS NOT ?`).bind(note, uid, note).run();
         }
         changed.push({ messageId: post.messageId, channel });
       }
@@ -327,29 +363,43 @@ async function ingestPosts(env: Env, posts: PreviewPost[], settings: Settings, c
 
   const ctx = makePriceContext(env);
   for (const item of changed) {
-    const raw = await env.DB.prepare(
-      `SELECT s.*, p.edited_at, p.text AS post_text, p.posted_at, p.url, p.revision, p.first_seen_at, p.last_seen_at, p.images AS post_images
-       FROM signals s JOIN posts p ON p.uid = s.uid WHERE s.uid = ?`,
-    )
-      .bind(`${item.channel}:${item.messageId}`)
-      .first<Record<string, unknown>>();
-    if (!raw) continue;
-    const sig = mapSignal(raw);
-    if (!['new', 'needs_review', 'ignored', 'notice'].includes(sig.follow_status)) {
-      await handleEditedFollowedSignal(env, sig, raw);
-      continue;
+    // One failing signal (a transient database or network error inside the AI review or the
+    // follow) must never cancel the remaining new signals of this poll: their posts are
+    // already stored, so a later poll would see them as unchanged and never retry them.
+    try {
+      const raw = await env.DB.prepare(
+        `SELECT s.*, p.edited_at, p.text AS post_text, p.posted_at, p.url, p.revision, p.first_seen_at, p.last_seen_at, p.images AS post_images
+         FROM signals s JOIN posts p ON p.uid = s.uid WHERE s.uid = ?`,
+      )
+        .bind(`${item.channel}:${item.messageId}`)
+        .first<Record<string, unknown>>();
+      if (!raw) continue;
+      const sig = mapSignal(raw);
+      if (!['new', 'needs_review', 'ignored', 'notice'].includes(sig.follow_status)) {
+        await handleEditedFollowedSignal(env, sig, raw);
+        continue;
+      }
+      if (sig.kind === 'signal') {
+        const review = await reviewSignalPost(env, sig, {
+          text: String(raw.post_text ?? ''),
+          images: safeJson<string[]>(raw.post_images as string | null, []),
+        });
+        await saveAiReview(env, sig.id, review);
+        sig.ai_review = review;
+      }
+      await followSignal(env, settings, sig, ctx);
+      // A problem on member desks must never stop the owner's own desk.
+      await followForMembers(env, sig, { text: String(raw.post_text ?? ''), postedAt: String(raw.posted_at) }, ctx).catch((e) => console.error('member follow failed', e instanceof Error ? e.message : e));
+    } catch (e) {
+      // Mark the signal so the retry sweep picks it up: without this, a stored post with a
+      // 'new' status would never be looked at again (later polls see it as unchanged).
+      const msg = (e instanceof Error ? e.message : String(e)).slice(0, 240);
+      console.error(`follow failed for ${item.channel}:${item.messageId}`, msg);
+      await env.DB.prepare(`UPDATE signals SET follow_status = 'follow_error', follow_attempts = 1, follow_note = ? WHERE uid = ?`)
+        .bind(`Follow failed: ${msg}. It will be retried on the next sync.`, `${item.channel}:${item.messageId}`)
+        .run()
+        .catch(() => undefined);
     }
-    if (sig.kind === 'signal') {
-      const review = await reviewSignalPost(env, sig, {
-        text: String(raw.post_text ?? ''),
-        images: safeJson<string[]>(raw.post_images as string | null, []),
-      });
-      await saveAiReview(env, sig.id, review);
-      sig.ai_review = review;
-    }
-    await followSignal(env, settings, sig, ctx);
-    // A problem on member desks must never stop the owner's own desk.
-    await followForMembers(env, sig, { text: String(raw.post_text ?? ''), postedAt: String(raw.posted_at) }, ctx).catch((e) => console.error('member follow failed', e instanceof Error ? e.message : e));
   }
   return { newPosts, changed: changed.map((c) => c.messageId) };
 }

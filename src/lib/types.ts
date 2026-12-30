@@ -5,7 +5,7 @@ export type EntryType = 'market' | 'limit' | 'range';
 export type PostKind = 'signal' | 'management' | 'noise';
 export type Mode = 'paper' | 'live';
 export type PositionStatus = 'pending' | 'open' | 'closed' | 'cancelled' | 'rejected';
-export type AiProvider = 'gemini' | 'kilo' | 'pollinations' | 'openai-compatible';
+export type AiProvider = 'gemini' | 'kilo' | 'pollinations' | 'openai-compatible' | 'heuristic';
 
 /** One pass of the AI trade call (lock in, or the self re-check). */
 export interface AiCallPass {
@@ -191,6 +191,8 @@ export interface PositionRow {
   message_id: number | null;
   /** Channel handle of the signal that opened this position. */
   channel: string | null;
+  /** Trailing stop distance in percent (0/null = off). The stop ratchets with favorable price extremes. */
+  trailing_stop_pct: number | null;
   pair: string;
   symbol: string | null;
   price_source: string | null;
@@ -264,11 +266,37 @@ export interface Settings {
   min_reward_risk?: number;
   max_open_positions?: number;
   max_trades_per_day?: number;
+  /** Stop opening new trades after the day's realized losses reach this percent of the reference equity. 0 = off. */
+  max_daily_loss_pct?: number;
+  /** Minutes that must pass between two automatic trades from the same channel. 0 = off. */
+  channel_cooldown_min?: number;
+  /** Comma-separated coin list that is never auto-traded (for example "PEPE,FLOKI"). Empty = nothing blocked. */
+  blocked_coins?: string;
+  /** Comma-separated coin allowlist: only these coins are auto-traded. Empty = all allowed. */
+  allowed_coins?: string;
+  /** Auto-trading window in UTC hours (inclusive start, exclusive end). 0 to 24 = always. */
+  trading_hours_start_utc?: number;
+  trading_hours_end_utc?: number;
+  /** Automatic trades only for signals younger than this many minutes. 0 = off (any age). */
+  max_signal_age_min?: number;
   custom_rules?: string;
+  /** When no AI model answers, make the trade call with the written desk rules (provider "heuristic"). Off by default: no AI answer normally means no trade. */
+  heuristic_fallback?: boolean;
   live_confirmed_trade_only: boolean;
   live_confirmed_at: string | null;
   live_enabled_at: string | null;
   updated_at: string;
+}
+
+/** One confidence bucket of the AI calibration report. */
+export interface CalibrationBucket {
+  /** Human bucket label, for example "70-79%" or "90-100%". */
+  bucket: string;
+  calls: number;
+  wins: number;
+  winRatePct: number;
+  avgR: number | null;
+  totalUsd: number;
 }
 
 export interface Stats {
@@ -484,7 +512,7 @@ export interface Leaderboard {
 }
 
 /** Why the desk skipped a clean signal that the shadow book follows on paper. */
-export type ShadowReason = 'ai_skip' | 'ai_unavailable' | 'rule_max_open' | 'rule_max_day' | 'rule_min_rr' | 'rule_min_confidence';
+export type ShadowReason = 'ai_skip' | 'ai_unavailable' | 'rule_max_open' | 'rule_max_day' | 'rule_min_rr' | 'rule_min_confidence' | 'rule_daily_loss' | 'rule_channel_cooldown' | 'rule_coin_blocked' | 'rule_coin_not_allowed' | 'rule_trading_hours' | 'rule_signal_old';
 
 /** One clean signal the desk did not trade, followed on paper from the skip price. */
 export interface ShadowTrade {
@@ -534,7 +562,7 @@ export interface ShadowSummary {
   rows: ShadowTrade[];
   open: number;
   closed: number;
-  /** Final result of closed shadow trades. Negative = the skips avoided a loss. */
+/** Final result of closed shadow trades. Negative = the skips avoided a loss. */
   pnl: number;
   /** Paper result of open shadow trades if they closed now. */
   open_pnl: number;
@@ -639,6 +667,8 @@ export interface AppState {
   board: Leaderboard;
   /** Shadow book of skipped signals. Null on member desks (owner desk only). */
   shadow: ShadowSummary | null;
+  /** AI confidence calibration of closed AI-called trades. Null when there are none yet. */
+  calibration?: CalibrationBucket[] | null;
   /** False when the owner switched the agent off for members. */
   agent: boolean;
   /** True after the first question to the agent. */

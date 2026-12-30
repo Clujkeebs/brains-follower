@@ -24,11 +24,13 @@ export function decodeHtml(input: string): string {
     .replace(/<\/(p|div)>/gi, '\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#0?39;/g, "'")
+    // &amp; last and in one pass: an escaped entity (&amp;lt;) then decodes to the literal
+    // text "&lt;" instead of a second decode round turning it into a real "<".
+    .replace(/&amp;/gi, '&')
     .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
     .replace(/\n{3,}/g, '\n\n')
@@ -81,8 +83,11 @@ export function parsePreviewHtml(html: string, channel: string): PreviewPost[] {
     // Telegram puts the replied-to snippet in a div with class "tgme_widget_message_text js-message_reply_text".
     // The post's own text (or photo caption) has the class "js-message_text". Prefer that one.
     const mainMatches = [...chunk.matchAll(/<div class="tgme_widget_message_text[^"]*\bjs-message_text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/g)];
-    const anyMatches = [...chunk.matchAll(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/g)];
-    const rawText = mainMatches.length > 0 ? mainMatches[mainMatches.length - 1][1] : anyMatches.length > 0 ? anyMatches[anyMatches.length - 1][1] : null;
+    // The fallback must never read the reply snippet (js-message_reply_text): a media-only
+    // reply to a signal (a chart screenshot with no caption) would otherwise ingest the
+    // replied-to signal's text as a brand-new post and auto-follow it a second time.
+    const ownMatches = [...chunk.matchAll(/<div class="tgme_widget_message_text(?![^"]*\bjs-message_reply_text\b)[^"]*"[^>]*>([\s\S]*?)<\/div>/g)];
+    const rawText = mainMatches.length > 0 ? mainMatches[mainMatches.length - 1][1] : ownMatches.length > 0 ? ownMatches[ownMatches.length - 1][1] : null;
     const images = extractImageUrls(chunk);
     if (rawText === null && images.length === 0) continue;
     const text = rawText === null ? '' : decodeHtml(rawText);

@@ -8,6 +8,7 @@ import { EquityChart } from '../components/EquityChart';
 import { FirstSteps } from '../components/FirstSteps';
 import { PositionCard } from '../components/PositionCard';
 import { Relay } from '../components/Relay';
+import { RiskControls } from '../components/RiskControls';
 import { shadowCall } from '../components/ShadowBook';
 import { SignalCard } from '../components/SignalCard';
 import { TradeTicket } from '../components/TradeTicket';
@@ -37,6 +38,13 @@ export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppS
   const free = live ? state.exchange.cash?.total ?? null : state.account.freePaperCash;
   const shadowLine = state.shadow && state.shadow.closed > 0 ? shadowCall(state.shadow) : null;
   const [balanceOpen, setBalanceOpen] = useState(false);
+  // Realized result of trades closed today (UTC), so the hero answers "how did today go?".
+  const dayStart = new Date(now);
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const todayPnl = state.trades
+    .filter((t) => t.status === 'closed' && t.closed_at !== null && Date.parse(t.closed_at) >= dayStart.getTime())
+    .reduce((sum, t) => sum + t.realized_pnl, 0);
+  const todayCount = state.trades.filter((t) => t.status === 'closed' && t.closed_at !== null && Date.parse(t.closed_at) >= dayStart.getTime()).length;
 
   return (
     <div className="desk">
@@ -49,6 +57,12 @@ export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppS
               {fmtSignedUsd(change)} ({fmtSignedPct(changePct)})
             </span>{' '}
             since {fmtUsd(stats.startingEquity)}
+            {todayCount > 0 && (
+              <>
+                {' '}
+                · today <span className={signTone(todayPnl)}>{fmtSignedUsd(todayPnl)}</span>
+              </>
+            )}
           </p>
           {!live && (
             <button className="text-btn hero-balance" type="button" onClick={() => setBalanceOpen(true)}>
@@ -80,6 +94,8 @@ export function DeskView({ state, now, busy, onAct, go, refresh }: { state: AppS
       {state.viewer.role === 'member' && <FirstSteps state={state} go={go} />}
 
       <Relay state={state} now={now} />
+
+      <RiskControls state={state} go={go} />
 
       {shadowLine && (
         <button type="button" className="shadow-teaser" onClick={() => go('trades')}>
